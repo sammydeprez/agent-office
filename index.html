@@ -106,7 +106,7 @@
   .lines .li2 { display: grid; grid-template-columns: 14px minmax(0, 1.6fr) minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 5px 0; border-top: 1px solid var(--line); font-size: 13.5px; }
   .lines .li2:first-child { border-top: 0; } .lines .li2 span, .lines .li2 small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .lines .li2 small { color: var(--muted); } .lines .li2 .need { color: var(--blocked); font-weight: 700; }
-  .kanban { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: start; }
+  .kanban { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; align-items: start; }
   .kanban .col { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px; min-height: 80px; }
   .kanban h3 { margin: 0 0 8px; font-size: 13px; display: flex; justify-content: space-between; } .kanban h3 i { font-style: normal; color: var(--muted); }
   .kcard { display: block; width: 100%; text-align: left; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-left: 4px solid var(--kc, var(--away));
@@ -604,10 +604,12 @@ function renderBoard(d) {
       el: h("div", { class: "li2" }, h("i", { class: "dot s-" + state }), h("span", {}, h("b", {}, t.name || t.where || t.address), t.parent ? "  (started by " + t.parent + ")" : ""),
         h("small", {}, [t.agent, t.address].filter(Boolean).join(" · ")), h("span", { class: state === "blocked" ? "need" : "" }, says)) };
   }).sort((a, b) => a.order - b.order);
-  const cols = [["Briefed", "away", []], ["In progress", "working", []], ["Failed or blocked", "blocked", []], ["Passed", "present", []]];
+  const cols = [["Briefed", "away", []], ["In progress", "working", []], ["Failed or blocked", "blocked", []], ["Passed", "present", []], ["Quiet, no status", "away", []]];
   for (const ws of d.workspaces) for (const t of ws.tickets) {
     const last = t.reports.length ? t.reports.reduce((a, b) => (b.mtime > a.mtime ? b : a)) : null;
-    const k = !last ? 0 : last.status === "pass" ? 3 : last.status === "fail" || last.status === "blocked" ? 2 : 1;
+    // a newest report without a Status line means work in progress only while the ticket still moves
+    const moving = d.now - t.mtime < 86400;
+    const k = !last ? (moving ? 0 : 4) : last.status === "pass" ? 3 : last.status === "fail" || last.status === "blocked" ? 2 : moving ? 1 : 4;
     cols[k][2].push({ ws, t, last });
   }
   const sig = JSON.stringify([rows.map(r => r.el.textContent), cols.map(c => c[2].map(x => [x.t.id, x.t.mtime, x.last && x.last.status]))]);
@@ -621,7 +623,7 @@ function renderBoard(d) {
       h("p", { class: "hint" }, "One line per agent session, the ones that need you first."),
       rows.length ? h("div", { class: "lines" }, ...rows.map(r => r.el)) : h("div", { class: "empty" }, d.terminals && d.terminals.length ? "No agent sessions." : "No sessions known. With Herdr this lists its agent terminals.")),
     h("section", { class: "panel" }, h("h2", {}, "Tickets, last 7 days"),
-      h("p", { class: "hint" }, "Sorted by each ticket's newest report. Click a card for its brief and reports."),
+      h("p", { class: "hint" }, "Sorted by each ticket's newest report. A ticket with no Status line in that report counts as in progress for a day, then as quiet. Click a card for its brief and reports."),
       h("div", { class: "kanban" }, ...cols.map(([title, color, list]) => h("div", { class: "col" }, h("h3", {}, title, h("i", {}, String(list.length))),
         ...list.sort((a, b) => b.t.mtime - a.t.mtime).slice(0, 30).map(x => card(x, color)))))));
 }
@@ -733,10 +735,7 @@ function show(view) {
   history.replaceState(null, "", "#" + view);
   if (office) office.setVisible(view === "office");
 }
-document.getElementById("tab-office").onclick = () => show("office");
-document.getElementById("tab-needs").onclick = () => show("needs");
-document.getElementById("tab-today").onclick = () => show("today");
-document.getElementById("tab-settings").onclick = () => show("settings");
+for (const v of VIEWS) document.getElementById("tab-" + v).onclick = () => show(v);      // every tab, also one added later
 
 /* ---------- settings ---------- */
 const THEME_INFO = {

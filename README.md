@@ -46,8 +46,8 @@ but cannot type into a terminal.
   per project and per ticket, and the tickets of the last 7 days.
 
 - **Board**: every agent session on one line, the ones that need you first, and the tickets
-  of the last 7 days in four columns by their newest report: briefed, in progress, failed or
-  blocked, passed.
+  of the last 7 days in columns by their newest report: briefed, in progress, failed or
+  blocked, passed, and quiet (no Status line and untouched for a day).
 - **Today**: a timeline of the day. Briefs and reports as the agents write them, each
   question with how long it waited for your answer, the totals, what the last night
   delivered, and the last 7 days.
