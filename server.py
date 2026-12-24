@@ -1014,13 +1014,18 @@ class Timeline:
 
     def watch(self, workspaces, questions, now):
         before = len(self.events)
+        midnight = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+        have = {(e["ts"], e.get("ticket"), e.get("who")) for e in self.events}
         for ws in workspaces:
             for t in ws["tickets"]:
                 for r in t["reports"]:
                     key = f"{ws['path']}|{t['id']}|{r['file']}"
                     if self.reports.get(key) != r["mtime"]:
                         self.reports[key] = r["mtime"]
-                        if self.baseline and now - r["mtime"] < 3600:
+                        # at start: today's reports written while the office was off are filled in
+                        fresh = now - r["mtime"] < 3600 if self.baseline else \
+                            r["mtime"] >= midnight and (r["mtime"], t["id"], r["agent"]) not in have
+                        if fresh:
                             self.add(r["mtime"], kind="brief" if r["file"] == "brief.md" else "report", who=r["agent"],
                                      ticket=t["id"], repo=ws["repo"], status=r["status"], round=r["round"])
         open_now = {i["id"]: i for i in questions.items if i["status"] == "open"}

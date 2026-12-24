@@ -286,7 +286,8 @@ class TimelineTest(unittest.TestCase):
             rep = lambda mtime, status: {"file": "builder.md", "agent": "Bo", "mtime": mtime, "status": status, "round": 1}
             ws = lambda r: [{"path": "/w/shop", "repo": "shop", "tickets": [{"id": "SHOP-1", "reports": [r]}]}]
             term = lambda status: [{"address": "t1", "agent": "claude", "status": status, "turn": 1, "where": "shop"}]
-            tl.watch(ws(rep(now - 50, None)), q, now)                    # what is there at start is not news
+            day = 86400
+            tl.watch(ws(rep(now - 2 * day, None)), q, now)               # an old report at start is not news
             self.assertEqual(tl.events, [])
             tl.watch(ws(rep(now - 5, "pass")), q, now)
             q.sync(term("done"), now)
@@ -400,6 +401,22 @@ class SendErrorTest(unittest.TestCase):
         self.assertIn("stopped on a prompt", server.send_error(out, "", 9))
         self.assertEqual(server.send_error("", "boom", 1), "Herdr refused it: boom")
         self.assertEqual(server.send_error('{"error":{"kind":"not_found","message":"no terminal"}}', "", 3), "Herdr refused it: no terminal")
+
+
+class TimelineStartTest(unittest.TestCase):
+    def test_todays_reports_are_filled_in_at_start_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = time.mktime(time.localtime()[:3] + (12, 0, 0, 0, 0, -1))        # noon today
+            ws = [{"path": "/w/shop", "repo": "shop", "tickets": [{"id": "S-1", "reports": [
+                {"file": "builder.md", "agent": "Bo", "mtime": now - 3 * 3600, "status": "pass", "round": 1},
+                {"file": "reviewer.md", "agent": "Remy", "mtime": now - 30 * 3600, "status": "fail", "round": 1}]}]}]
+            q = server.Questions(Path(tmp) / "q.jsonl")
+            tl = server.Timeline(Path(tmp) / "t.jsonl")
+            tl.watch(ws, q, now)
+            self.assertEqual([(e["who"], e["status"]) for e in tl.events], [("Bo", "pass")])
+            again = server.Timeline(Path(tmp) / "t.jsonl")                         # a restart does not add it twice
+            again.watch(ws, q, now + 5)
+            self.assertEqual(len(again.events), 1)
 
 
 class StuckTest(unittest.TestCase):

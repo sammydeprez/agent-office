@@ -478,7 +478,7 @@ function renderToday(d) {
       h("div", { class: "kv" }, h("b", {}, "Agents waited on you"), h("span", {}, w.count ? `${w.count} times, ${span(w.total)} in total, longest ${span(w.longest)}` : "not yet")),
       h("div", { class: "kv" }, h("b", {}, "Reports written"), h("span", {}, `${reports.length} on ${tickets.size} ticket${tickets.size === 1 ? "" : "s"}, ${reports.filter(e => e.status === "fail" || e.status === "blocked").length} failed or blocked`)),
       h("div", { class: "kv" }, h("b", {}, "Spend"), h("span", {}, d.cost && d.cost.today != null ? `$${d.cost.today.toFixed(2)} at API prices` : "no data")),
-      h("p", { class: "hint" }, "Counted since the office started watching today; what happened while it was off is not in here.")),
+      h("p", { class: "hint" }, "Reports are complete for today. Questions and waiting times are only counted while the office runs.")),
     panel("Waiting on you, today", "Each question and how long it waited for an answer.", t.events.filter(e => e.kind === "asked" || e.kind === "answered").map(line)));
   document.getElementById("today-right").replaceChildren(
     panel("Timeline", "Newest first: briefs and reports as the agents write them.", t.events.filter(e => e.kind === "report" || e.kind === "brief").map(line)));
