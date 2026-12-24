@@ -312,6 +312,14 @@ class CodexTest(unittest.TestCase):
             self.assertIsNone(server.read_codex(Path("/w"), now, base / "none"))
 
 
+class SendErrorTest(unittest.TestCase):
+    def test_blocked_session_is_explained(self):
+        out = '{"error":{"hint":"...","kind":"blocked","message":"t5 is blocked (permission)"}}'
+        self.assertIn("stopped on a prompt", server.send_error(out, "", 9))
+        self.assertEqual(server.send_error("", "boom", 1), "Herdr refused it: boom")
+        self.assertEqual(server.send_error('{"error":{"kind":"not_found","message":"no terminal"}}', "", 3), "Herdr refused it: no terminal")
+
+
 class StuckTest(unittest.TestCase):
     def test_long_turn_is_reported_once(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -384,7 +384,8 @@ function renderCompose(d) {
   }
   const sel = composeHost.sel, keep = sel.value, sig = d.targets.map(t => t.address + t.status).join();
   if (sel.dataset.sig !== sig) {
-    sel.replaceChildren(...d.targets.map(t => h("option", { value: t.address }, `${t.label} (${t.address}, ${t.status})`)));
+    sel.replaceChildren(...d.targets.map(t => h("option", { value: t.address, ...(t.status === "blocked" ? { disabled: "" } : {}) },
+      t.status === "blocked" ? `${t.label} (${t.address}): stopped on a prompt, answer that first` : `${t.label} (${t.address}, ${t.status})`)));
     sel.dataset.sig = sig; if ([...sel.options].some(o => o.value === keep)) sel.value = keep;
   }
   composeHost.hidden = !d.targets.length;

@@ -891,6 +891,19 @@ class Questions:
         return self.answer(qid, None, keys, now)
 
 
+def send_error(out, err, code):
+    """Herdr's refusal in plain words. It refuses to type into a session that is stopped on a
+    prompt, because the text would answer the prompt; that is never forced from here."""
+    try:
+        e = json.loads(out or err).get("error") or {}
+    except (ValueError, AttributeError):
+        e = {}
+    if e.get("kind") == "blocked":
+        return ("Not sent: that session is stopped on a prompt, and the message would be typed into the prompt. "
+                "Answer the prompt first, under Questions for you or in its terminal.")
+    return f"Herdr refused it: {e.get('message') or err or out or 'exit ' + str(code)}"
+
+
 class Timeline:
     """What happened, kept in data/timeline.jsonl: reports written, questions asked and how
     long each waited. Names of tickets and sessions only, never screen text."""
@@ -1029,8 +1042,8 @@ class State:
             return False, "That terminal is not one of your agent sessions."
         if not text or len(text) > 8000:
             return False, "The message is empty or too long."
-        code, _, err = hc("send", address, text)
-        return (True, "") if code == 0 else (False, f"Herdr refused it: {err or 'exit ' + str(code)}")
+        code, out, err = hc("send", address, text)
+        return (True, "") if code == 0 else (False, send_error(out, err, code))
 
     def push_answer(self, qid, secret, keys):
         with self.lock:
