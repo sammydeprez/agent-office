@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#12122a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/manifest.json">
+<title>Agent office</title>
+<style>
+  :root {
+    --bg: #12122a; --ink: #eef0ff; --muted: #9aa0c3; --line: #2b2d55; --card: #1b1c3c;
+    --working: #35c486; --recent: #f0b232; --blocked: #f0564a; --present: #6fa3d8; --away: #8a8fa8;
+    --pass: #35c486; --fail: #f0564a;
+    color-scheme: dark;
+    font-family: ui-rounded, "SF Pro Rounded", -apple-system, "Segoe UI", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font-size: 14px; line-height: 1.4; }
+  header { display: flex; align-items: center; gap: 16px; padding: 12px 24px; flex-wrap: wrap;
+    position: sticky; top: 0; background: var(--bg); z-index: 50; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 18px; margin: 0; letter-spacing: -.01em; }
+  button { font: inherit; }
+  .tabs { display: flex; gap: 4px; background: var(--line); padding: 3px; border-radius: 10px; }
+  .tabs button { border: 0; background: transparent; color: var(--muted); font-weight: 600;
+    padding: 6px 14px; border-radius: 8px; cursor: pointer; }
+  .tabs button[aria-selected="true"] { background: var(--card); color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+  :focus-visible { outline: 2px solid var(--present); outline-offset: 2px; }
+  .count { display: inline-block; min-width: 20px; padding: 0 6px; margin-left: 6px; border-radius: 10px;
+    background: var(--blocked); color: #fff; font-size: 12px; text-align: center; }
+  .count.zero { background: var(--away); }
+  .usage { display: flex; gap: 14px; margin-left: auto; align-items: center; flex-wrap: wrap; }
+  .meter { min-width: 170px; font-size: 12px; }
+  .meter .lbl { display: flex; justify-content: space-between; gap: 10px; }
+  .meter .lbl span { color: var(--muted); }
+  .track { height: 7px; border-radius: 4px; background: var(--line); overflow: hidden; margin-top: 3px; }
+  .fill { height: 100%; border-radius: 4px; background: var(--working); transition: width .8s ease; }
+  .fill.mid { background: var(--recent); } .fill.low { background: var(--blocked); }
+  .usage .note { color: var(--muted); font-size: 12px; max-width: 320px; }
+  .meta { color: var(--muted); font-size: 12px; text-align: right; }
+  .warn { color: var(--blocked); font-weight: 600; }
+  main { padding: 12px 16px 16px; max-width: 2200px; margin: 0 auto; }
+  #view-needs { max-width: 1500px; margin: 0 auto; padding: 4px 8px 40px; }
+  [hidden] { display: none !important; }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; color: var(--muted); font-size: 12px; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
+  .s-working { background: var(--working); } .s-recent { background: var(--recent); }
+  .s-blocked { background: var(--blocked); } .s-present { background: var(--present); } .s-away { background: var(--away); }
+
+  /* ---------- the 3D office ---------- */
+  .stage { position: relative; height: calc(100vh - 92px); min-height: 460px; border-radius: 18px; overflow: hidden;
+    background: radial-gradient(ellipse at 50% 55%, #33307a 0%, #26245c 55%, #1d1c48 100%); border: 1px solid var(--line); }
+  .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+  .stage canvas:active { cursor: grabbing; }
+  .tags { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+  .tag { position: absolute; left: 0; top: 0; white-space: nowrap; will-change: transform; }
+  .tag.person { pointer-events: auto; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 2px; }
+  .tag.person b { font-size: 11px; font-weight: 700; color: #fff; background: rgba(18,18,42,.72); padding: 0 7px; border-radius: 8px; order: 2; }
+  .tag.person span { order: 1; position: relative; font-size: 11.5px; font-weight: 700; color: #1b1c3c; background: #fff; padding: 3px 10px;
+    border-radius: 10px; box-shadow: 0 4px 12px rgba(0,0,0,.35); border-bottom: 3px solid var(--sc, var(--away)); max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
+  .tag.person.working { --sc: var(--working); } .tag.person.recent { --sc: var(--recent); }
+  .tag.person.blocked { --sc: var(--blocked); } .tag.person.present { --sc: var(--present); }
+  .tag.person.blocked span { background: var(--blocked); color: #fff; border-bottom-color: #fff; }
+  .tag.person.away b { opacity: .75; font-weight: 600; }
+  .tag.person.sel b { background: #fff; color: #1b1c3c; }
+  .hud { position: absolute; width: 250px; max-height: 42%; overflow: hidden; background: rgba(18,18,42,.72); border: 1px solid var(--line);
+    border-radius: 12px; padding: 10px 12px; font-size: 12px; backdrop-filter: blur(6px); }
+  .hud.tl { left: 12px; top: 12px; } .hud.tr { right: 12px; top: 12px; } .hud.bl { left: 12px; bottom: 12px; }
+  .hud h3 { margin: 0 0 6px; font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); display: flex; justify-content: space-between; }
+  .hud .li { display: flex; gap: 7px; align-items: baseline; padding: 3px 0; border-top: 1px solid rgba(255,255,255,.07); }
+  .hud .li:first-of-type { border-top: 0; }
+  .hud .li b { white-space: nowrap; } .hud .li span { color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .hud .li i { font-style: normal; color: var(--muted); white-space: nowrap; }
+  .hud .li .dot { flex: 0 0 8px; height: 8px; width: 8px; margin: 0; align-self: center; }
+  .hud .none { color: var(--muted); } .hud button.link { all: unset; cursor: pointer; color: #9fc4ff; font-weight: 700; }
+  .hud .pass { color: var(--pass); font-weight: 700; } .hud .fail, .hud .blocked { color: var(--fail); font-weight: 700; }
+  .stage .legend { position: absolute; right: 12px; bottom: 12px; display: flex; flex-direction: column; gap: 3px; background: rgba(18,18,42,.72);
+    border: 1px solid var(--line); padding: 8px 12px; border-radius: 12px; font-size: 11px; }
+  @media (max-width: 1150px) { .hud, .stage .legend { display: none; } }
+  .nogl { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); padding: 24px; text-align: center; }
+  @media (prefers-reduced-motion: no-preference) {
+    .tag.person.blocked span { animation: hop 1.1s ease-in-out infinite; }
+    @keyframes hop { 0%, 100% { translate: 0 0; } 30% { translate: 0 -6px; } 55% { translate: 0 0; } 70% { translate: 0 -2px; } }
+  }
+
+  /* detail card for the selected desk */
+  .detail { position: fixed; right: 20px; bottom: 20px; width: 300px; background: var(--card); border: 1px solid var(--line);
+    border-top: 4px solid var(--sc, var(--away)); border-radius: 12px; padding: 12px 14px; box-shadow: 0 10px 30px rgba(0,0,0,.22); z-index: 40; }
+  .detail .x { position: absolute; right: 8px; top: 6px; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; }
+  .who { display: flex; align-items: baseline; gap: 6px; } .who b { font-size: 15px; } .who span { color: var(--muted); font-size: 12px; }
+  .state { font-size: 12px; font-weight: 600; margin: 2px 0 6px; }
+  .state.working { color: var(--working); } .state.recent { color: var(--recent); }
+  .state.blocked { color: var(--blocked); } .state.present { color: var(--present); } .state.away { color: var(--muted); }
+  .work { list-style: none; margin: 0; padding: 0; font-size: 12px; }
+  .work li { padding: 3px 0; border-top: 1px dashed var(--line); overflow-wrap: anywhere; }
+  .work .t { font-weight: 600; } .work .sub { color: var(--muted); }
+  .hint2 { color: var(--muted); font-size: 12px; margin-left: auto; }
+  .topline { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 6px; }
+
+  .spend { font-size: 12px; white-space: nowrap; } .spend b { font-size: 14px; } .spend span { color: var(--muted); }
+  select, .compose textarea { width: 100%; font: inherit; padding: 7px 9px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
+  .compose textarea { min-height: 70px; resize: vertical; margin-top: 6px; }
+  .compose .row { display: flex; gap: 8px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
+  .compose .ok { color: var(--pass); font-size: 12px; font-weight: 600; } .compose .err { color: var(--blocked); font-size: 12px; font-weight: 600; }
+  .kv { display: flex; justify-content: space-between; gap: 10px; padding: 4px 0; border-top: 1px solid var(--line); }
+  .kv:first-of-type { border-top: 0; } .kv span { color: var(--muted); }
+  code.topic { font: 12px ui-monospace, Menlo, monospace; background: var(--bg); padding: 2px 6px; border-radius: 6px; overflow-wrap: anywhere; }
+  /* phones */
+  @media (max-width: 720px) {
+    header { padding: 8px 12px; gap: 8px; } h1 { font-size: 15px; } .meta { display: none; }
+    .usage { margin-left: 0; width: 100%; gap: 10px; } .meter { min-width: 0; flex: 1; }
+    main { padding: 8px; } #view-needs { padding: 0 0 30px; }
+    .stage { height: 58vh; min-height: 320px; border-radius: 12px; }
+    .tag.person span { font-size: 10px; max-width: 120px; padding: 2px 7px; } .tag.person b { font-size: 9.5px; }
+    section.panel { padding: 12px; border-radius: 10px; }
+    .btn { padding: 10px 16px; font-size: 15px; } .q textarea, .compose textarea, select { font-size: 16px; }
+    .q pre { font-size: 10.5px; max-height: 190px; }
+    .detail { left: 8px; right: 8px; width: auto; bottom: 8px; }
+  }
+
+  /* ---------- needs you ---------- */
+  .cols { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 6fr); gap: 24px; align-items: start; }
+  @media (max-width: 1000px) { .cols { grid-template-columns: minmax(0, 1fr); } }
+  section.panel { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-bottom: 16px; }
+  section.panel h2 { font-size: 14px; margin: 0 0 2px; }
+  section.panel p.hint { margin: 0 0 10px; color: var(--muted); font-size: 12px; }
+  .q { border: 1px solid var(--line); border-left: 4px solid var(--present); border-radius: 10px; padding: 10px 12px; margin-top: 10px; }
+  .q.blocked { border-left-color: var(--blocked); }
+  .q .qh { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .q .qh b { font-size: 14px; } .q .qh span { color: var(--muted); font-size: 12px; }
+  .q pre { margin: 8px 0; padding: 8px 10px; background: var(--bg); border-radius: 8px; font: 11.5px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+    max-height: 230px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .q textarea { width: 100%; min-height: 58px; resize: vertical; font: inherit; padding: 7px 9px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
+  .q .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
+  .btn { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 8px; padding: 5px 11px; cursor: pointer; font-weight: 600; }
+  .btn.primary { background: var(--working); border-color: var(--working); color: #fff; }
+  .btn:disabled { opacity: .5; cursor: default; }
+  .q .err { color: var(--blocked); font-size: 12px; font-weight: 600; }
+  .item { display: flex; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .item:first-of-type { border-top: 0; }
+  .bar { flex: 0 0 4px; border-radius: 2px; background: var(--away); }
+  .bar.fail { background: var(--blocked); } .bar.board { background: var(--recent); } .bar.answered { background: var(--working); }
+  .item .txt { min-width: 0; overflow-wrap: anywhere; } .item .src { color: var(--muted); font-size: 12px; }
+  .empty { color: var(--muted); padding: 6px 0; }
+  .ws-head { display: flex; align-items: baseline; gap: 8px; margin: 14px 0 4px; }
+  .ws-head b { font-size: 13px; } .ws-head span { color: var(--muted); font-size: 12px; }
+  .ticket { padding: 8px 0; border-top: 1px solid var(--line); }
+  .ticket .top { display: flex; gap: 8px; align-items: baseline; }
+  .ticket .id { font-weight: 700; white-space: nowrap; }
+  .ticket .ttl { color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .ticket .ago { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+  .chip { font-size: 12px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--line); color: var(--muted); }
+  .chip.pass { border-color: var(--pass); color: var(--pass); }
+  .chip.fail, .chip.blocked { border-color: var(--fail); color: var(--fail); font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Agent office</h1>
+  <div class="tabs" role="tablist">
+    <button role="tab" id="tab-office" aria-controls="view-office" aria-selected="true">Office</button>
+    <button role="tab" id="tab-needs" aria-controls="view-needs" aria-selected="false">Needs you<span class="count zero" id="needs-count">0</span></button>
+  </div>
+  <div class="usage" id="usage" aria-label="Claude usage left"></div>
+  <div class="spend" id="spend" title="What today's sessions would cost at API prices. On a subscription you do not pay this."></div>
+  <div class="meta"><div id="updated">loading…</div><div id="herdr" class="warn"></div></div>
+</header>
+<main>
+  <div id="view-office" role="tabpanel" aria-labelledby="tab-office">
+    <div class="stage" id="stage">
+      <div class="hud tl" id="hud-needs"></div><div class="hud tr" id="hud-now"></div><div class="hud bl" id="hud-feed"></div>
+      <div class="legend">
+        <span><i class="dot s-working"></i>working</span><span><i class="dot s-blocked"></i>needs you</span>
+        <span><i class="dot s-recent"></i>report in the last 10 min</span><span><i class="dot s-present"></i>terminal open</span>
+        <span><i class="dot s-away"></i>on a break</span><span>drag to turn · Cmd-scroll to zoom · click someone</span>
+      </div>
+    </div>
+    <div class="detail" id="detail" hidden></div>
+  </div>
+  <div id="view-needs" role="tabpanel" aria-labelledby="tab-needs" hidden>
+    <div class="cols"><div id="needs-left"></div><div id="needs-right"></div></div>
+  </div>
+</main>
+<script type="module">
+import { createOffice } from "/office3d.js";
+const TOKEN = "__OFFICE_TOKEN__";
+const ROOMS = [["Lead", "r-Lead"], ["Workshop", "r-Workshop"], ["Review room", "r-Review"],
+               ["Checks", "r-Checks"], ["Studio", "r-Studio"], ["Back office", "r-Back"]];
+const STATE_TEXT = { working: "Working", blocked: "Needs you", recent: "Just wrote a report",
+                     present: "Terminal open", away: "On a break" };
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") el.className = v; else if (k === "style") el.style.cssText = v; else el.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
+  return el;
+}
+function ago(ts, now) {
+  const s = Math.max(0, now - ts);
+  if (s < 90) return "just now";
+  if (s < 3600) return Math.round(s / 60) + " min ago";
+  if (s < 86400) return Math.round(s / 3600) + " h ago";
+  return Math.round(s / 86400) + " d ago";
+}
+function hash(name) { let n = 7; for (const c of name) n = (n * 31 + c.charCodeAt(0)) >>> 0; return n; }
+function where(e) { return [e.customer, e.repo].filter(Boolean).join(" · "); }
+async function post(path, body) {
+  try {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Office-Token": TOKEN }, body: JSON.stringify(body) });
+    return await r.json();
+  } catch (e) { return { ok: false, error: "Server not reachable" }; }
+}
+
+function deskBody(a, now) {
+  const lines = a.now.slice(0, 6).map(e => h("li", {},
+    h("span", { class: "t" }, e.ticket), " ",
+    h("span", { class: "sub" }, e.via === "terminal" ? `terminal ${e.address}, ${e.status}` : e.via === "subagent" ? `running as a subagent, ${ago(e.mtime, now)}` : `${where(e)}, ${ago(e.mtime, now)}`)));
+  if (!lines.length && a.last) lines.push(h("li", {},
+    h("span", { class: "sub" }, "Last: "), h("span", { class: "t" }, a.last.ticket), " ",
+    h("span", { class: "sub" }, `${where(a.last)}, ${ago(a.last.mtime, now)}`)));
+  if (!lines.length) lines.push(h("li", {}, h("span", { class: "sub" }, "Nothing in the last 7 days")));
+  return [h("div", { class: "who" }, h("b", {}, a.name), h("span", {}, a.role)),
+    h("div", { class: "state " + a.state }, STATE_TEXT[a.state] + (a.now.length > 1 ? ` (${a.now.length})` : "")),
+    h("ul", { class: "work" }, lines)];
+}
+
+function hudList(id, title, right, rows, empty) {
+  document.getElementById(id).replaceChildren(h("h3", {}, title, right), ...(rows.length ? rows : [h("div", { class: "none" }, empty)]));
+}
+function renderHud(d) {
+  const open = d.questions.open, more = h("button", { class: "link" }, "answer");
+  more.onclick = () => show("needs");
+  hudList("hud-needs", `Needs you (${open.length})`, open.length ? more : null, open.slice(0, 6).map(q => h("div", { class: "li" },
+    h("i", { class: "dot s-" + (q.kind === "blocked" ? "blocked" : "present") }), h("b", {}, q.name),
+    h("span", {}, q.kind === "blocked" ? "stopped on a prompt" : "waits for your reply"), h("i", {}, ago(q.askedAt, d.now)))), "Nothing is waiting on you.");
+  const busy = d.agents.filter(a => a.state === "working" || a.state === "blocked");
+  hudList("hud-now", `Working now (${busy.length})`, null, busy.slice(0, 7).map(a => h("div", { class: "li" },
+    h("i", { class: "dot s-" + a.state }), h("b", {}, a.name), h("span", {}, a.now.map(e => e.ticket).join(", ")))), "Nobody is in a Herdr terminal.");
+  const feed = [];
+  for (const ws of d.workspaces) for (const t of ws.tickets) for (const r of t.reports) if (r.file !== "brief.md") feed.push({ r, t, ws });
+  feed.sort((a, b) => b.r.mtime - a.r.mtime);
+  hudList("hud-feed", "Latest reports", null, feed.slice(0, 7).map(({ r, t }) => h("div", { class: "li" },
+    h("b", {}, r.agent), h("span", {}, t.id), ...(r.status ? [h("i", { class: r.status }, r.status)] : []), h("i", {}, ago(r.mtime, d.now)))), "No reports in the last 7 days.");
+}
+
+let office = null, officeFailed = false, selected = null, lastData = null;
+function select(name) { selected = selected === name ? null : name; if (office) office.setSelected(selected); if (lastData) renderOffice(lastData); }
+function renderOffice(d) {
+  if (!office && !officeFailed) {
+    try { office = createOffice(document.getElementById("stage"), { onSelect: name => { if (name || selected) select(name || selected); } }); }
+    catch (e) { officeFailed = true; document.getElementById("stage").append(h("div", { class: "nogl" }, "This browser could not start 3D graphics (WebGL), so the office cannot be drawn. The Needs you view still works.")); }
+  }
+  if (office) office.update(d);
+  renderHud(d);
+  const detail = document.getElementById("detail"), a = d.agents.find(x => x.name === selected);
+  detail.hidden = !a;
+  if (a) {
+    detail.style.setProperty("--sc", `var(--${a.state})`);
+    const x = h("button", { class: "x", "aria-label": "Close" }, "×"); x.onclick = () => select(a.name);
+    detail.replaceChildren(x, ...deskBody(a, d.now));
+  }
+}
+
+function resetText(ts) {
+  if (!ts) return "";
+  const t = new Date(ts * 1000), today = new Date().toDateString() === t.toDateString();
+  const hm = t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return "resets " + (today ? hm : t.toLocaleDateString([], { weekday: "short" }) + " " + hm);
+}
+function renderUsage(d) {
+  const u = d.usage || {}, box = document.getElementById("usage"), wins = u.windows || [];
+    box.replaceChildren(...wins.map(w => {
+    const left = Math.max(0, Math.min(100, Math.round(100 - w.usedPct)));
+    return h("div", { class: "meter", title: `${w.label}: ${Math.round(w.usedPct)}% used` },
+      h("div", { class: "lbl" }, h("b", {}, `${w.label}: ${left}% left`), h("span", {}, resetText(w.resetsAt))),
+      h("div", { class: "track" }, h("div", { class: "fill" + (left < 15 ? " low" : left < 40 ? " mid" : ""), style: `width:${left}%` })));
+  }), ...(u.note ? [h("div", { class: "note" }, u.note)] : []));
+}
+
+/* ---------- needs you ---------- */
+const qCards = new Map();   // question id -> card, kept between refreshes so a half-typed answer survives
+function questionCard(q, d) {
+  const pre = h("pre", {}), err = h("span", { class: "err" }), agoEl = h("span", {});
+  const row = h("div", { class: "row" });
+  const card = h("div", { class: "q " + q.kind },
+    h("div", { class: "qh" }, h("b", {}, q.name), h("span", {}, `terminal ${q.address}`),
+      h("span", {}, q.kind === "blocked" ? "stopped on a prompt" : "finished its turn, waiting for your reply"), agoEl), pre);
+  const act = async (btns, body) => {
+    btns.forEach(b => b.disabled = true); err.textContent = "";
+    const r = await post("/api/answer", { id: q.id, ...body });
+    if (r.ok) tick(); else { err.textContent = r.error || "Failed"; btns.forEach(b => b.disabled = false); }
+  };
+  if (!d.mode.herdr) {
+    row.append(h("span", { class: "src" }, "Answer it in its own terminal: without Herdr this page can show questions, not answer them."));
+  } else if (q.kind === "blocked") {
+    const btns = [["1", ["1"]], ["2", ["2"]], ["3", ["3"]], ["Enter", ["enter"]], ["Esc", ["esc"]]].map(([label, keys]) => {
+      const b = h("button", { class: "btn" }, label); b.onclick = () => act(btns, { keys }); return b;
+    });
+    row.append(h("span", { class: "src" }, "Press:"), ...btns);
+  } else {
+    const ta = h("textarea", { placeholder: "Your reply. It is typed into this terminal and sent with Enter.", "aria-label": "Reply to " + q.name });
+    const send = h("button", { class: "btn primary" }, "Send to Herdr");
+    send.onclick = () => act([send], { text: ta.value });
+    ta.onkeydown = e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) send.click(); };
+    card.append(ta); row.append(send);
+  }
+  const focus = h("button", { class: "btn" }, "Show in Herdr");
+  focus.onclick = async () => { const r = await post("/api/focus", { address: q.address }); err.textContent = r.ok ? "" : (r.error || "Failed"); };
+  focus.hidden = !d.canFocus;   // only where the Herdr app is installed on this machine
+  row.append(focus, err); card.append(row);
+  return { card, pre, agoEl };
+}
+function renderQuestions(d, host) {
+  const open = d.questions.open;
+  for (const [id, c] of qCards) if (!open.some(q => q.id === id)) { c.card.remove(); qCards.delete(id); }
+  for (const q of open) {
+    let c = qCards.get(q.id);
+    if (!c) { c = questionCard(q, d); qCards.set(q.id, c); host.append(c.card); }
+    if (c.pre.textContent !== q.screen) { c.pre.textContent = q.screen || "(screen is empty)"; c.pre.scrollTop = c.pre.scrollHeight; }
+    c.agoEl.textContent = "asked " + ago(q.askedAt, d.now);
+  }
+  host.querySelector(".empty").hidden = open.length > 0;
+  host.querySelector("h2").textContent = `Questions for you (${open.length})`;
+}
+function item(kind, text, src) {
+  return h("div", { class: "item" }, h("div", { class: "bar " + kind }),
+    h("div", { class: "txt" }, h("div", {}, text), src ? h("div", { class: "src" }, src) : null));
+}
+function panel(title, hint, items) {
+  return h("section", { class: "panel" }, h("h2", {}, `${title} (${items.length})`),
+    h("p", { class: "hint" }, hint), items.length ? items : h("div", { class: "empty" }, "Nothing."));
+}
+let qHost = null, composeHost = null, sideHost = null;
+function renderCompose(d) {
+  // built once, so a half-typed message survives the refresh; only the list of terminals is updated
+  if (!composeHost) {
+    const sel = h("select", { "aria-label": "Terminal" }), ta = h("textarea", { placeholder: "A new task or a message. It is typed into the chosen terminal and sent with Enter.", "aria-label": "Message" });
+    const send = h("button", { class: "btn primary" }, "Send to Herdr"), note = h("span", {});
+    send.onclick = async () => {
+      send.disabled = true; note.className = ""; note.textContent = "";
+      const r = await post("/api/message", { address: sel.value, text: ta.value });
+      send.disabled = false; note.className = r.ok ? "ok" : "err"; note.textContent = r.ok ? "Sent." : (r.error || "Failed");
+      if (r.ok) ta.value = "";
+    };
+    composeHost = h("section", { class: "panel compose" }, h("h2", {}, "Send a message"),
+      h("p", { class: "hint" }, "Start work or give an instruction from here: pick one of your agent sessions in Herdr."), sel, ta, h("div", { class: "row" }, send, note));
+    composeHost.sel = sel;
+    qHost.after(composeHost);
+  }
+  const sel = composeHost.sel, keep = sel.value, sig = d.targets.map(t => t.address + t.status).join();
+  if (sel.dataset.sig !== sig) {
+    sel.replaceChildren(...d.targets.map(t => h("option", { value: t.address }, `${t.label} (${t.address}, ${t.status})`)));
+    sel.dataset.sig = sig; if ([...sel.options].some(o => o.value === keep)) sel.value = keep;
+  }
+  composeHost.hidden = !d.targets.length;
+}
+function renderSide(d) {
+  const c = d.cost || {}, n = d.notify || {};
+  const money = v => "$" + (v >= 100 ? Math.round(v) : v.toFixed(2));
+  if (!sideHost) {   // the notification panel is built once, so the result of "Send a test" stays visible
+    const test = h("button", { class: "btn" }, "Send a test"), tnote = h("span", { class: "src" });
+    test.onclick = async () => { tnote.textContent = " Sending…"; const r = await post("/api/notify-test", {}); tnote.textContent = r.ok ? " Sent. It should reach your phone within a few seconds." : " " + (r.error || "Failed"); };
+    const on = h("div", {}, h("p", { class: "hint" }, "A push goes out when a new question opens. To receive it, install the ntfy app on your phone and subscribe to this address:"),
+      h("div", {}, h("code", { class: "topic" })), h("div", { class: "row", style: "margin-top:8px" }, test, tnote));
+    const off = h("p", { class: "hint" }, "Off. Set notify.ntfy_url in config.json to turn it on.");
+    sideHost = { notify: h("section", { class: "panel" }, h("h2", {}, "Phone notifications"), on, off), on, off, spend: h("section", { class: "panel" }) };
+  }
+  sideHost.on.hidden = !n.enabled; sideHost.off.hidden = !!n.enabled;
+  sideHost.on.querySelector("code").textContent = n.topic || "";
+  sideHost.spend.replaceChildren(h("h2", {}, "Spend by project"), h("p", { class: "hint" }, c.note || ""),
+    ...(c.byProject || []).map(r => h("div", { class: "kv" }, h("b", {}, r.project), h("span", {}, `${money(r.today)} today · ${money(r.week)} in 7 days`))),
+    ...((c.byProject || []).length ? [] : [h("div", { class: "empty" }, "No cost data yet.")]));
+  const spend = document.getElementById("spend");
+  spend.replaceChildren(...(c.today != null ? [h("b", {}, money(c.today)), h("span", {}, " today at API prices")] : []));
+}
+function renderNeeds(d) {
+  const left = document.getElementById("needs-left"), rest = left.querySelector("#needs-rest") || h("div", { id: "needs-rest" });
+  if (!qHost) {
+    qHost = h("section", { class: "panel" }, h("h2", {}, "Questions for you"),
+      h("p", { class: "hint" }, "Agent sessions that wait on you. The box shows the terminal's screen. Your answer goes straight to that terminal and is logged below."),
+      h("div", { class: "empty" }, "Nothing is waiting on you."));
+    left.append(qHost, rest);
+  }
+  renderQuestions(d, qHost);
+  const failed = [];
+  for (const ws of d.workspaces) for (const t of ws.tickets) {
+    const latest = {};
+    for (const r of t.reports) latest[r.file] = r;
+    for (const r of Object.values(latest)) if (r.status === "fail" || r.status === "blocked")
+      failed.push(item("fail", `${t.id}: ${r.agent} says ${r.status}${r.why ? ": " + r.why : ""}`, `${where(ws)} · ${ago(r.mtime, d.now)}`));
+  }
+  const history = d.questions.history.map(q => item(q.status === "answered" ? "answered" : "", `${q.name}: ${q.answer || ""}`,
+    `terminal ${q.address} · asked ${ago(q.askedAt, d.now)}${q.answeredAt ? " · closed " + ago(q.answeredAt, d.now) : ""}`));
+  const board = [];
+  for (const ws of d.workspaces) for (const n of ws.needs)
+    board.push(item("board", n.text, `${where(ws)} · board section "${n.section}"`));
+  renderCompose(d); renderSide(d);
+  rest.replaceChildren(
+    panel("Reports that failed or are blocked", "From the Status line in each agent's report, tickets of the last 7 days.", failed),
+    panel("Question log", "The last 40 questions and how each was answered. Green means answered from this page.", history),
+    panel("From the boards", "Board lines that mention waiting on you, a hold or ready to merge. A text match, so check the board itself. Not counted in the badge.", board));
+
+  const total = d.questions.open.length + failed.length;
+  const count = document.getElementById("needs-count");
+  count.textContent = total; count.classList.toggle("zero", total === 0);
+
+  const right = [];
+  for (const ws of d.workspaces.filter(w => w.tickets.length).sort((a, b) => b.tickets[0].mtime - a.tickets[0].mtime)) {
+    right.push(h("div", { class: "ws-head" }, h("b", {}, where(ws)), h("span", {}, `${ws.tickets.length} ticket${ws.tickets.length > 1 ? "s" : ""}`)));
+    for (const t of ws.tickets) right.push(h("div", { class: "ticket" },
+      h("div", { class: "top" }, h("span", { class: "id" }, t.id), h("span", { class: "ttl" }, t.title), h("span", { class: "ago" }, ago(t.mtime, d.now))),
+      h("div", { class: "chips" }, t.reports.filter(r => r.file !== "brief.md").map(r =>
+        h("span", { class: "chip " + (r.status || ""), title: r.why || "no Status line in this report" },
+          `${r.agent}${r.round > 1 ? " r" + r.round : ""}${r.status ? ": " + r.status : ""}`)))));
+  }
+  document.getElementById("needs-right").replaceChildren(
+    sideHost.spend, sideHost.notify, h("section", { class: "panel" }, h("h2", {}, "Tickets touched in the last 7 days"),
+      h("p", { class: "hint" }, "One chip per report. Grey means the report has no Status line yet."),
+      right.length ? right : h("div", { class: "empty" }, "Nothing.")));
+}
+
+function show(view) {
+  for (const v of ["office", "needs"]) {
+    document.getElementById("view-" + v).hidden = v !== view;
+    document.getElementById("tab-" + v).setAttribute("aria-selected", String(v === view));
+  }
+  history.replaceState(null, "", "#" + view);
+  if (office) office.setVisible(view === "office");
+}
+document.getElementById("tab-office").onclick = () => show("office");
+document.getElementById("tab-needs").onclick = () => show("needs");
+show(location.hash === "#needs" || (!location.hash && innerWidth < 720) ? "needs" : "office");   // phones open on what needs you
+
+async function tick() {
+  const updated = document.getElementById("updated");
+  try {
+    const d = await (await fetch("/api/state")).json();
+    lastData = d;
+    renderOffice(d); renderUsage(d); renderNeeds(d);
+    updated.textContent = "Updated " + new Date(d.now * 1000).toLocaleTimeString();
+    updated.classList.remove("warn");
+    document.getElementById("herdr").textContent = d.herdrError ? "Herdr not reachable: terminals missing" : "";
+  } catch (e) {
+    updated.textContent = "Server not reachable"; updated.classList.add("warn");
+  }
+}
+tick();
+setInterval(() => { if (!document.hidden) tick(); }, 5000);
+</script>
+</body>
+</html>

@@ -1,0 +1,918 @@
+#!/usr/bin/env python3
+"""Agent office: a local page that shows what a team of Claude Code agents is doing.
+
+    python3 server.py              run it, then open http://127.0.0.1:4477
+    python3 server.py install      start at login, add the status line and the hooks
+    python3 server.py uninstall    undo that
+
+Settings live in config.json next to this file (see config.example.json and the README).
+
+Reads:
+  - every `.agent-work/` folder under the work root (boards, ticket reports)
+  - Herdr, when installed: `hc ls --json` (terminals and their status), `hc read` (their screens)
+  - Claude Code hook events sent by hook.sh (sessions, subagents, "needs input")
+  - the plan limits and session costs saved by usage-statusline.sh
+
+Writes only when you act in the page (an answer or a message to a terminal), plus
+data/questions.jsonl, the log of questions and answers.
+"""
+import argparse
+import calendar
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import urllib.request
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+STATE_DIR = Path.home() / ".claude" / "state"
+ROOMS = ("Lead", "Workshop", "Review room", "Checks", "Studio", "Back office")
+# The default team. Replace it with "roster" in config.json: one entry per agent,
+# "file" being both its report file name in tickets/<ID>/ and its Claude Code agent type.
+DEFAULT_ROSTER = [
+    {"file": "coordinator", "name": "Cora", "role": "coordinator", "room": "Lead"},
+    {"file": "builder", "name": "Bo", "role": "builder", "room": "Workshop"},
+    {"file": "reviewer", "name": "Remy", "role": "reviewer", "room": "Review room"},
+    {"file": "codex-reviewer", "name": "Rex", "role": "second reviewer", "room": "Review room", "robot": True},
+    {"file": "codex-adversarial", "name": "Sol", "role": "adversarial reviewer", "room": "Review room", "robot": True},
+    {"file": "verifier", "name": "Vera", "role": "verifier", "room": "Checks"},
+    {"file": "cost-checker", "name": "Penny", "role": "cost checker", "room": "Checks"},
+    {"file": "infra-checker", "name": "Terra", "role": "infra checker", "room": "Checks"},
+    {"file": "ux-expert", "name": "Uma", "role": "UX expert", "room": "Studio"},
+    {"file": "ui-expert", "name": "Ivy", "role": "UI expert", "room": "Studio"},
+    {"file": "qa-tester", "name": "Quinn", "role": "QA tester", "room": "Studio"},
+    {"file": "project-manager", "name": "Pim", "role": "project manager", "room": "Back office"},
+    {"file": "ticket-writer", "name": "Tess", "role": "ticket writer", "room": "Back office"},
+    {"file": "prior-art-reader", "name": "Archie", "role": "prior-art reader", "room": "Back office"},
+    {"file": "comms-expert", "name": "Mira", "role": "comms expert", "room": "Back office"},
+    {"file": "janitor", "name": "Jules", "role": "janitor", "room": "Back office"},
+]
+ROSTER, BY_STEM, BY_NAME = [], {}, {}
+CONFIG = {"root": "~/Work", "port": 4477, "tailscale": False,
+          "notify": {"ntfy_url": "", "detail": False, "link": ""}, "roster": None}
+
+
+def load_config():
+    path = HERE / "config.json"
+    if path.is_file():
+        try:
+            user = json.loads(path.read_text())
+        except ValueError as e:
+            sys.exit(f"config.json is not valid JSON: {e}")
+        for key, value in user.items():
+            if isinstance(CONFIG.get(key), dict) and isinstance(value, dict):
+                CONFIG[key].update(value)
+            else:
+                CONFIG[key] = value
+    ROSTER.clear()
+    for r in CONFIG["roster"] or DEFAULT_ROSTER:
+        room = r.get("room") if r.get("room") in ROOMS else "Back office"
+        ROSTER.append((r["file"], r["name"], r.get("role", r["file"]), room, bool(r.get("robot"))))
+    BY_STEM.clear(); BY_STEM.update({r[0]: r for r in ROSTER})
+    BY_NAME.clear(); BY_NAME.update({r[1].lower(): r for r in ROSTER})
+
+
+def lead():
+    """The agent that stands for your own main sessions: the coordinator, else the first one."""
+    return BY_STEM.get("coordinator") or ROSTER[0]
+
+
+RECENT_SECONDS = 10 * 60          # a report written this recently counts as "just wrote"
+TICKET_WINDOW = 7 * 24 * 3600     # tickets touched within this window are listed
+SCAN_DEPTH = 4
+
+STATUS_RE = re.compile(r"^Status:\s*(pass|fail|blocked)\b:?\s*(.*)$", re.I | re.M)
+ROUND_RE = re.compile(r"^## Round (\d+)", re.M)
+LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+NEEDS_RE = re.compile(
+    r"waiting (for|on) the user|waits for the user|\buser: |ready to merge|ON HOLD|"
+    r"needs the user|user's (go|ruling)|for the user to",
+    re.I,
+)
+NEEDS_HEADING_RE = re.compile(r"waiting (for|on) the user|blocked", re.I)
+
+
+def find_workspaces(root: Path):
+    found = []
+    root_depth = len(root.parts)
+    for dirpath, dirnames, _ in os.walk(root):
+        depth = len(Path(dirpath).parts) - root_depth
+        if ".agent-work" in dirnames:
+            found.append(Path(dirpath) / ".agent-work")
+        dirnames[:] = [
+            d for d in dirnames
+            if not d.startswith(".") and d not in ("node_modules", "worktrees", "ngp-worktrees")
+        ] if depth < SCAN_DEPTH else []
+    return sorted(found)
+
+
+def clean(text: str) -> str:
+    text = LINK_RE.sub(r"\1", text)
+    return re.sub(r"[*`]", "", text).strip()
+
+
+def board_needs(board: Path):
+    """Lines on a board that look like they wait on the user. A text match, not a fact."""
+    try:
+        lines = board.read_text(errors="replace").splitlines()
+    except OSError:
+        return []
+    items, heading, heading_hit, skip = [], "", False, False
+    for line in lines:
+        s = line.strip()
+        if s.startswith("#"):
+            heading = clean(s.lstrip("#"))
+            heading_hit = bool(NEEDS_HEADING_RE.search(heading))
+            skip = bool(re.search(r"\bdone\b|merged|archive|backlog", heading, re.I))
+            continue
+        if skip:
+            continue
+        is_row = s.startswith("|") and not re.match(r"^\|[\s:|-]+\|$", s)
+        is_bullet = s.startswith("- ")
+        if not (is_row or is_bullet):
+            continue
+        if is_row:
+            cells = [clean(c) for c in s.strip("|").split("|")]
+            if cells and cells[0].lower() in ("ticket", "issue", "item", "slice"):
+                continue
+            cells = [c for c in cells if c and c != "-"]
+            if not cells:
+                continue
+            text = " · ".join(cells)
+        else:
+            text = clean(s[2:])
+        if not text or text.lower() == "(none)":
+            continue
+        if heading_hit or NEEDS_RE.search(text):
+            items.append({"section": heading[:60], "text": text[:320]})
+        if len(items) >= 15:
+            break
+    return items
+
+
+def read_report(path: Path):
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return None, "", 1
+    statuses = STATUS_RE.findall(text)
+    rounds = [int(n) for n in ROUND_RE.findall(text)]
+    kind, why = (statuses[-1][0].lower(), statuses[-1][1].strip()) if statuses else (None, "")
+    return kind, why[:160], max(rounds) if rounds else 1
+
+
+def ticket_title(folder: Path) -> str:
+    for name in ("brief.md", "issue.md"):
+        f = folder / name
+        if f.is_file():
+            try:
+                with f.open(errors="replace") as fh:
+                    for _ in range(12):
+                        line = fh.readline()
+                        if line.startswith("#"):
+                            return clean(line.lstrip("#"))[:140]
+            except OSError:
+                pass
+    return ""
+
+
+def scan_workspace(aw: Path, root: Path, now: float):
+    repo_dir = aw.parent
+    rel = repo_dir.relative_to(root).parts
+    customer = rel[0][2:] if rel and rel[0].startswith("C-") else (rel[0] if rel else "")
+    repo = rel[-1] if len(rel) > 1 else "(workspace)"
+    board = aw / "board.md"
+    ws = {
+        "customer": customer,
+        "repo": repo,
+        "path": str(repo_dir),
+        "boardMtime": board.stat().st_mtime if board.is_file() else None,
+        "needs": board_needs(board) if board.is_file() else [],
+        "tickets": [],
+    }
+    tickets = aw / "tickets"
+    if not tickets.is_dir():
+        return ws
+    for folder in tickets.iterdir():
+        if not folder.is_dir():
+            continue
+        reports, latest = [], 0.0
+        for f in folder.glob("*.md"):
+            try:
+                mtime = f.stat().st_mtime
+            except OSError:
+                continue
+            latest = max(latest, mtime)
+            who = lead() if f.stem == "brief" else BY_STEM.get(f.stem)
+            if not who:
+                continue
+            kind, why, rounds = (None, "", 1) if f.stem == "brief" else read_report(f)
+            reports.append({
+                "file": f.name, "agent": who[1], "role": who[2],
+                "mtime": mtime, "status": kind, "why": why, "round": rounds,
+            })
+        if not reports or now - latest > TICKET_WINDOW:
+            continue
+        reports.sort(key=lambda r: r["mtime"])
+        ws["tickets"].append({
+            "id": folder.name, "title": ticket_title(folder),
+            "mtime": latest, "reports": reports,
+        })
+    ws["tickets"].sort(key=lambda t: -t["mtime"])
+    return ws
+
+
+def herdr_terminals():
+    try:
+        out = subprocess.run(
+            ["hc", "ls", "--json"], capture_output=True, text=True, timeout=5
+        )
+        data = json.loads(out.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return None, f"hc ls failed: {e}"
+    keep = ("address", "name", "agent", "cwd", "status", "where", "turn", "parent")
+    return [{k: t.get(k) for k in keep} for t in data.get("terminals", [])], None
+
+
+USAGE_FILE = STATE_DIR / "agent-office-usage.json"
+USAGE_WINDOWS = (("five_hour", "five", "5-hour"), ("seven_day", "week", "Week"))
+
+
+def read_usage(now, path=None):
+    """Plan limits as last saved by usage-statusline.sh (Claude Code's status line)."""
+    try:
+        data = json.loads((path or USAGE_FILE).read_text())
+    except (OSError, ValueError):
+        return {"windows": [], "note": "No usage data yet. It appears after the next reply in any Claude Code session."}
+    windows = []
+    for src, key, label in USAGE_WINDOWS:
+        w = (data.get("rate_limits") or {}).get(src) or {}
+        used, resets = w.get("used_percentage"), w.get("resets_at")
+        if used is None or (resets and resets < now):
+            continue   # a window whose reset time has passed is no longer true
+        windows.append({"key": key, "label": label, "usedPct": used, "resetsAt": resets})
+    age = now - (data.get("asOf") or 0)
+    note = ""
+    if not windows:
+        note = "Usage data is out of date. It refreshes after the next reply in any Claude Code session."
+    elif age > 15 * 60:
+        note = "as of " + time.strftime("%H:%M", time.localtime(data["asOf"]))
+    return {"windows": windows, "note": note, "asOf": data.get("asOf")}
+
+
+def read_costs(root: Path, now):
+    """Spend per project, from cumulative per-session cost snapshots. Prices are API list prices."""
+    home = str(Path.home())
+    sources = [Path.home() / ".claude" / "metrics" / "costs.jsonl", STATE_DIR / "agent-office-cost.jsonl"]
+    path = next((p for p in sources if p.is_file()), None)
+    if not path:
+        return {"today": None, "week": None, "byProject": [], "note": "No cost data yet. It builds up as sessions run."}
+    enc = (home + "/").replace("/", "-")
+    enc_root = (str(root) + "/").replace("/", "-")
+    midnight = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+    week_ago = now - 7 * 86400
+    # Claude Code names a transcript folder after its working folder, with every "/" and "." turned
+    # into "-". Match that against the real folders under the root to get the name back.
+    names = {}
+    try:
+        for a in root.iterdir():
+            if a.is_dir() and not a.name.startswith("."):
+                names[re.sub(r"[^A-Za-z0-9]", "-", a.name)] = a.name
+                for b in a.iterdir():
+                    if b.is_dir() and not b.name.startswith("."):
+                        names[re.sub(r"[^A-Za-z0-9]", "-", f"{a.name}/{b.name}")] = f"{a.name}/{b.name}"
+    except OSError:
+        pass
+    sessions = {}
+    try:
+        with path.open("rb") as fh:
+            fh.seek(max(0, path.stat().st_size - 6_000_000))
+            lines = fh.read().decode(errors="replace").splitlines()[1:]
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            r = json.loads(line)
+            cost = float(r.get("estimated_cost_usd", r.get("cost")) or 0)
+            ts = r["timestamp"]
+            ts = ts if isinstance(ts, (int, float)) else calendar.timegm(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S"))
+        except (ValueError, KeyError, TypeError):
+            continue
+        if r.get("cwd"):
+            where = r["cwd"]
+            where = where[len(str(root)) + 1:] if where.startswith(str(root) + "/") else Path(where).name
+            project = "/".join(where.split("/")[:2]) or "(root)"
+        else:
+            folder = Path(r.get("transcript_path", "")).parent.name + "-"
+            project = folder[len(enc_root):] if folder.startswith(enc_root) else folder[len(enc):] if folder.startswith(enc) else folder
+            project = project.strip("-") or "(root)"
+            hit = max((k for k in names if project == k or project.startswith(k + "-")), key=len, default=None)
+            project = names[hit] if hit else project
+        s = sessions.setdefault(r.get("session_id"), {"project": project, "before_day": 0.0, "before_week": 0.0, "last": 0.0})
+        if ts < midnight:
+            s["before_day"] = cost
+        if ts < week_ago:
+            s["before_week"] = cost
+        s["last"] = cost
+    by = {}
+    for s in sessions.values():
+        row = by.setdefault(s["project"], {"project": s["project"], "today": 0.0, "week": 0.0})
+        row["today"] += max(0.0, s["last"] - s["before_day"])
+        row["week"] += max(0.0, s["last"] - s["before_week"])
+    rows = sorted((r for r in by.values() if r["week"] >= 0.01), key=lambda r: -r["week"])
+    return {"today": sum(r["today"] for r in rows), "week": sum(r["week"] for r in rows), "byProject": rows[:12],
+            "note": "What the sessions would cost at API list prices; on a subscription you do not pay this. Per project, not per ticket."}
+
+
+class Hooks:
+    """Claude Code sessions as reported by hook.sh. Gives live subagents, and stands in for
+    Herdr where that is not installed."""
+
+    def __init__(self):
+        self.sessions, self.guests = {}, []
+
+    def event(self, e, now):
+        sid, ev = e.get("session_id"), e.get("hook_event_name")
+        if not sid or not ev:
+            return
+        if ev == "SessionEnd":
+            self.sessions.pop(sid, None)
+            return
+        s = self.sessions.setdefault(sid, {"cwd": "", "state": "present", "subs": {}, "turn": 0, "msg": "", "agent": None})
+        s["last"], s["cwd"] = now, e.get("cwd") or s["cwd"]
+        if ev == "SubagentStart":
+            s["subs"][e.get("agent_id")] = {"type": e.get("agent_type") or "agent", "since": now}
+        elif ev == "SubagentStop":
+            s["subs"].pop(e.get("agent_id"), None)
+        elif e.get("agent_id"):
+            return                     # an ordinary event from inside a subagent says nothing about the session
+        elif ev == "SessionStart":
+            s["agent"] = e.get("agent_type") or s["agent"]
+        elif ev == "UserPromptSubmit":
+            s["state"], s["turn"], s["msg"] = "working", s["turn"] + 1, ""
+        elif ev == "Stop":
+            s["state"], s["msg"] = "done", (e.get("last_assistant_message") or "")[-1500:]
+        elif ev == "Notification":
+            kind = e.get("notification_type")
+            if kind in ("permission_prompt", "agent_needs_input"):
+                s["state"], s["msg"] = "blocked", e.get("message") or ""
+            elif kind == "idle_prompt" and s["state"] == "working":
+                s["state"] = "done"
+
+    def prune(self, now):
+        for sid in [k for k, s in self.sessions.items() if now - s.get("last", now) > 6 * 3600]:
+            del self.sessions[sid]
+        for s in self.sessions.values():
+            for aid in [k for k, sub in s["subs"].items() if now - sub["since"] > 2 * 3600]:
+                del s["subs"][aid]
+
+    def as_terminals(self):
+        """Sessions in the shape of Herdr terminals, for machines without Herdr."""
+        return [{"address": sid[:8], "name": None, "agent": "claude-code", "cwd": s["cwd"], "status": s["state"],
+                 "where": Path(s["cwd"]).name or "session", "turn": s["turn"], "parent": None, "msg": s["msg"],
+                 "agentType": s["agent"]} for sid, s in self.sessions.items()]
+
+
+class Notifier:
+    """Push to a phone through ntfy when a question opens. Off unless notify.ntfy_url is set."""
+
+    def __init__(self):
+        self.last = 0.0
+
+    def info(self):
+        url = CONFIG["notify"].get("ntfy_url") or ""
+        return {"enabled": bool(url), "topic": url}
+
+    def send(self, title, body, force=False):
+        url = CONFIG["notify"].get("ntfy_url")
+        if not url or (not force and time.time() - self.last < 20):
+            return False, "Notifications are off." if not url else "Too soon after the last one."
+        self.last = time.time()
+        headers = {"Title": title, "Tags": "bell"}
+        if CONFIG["notify"].get("link"):
+            headers["Click"] = CONFIG["notify"]["link"].rstrip("/") + "/#needs"
+        try:
+            req = urllib.request.Request(url, data=body.encode(), headers=headers, method="POST")
+            urllib.request.urlopen(req, timeout=8).read()
+            return True, ""
+        except (OSError, ValueError) as e:
+            return False, f"ntfy did not accept it: {e}"
+
+    def question(self, item, open_count):
+        # By default the push says nothing about your work: it leaves this machine.
+        if CONFIG["notify"].get("detail"):
+            what = "stopped on a prompt" if item["kind"] == "blocked" else "is waiting for your reply"
+            body = f"{item['name']} {what}."
+        else:
+            body = "An agent is waiting for you."
+        if open_count > 1:
+            body += f" {open_count} open questions."
+        threading.Thread(target=self.send, args=("Agent office", body), daemon=True).start()
+
+
+def build_agents(workspaces, terminals, now, hooks=None):
+    agents = {
+        r[1]: {"name": r[1], "role": r[2], "room": r[3], "robot": r[4], "state": "away", "now": [], "last": None}
+        for r in ROSTER
+    }
+    pm = BY_STEM.get("project-manager")
+    # 1. what each agent last wrote, from the report files
+    for ws in workspaces:
+        for t in ws["tickets"]:
+            for rep in t["reports"]:
+                a = agents[rep["agent"]]
+                entry = {
+                    "ticket": t["id"], "title": t["title"], "repo": ws["repo"],
+                    "customer": ws["customer"], "mtime": rep["mtime"],
+                    "status": rep["status"], "why": rep["why"], "via": "report",
+                }
+                if not a["last"] or rep["mtime"] > a["last"]["mtime"]:
+                    a["last"] = entry
+                if now - rep["mtime"] <= RECENT_SECONDS:
+                    a["now"].append(entry)
+                    a["state"] = "recent"
+        if ws["boardMtime"] and pm:
+            a = agents[pm[1]]
+            entry = {"ticket": "board", "title": "", "repo": ws["repo"], "customer": ws["customer"],
+                     "mtime": ws["boardMtime"], "status": None, "why": "", "via": "report"}
+            if not a["last"] or entry["mtime"] > a["last"]["mtime"]:
+                a["last"] = entry
+    # 2. live Herdr terminals: a name like "bo-dit-5312" belongs to Bo, other agent sessions to Cora
+    rank = {"away": 0, "present": 1, "recent": 2, "working": 3, "blocked": 4}
+    for term in terminals or []:
+        name = (term.get("name") or "").lower()
+        m = re.match(r"([a-z]+?)\d*-(.+)$", name)
+        who = BY_NAME.get(m.group(1)) if m else None
+        if not who:
+            if term.get("agent") in (None, "zsh", "bash", "sh", "fish"):
+                continue
+            who = BY_STEM.get(term.get("agentType")) or lead()
+        a = agents[who[1]]
+        status = term.get("status") or "idle"
+        a["now"].append({
+            "ticket": m.group(2).upper() if (m and BY_NAME.get(m.group(1))) else (term.get("where") or term.get("address")),
+            "title": "", "repo": Path(term.get("cwd") or "").name, "customer": "",
+            "mtime": now, "status": status, "why": "", "via": "terminal",
+            "address": term.get("address"),
+        })
+        live = "blocked" if status in ("blocked", "error") else ("working" if status == "working" else "present")
+        if rank[live] > rank[a["state"]]:
+            a["state"] = live
+    # 3. subagents running inside a session right now, as the hooks report them
+    for s in (hooks.sessions.values() if hooks else []):
+        for sub in s["subs"].values():
+            kind = sub["type"]
+            who = BY_STEM.get(kind) or BY_STEM.get(kind.split(":")[-1])
+            if who:
+                a = agents[who[1]]
+            else:                      # an agent type that is not on the roster visits as a guest
+                name = kind.split(":")[-1][:18]
+                if name not in hooks.guests and len(hooks.guests) < 8:
+                    hooks.guests.append(name)
+                if name not in hooks.guests:
+                    continue
+                a = agents.setdefault(name, {"name": name, "role": "guest", "room": "Back office", "robot": False,
+                                             "state": "away", "now": [], "last": None})
+            a["now"].append({"ticket": Path(s["cwd"]).name or "session", "title": "", "repo": "", "customer": "",
+                             "mtime": sub["since"], "status": "working", "why": "", "via": "subagent"})
+            if rank["working"] > rank[a["state"]]:
+                a["state"] = "working"
+    for name in (hooks.guests if hooks else []):
+        agents.setdefault(name, {"name": name, "role": "guest", "room": "Back office", "robot": False,
+                                 "state": "away", "now": [], "last": None})
+    for a in agents.values():
+        a["now"].sort(key=lambda e: (e["via"] == "report", -e["mtime"]))
+    return list(agents.values())
+
+
+SHELLS = (None, "zsh", "bash", "sh", "fish")
+ALLOWED_KEYS = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "y", "n", "enter", "esc", "up", "down", "tab"}
+QLOG = HERE / "data" / "questions.jsonl"
+
+
+def hc(*args, timeout=10):
+    try:
+        out = subprocess.run(["hc", *args], capture_output=True, text=True, timeout=timeout)
+        return out.returncode, out.stdout, out.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+
+
+def read_screen(address):
+    code, out, _ = hc("read", "--json", "--lines", "0", address)
+    try:
+        text = json.loads(out).get("text", "") if code == 0 else ""
+    except ValueError:
+        text = ""
+    lines = [l.rstrip() for l in text.splitlines()]
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines[-45:])
+
+
+class Questions:
+    """A terminal that is blocked, or has finished its turn, is a question for the user.
+    Each one is logged once, with the screen it showed and how it was answered."""
+
+    def __init__(self, path=QLOG):
+        self.path, self.items, self.prev, self.screen_at = path, [], {}, {}
+        self.started, self.hooked = False, set()
+        try:
+            self.items = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+        except (OSError, ValueError):
+            pass
+
+    def save(self):
+        self.items = self.items[-500:]
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text("".join(json.dumps(i) + "\n" for i in self.items))
+        tmp.replace(self.path)
+
+    def sync(self, terminals, now, on_new=None):
+        changed, waiting = False, {}
+        for t in terminals:
+            if t.get("agent") in SHELLS:
+                continue
+            status = t.get("status")
+            kind = "blocked" if status in ("blocked", "error") else ("reply" if status == "done" else None)
+            sig = (status, t.get("turn"))
+            entered = self.prev.get(t["address"]) != sig
+            self.prev[t["address"]] = sig
+            if not kind:
+                continue
+            key = f"{t['address']}:{t.get('turn')}:{kind}"
+            waiting[t["address"]] = key
+            if "msg" in t:
+                self.hooked.add(t["address"])
+            known = any(i["key"] == key for i in self.items)
+            is_open = any(i["key"] == key and i["status"] == "open" for i in self.items)
+            if not known or (entered and not is_open and kind == "blocked"):
+                self.items.append({
+                    "id": secrets.token_hex(6), "key": key, "address": t["address"],
+                    "name": t.get("name") or t.get("where") or t["address"], "where": t.get("where"),
+                    "cwd": t.get("cwd"), "kind": kind, "askedAt": now, "status": "open",
+                    "screen": t["msg"] if "msg" in t else read_screen(t["address"]),
+                    "answer": None, "answeredAt": None,
+                })
+                if on_new and self.started:
+                    on_new(self.items[-1], sum(1 for i in self.items if i["status"] == "open"))
+                self.screen_at[key] = now
+                changed = True
+        for i in self.items:
+            if i["status"] != "open":
+                continue
+            if waiting.get(i["address"]) != i["key"]:
+                i.update(status="closed", answer="(handled in Herdr, not from this page)", answeredAt=now)
+                changed = True
+            elif i["address"] in self.hooked:
+                pass                   # no screen to read: the hook gave us the message
+            elif now - self.screen_at.get(i["key"], 0) > 20:
+                self.screen_at[i["key"]] = now
+                screen = read_screen(i["address"])
+                if screen and screen != i["screen"]:
+                    i["screen"], changed = screen, True
+        self.started = True            # questions found at startup are not news
+        if changed:
+            self.save()
+
+    def answer(self, qid, text, keys, now):
+        item = next((i for i in self.items if i["id"] == qid), None)
+        if not item or item["status"] != "open":
+            return False, "This question is no longer open."
+        if keys:
+            if item["kind"] != "blocked" or not all(k in ALLOWED_KEYS for k in keys) or len(keys) > 6:
+                return False, "Those keys are not allowed here."
+            code, _, err = hc("keys", item["address"], *keys)
+            shown = "keys: " + " ".join(keys)
+        else:
+            text = (text or "").strip()
+            if not text or len(text) > 4000:
+                return False, "The answer is empty or too long."
+            if item["kind"] == "blocked":
+                return False, "A blocked terminal takes keys, not text."
+            code, _, err = hc("send", item["address"], text)
+            shown = text
+        if code != 0:
+            return False, f"Herdr refused it: {err or 'exit ' + str(code)}"
+        item.update(status="answered", answer=shown, answeredAt=now)
+        self.save()
+        return True, ""
+
+    def listing(self):
+        opened = [i for i in self.items if i["status"] == "open"]
+        done = [i for i in self.items if i["status"] != "open"][-40:]
+        return {"open": opened, "history": [{k: v for k, v in i.items() if k != "screen"} for i in reversed(done)]}
+
+
+class State:
+    def __init__(self, root: Path):
+        self.root = root
+        self.lock = threading.Lock()
+        self.cache, self.cache_at = None, 0.0
+        self.dirs, self.dirs_at = [], 0.0
+        self.questions, self.hooks, self.notifier = Questions(), Hooks(), Notifier()
+        self.herdr = shutil.which("hc") is not None
+        self.targets = set()
+        # One stable token: the page gets it embedded, hook.sh reads it from this file.
+        token_file = STATE_DIR / "agent-office-token"
+        try:
+            self.token = token_file.read_text().strip()
+        except OSError:
+            self.token = ""
+        if len(self.token) < 20:
+            self.token = secrets.token_urlsafe(24)
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            token_file.write_text(self.token)
+            token_file.chmod(0o600)
+
+    def hook(self, event):
+        with self.lock:
+            self.hooks.event(event, time.time())
+            self.cache = None
+
+    def message(self, address, text):
+        text = (text or "").strip()
+        if address not in self.targets:
+            return False, "That terminal is not one of your agent sessions."
+        if not text or len(text) > 8000:
+            return False, "The message is empty or too long."
+        code, _, err = hc("send", address, text)
+        return (True, "") if code == 0 else (False, f"Herdr refused it: {err or 'exit ' + str(code)}")
+
+    def answer(self, qid, text, keys):
+        with self.lock:
+            ok, msg = self.questions.answer(qid, text, keys, time.time())
+            self.cache = None
+            return ok, msg
+
+    def get(self):
+        with self.lock:
+            now = time.time()
+            if self.cache and now - self.cache_at < 3:
+                return self.cache
+            if now - self.dirs_at > 60:
+                self.dirs, self.dirs_at = find_workspaces(self.root), now
+            workspaces = [scan_workspace(d, self.root, now) for d in self.dirs]
+            self.hooks.prune(now)
+            if self.herdr:
+                terminals, herdr_error = herdr_terminals()
+            else:                      # no Herdr on this machine: the hooks are the source of live state
+                terminals, herdr_error = self.hooks.as_terminals(), None
+            if terminals is not None:
+                self.questions.sync(terminals, now, self.notifier.question)
+            agent_terms = [t for t in terminals or [] if t.get("agent") not in SHELLS]
+            self.targets = {t["address"] for t in agent_terms} if self.herdr else set()
+            self.cache = {
+                "now": now, "root": str(self.root), "herdrError": herdr_error,
+                "recentSeconds": RECENT_SECONDS,
+                "mode": {"herdr": self.herdr, "hooks": bool(self.hooks.sessions)},
+                "terminals": terminals or [],
+                "targets": [{"address": t["address"], "label": t.get("name") or t.get("where") or t["address"],
+                             "status": t.get("status") or "idle"} for t in agent_terms] if self.herdr else [],
+                "agents": build_agents(workspaces, terminals, now, self.hooks),
+                "workspaces": workspaces,
+                "usage": read_usage(now),
+                "cost": read_costs(self.root, now),
+                "notify": self.notifier.info(),
+                "questions": self.questions.listing(),
+                "canFocus": shutil.which("herdr-app") is not None,
+            }
+            self.cache_at = now
+            return self.cache
+
+
+class Tailnet:
+    """With --tailscale the page is also reachable through `tailscale serve`, which proxies
+    tailnet traffic to this server. Only this machine's own Tailscale user is let in that way."""
+
+    def __init__(self, enabled):
+        self.enabled, self.host, self.login, self.checked = enabled, None, None, 0.0
+
+    def refresh(self):
+        if not self.enabled or (self.host and self.login) or time.time() - self.checked < 30:
+            return
+        self.checked = time.time()
+        try:
+            out = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=5)
+            data = json.loads(out.stdout)
+            me = data["Self"]
+            self.host = (me.get("DNSName") or "").rstrip(".").lower() or None
+            self.login = (data.get("User") or {}).get(str(me.get("UserID")), {}).get("LoginName")
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+            pass
+
+    def allows(self, headers):
+        """True if this request came through tailscale serve from the owner."""
+        self.refresh()
+        host = (headers.get("Host") or "").split(":")[0].lower()
+        return bool(self.enabled and self.host and host == self.host
+                    and self.login and headers.get("Tailscale-User-Login") == self.login)
+
+
+def make_handler(state: State, tailnet: Tailnet):
+    class Handler(BaseHTTPRequestHandler):
+        def allowed(self):
+            port = self.server.server_address[1]
+            local = self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
+            # tailscale serve adds these headers; a direct local request must not carry them
+            proxied = "Tailscale-User-Login" in self.headers or "X-Forwarded-For" in self.headers
+            return (local and not proxied) or tailnet.allows(self.headers)
+
+        def _send(self, code, body: bytes, ctype: str):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if not self.allowed():
+                return self._send(403, b"forbidden", "text/plain")
+            path = self.path.split("?")[0]
+            if path == "/api/state":
+                self._send(200, json.dumps(state.get()).encode(), "application/json")
+            elif path in ("/", "/index.html"):
+                page = (HERE / "index.html").read_text().replace("__OFFICE_TOKEN__", state.token)
+                self._send(200, page.encode(), "text/html; charset=utf-8")
+            elif path == "/manifest.json":
+                self._send(200, json.dumps({"name": "Agent office", "short_name": "Office", "display": "standalone",
+                                            "start_url": "/", "background_color": "#12122a", "theme_color": "#12122a"}).encode(),
+                           "application/manifest+json")
+            elif path in ("/office3d.js", "/vendor/three.module.min.js"):
+                self._send(200, (HERE / path.lstrip("/")).read_bytes(), "text/javascript; charset=utf-8")
+            else:
+                self._send(404, b"not found", "text/plain")
+
+        def do_POST(self):
+            # Only this page may act: same host, and the token only this page was given.
+            if not self.allowed() or \
+                    not secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token):
+                return self._send(403, b'{"ok":false,"error":"forbidden"}', "application/json")
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length)) if 0 < length < 2_000_000 else {}
+            except ValueError:
+                body = {}
+            path = self.path.split("?")[0]
+            if not isinstance(body, dict):
+                body = {}
+            if path == "/api/hook":
+                state.hook(body)
+                return self._send(200, b'{"ok":true}', "application/json")
+            if path == "/api/message":
+                ok, msg = state.message(str(body.get("address", "")), body.get("text"))
+            elif path == "/api/notify-test":
+                ok, msg = state.notifier.send("Agent office", "Test: notifications work.", force=True)
+            elif path == "/api/answer":
+                keys = body.get("keys") if isinstance(body.get("keys"), list) else None
+                ok, msg = state.answer(str(body.get("id", "")), body.get("text"), keys)
+            elif path == "/api/focus" and re.fullmatch(r"[a-z0-9]{1,12}", str(body.get("address", ""))):
+                try:
+                    out = subprocess.run(["herdr-app", "do", "agent.focus", "--terminal", body["address"]],
+                                         capture_output=True, text=True, timeout=10)
+                    ok, msg = out.returncode == 0, out.stderr.strip() or out.stdout.strip()
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    ok, msg = False, str(e)
+            else:
+                return self._send(404, b'{"ok":false,"error":"not found"}', "application/json")
+            self._send(200, json.dumps({"ok": ok, "error": "" if ok else msg}).encode(), "application/json")
+
+        def log_message(self, *args):
+            pass
+
+    return Handler
+
+
+HOOK_EVENTS = ("SessionStart", "SessionEnd", "UserPromptSubmit", "Stop", "Notification", "SubagentStart", "SubagentStop")
+LABEL = "local.agent-office"
+SETTINGS = Path.home() / ".claude" / "settings.json"
+
+
+def write_settings(change):
+    """Apply `change` to Claude Code's settings.json, keeping a one-time backup."""
+    try:
+        data = json.loads(SETTINGS.read_text()) if SETTINGS.is_file() else {}
+    except ValueError:
+        sys.exit(f"{SETTINGS} is not valid JSON; fix it first. Nothing was changed.")
+    backup = SETTINGS.with_name("settings.json.before-agent-office")
+    if SETTINGS.is_file() and not backup.exists():
+        backup.write_text(SETTINGS.read_text())
+    change(data)
+    SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SETTINGS.with_name(SETTINGS.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(SETTINGS)
+
+
+def install(port):
+    hook, status = str(HERE / "hook.sh"), str(HERE / "usage-statusline.sh")
+    notes = []
+
+    def change(data):
+        current = (data.get("statusLine") or {}).get("command")
+        if not current:
+            data["statusLine"] = {"type": "command", "command": status}
+            notes.append("status line added (it saves the plan limits and session costs)")
+        elif current != status:
+            notes.append(f"you already have another status line ({current}); left as it is, "
+                         "so usage and cost stay empty unless it calls usage-statusline.sh")
+        hooks = data.setdefault("hooks", {})
+        for ev in HOOK_EVENTS:
+            entries = [e for e in hooks.get(ev, []) if not any(hook in (h.get("command") or "") for h in e.get("hooks", []))]
+            entries.append({"hooks": [{"type": "command", "command": f'"{hook}" {port}', "async": True}]})
+            hooks[ev] = entries
+        notes.append("hooks added for " + ", ".join(HOOK_EVENTS))
+
+    write_settings(change)
+    if sys.platform == "darwin":
+        tools = [shutil.which(t) for t in ("hc", "tailscale", "jq", "curl")]
+        path = list(dict.fromkeys([str(Path(t).parent) for t in tools if t] + ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]))
+        log = Path.home() / "Library" / "Logs" / "agent-office.log"
+        plist = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        plist.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>ProgramArguments</key>
+  <array><string>{shutil.which("python3") or sys.executable}</string><string>{HERE / "server.py"}</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>{":".join(path)}</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
+</dict>
+</plist>
+""")
+        domain = f"gui/{os.getuid()}"
+        subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
+        out = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+        notes.append("starts at login and is running now" if out.returncode == 0 else f"launchctl refused: {out.stderr.strip()}")
+    else:
+        notes.append("start at login is only set up on macOS; elsewhere run `python3 server.py` from your own service manager")
+    if CONFIG["tailscale"]:
+        notes.append(f"for your tailnet, run once: tailscale serve --bg {port}")
+    print("Agent office installed:\n  - " + "\n  - ".join(notes) + f"\nOpen http://127.0.0.1:{port}")
+
+
+def uninstall():
+    hook, status = str(HERE / "hook.sh"), str(HERE / "usage-statusline.sh")
+
+    def change(data):
+        if (data.get("statusLine") or {}).get("command") == status:
+            del data["statusLine"]
+        hooks = data.get("hooks") or {}
+        for ev in list(hooks):
+            hooks[ev] = [e for e in hooks[ev] if not any(hook in (h.get("command") or "") for h in e.get("hooks", []))]
+            if not hooks[ev]:
+                del hooks[ev]
+        if "hooks" in data and not hooks:
+            del data["hooks"]
+
+    write_settings(change)
+    if sys.platform == "darwin":
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
+        (Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist").unlink(missing_ok=True)
+    print("Agent office removed from login items and from Claude Code's settings. "
+          "If you used it: tailscale serve --https=443 off")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("command", nargs="?", choices=("run", "install", "uninstall"), default="run")
+    ap.add_argument("--port", type=int, help="default 4477, or `port` in config.json")
+    ap.add_argument("--root", help="folder to scan for .agent-work, default ~/Work or `root` in config.json")
+    ap.add_argument("--tailscale", action="store_true",
+                    help="also accept requests proxied by `tailscale serve`, from this machine's own Tailscale user only")
+    args = ap.parse_args()
+    load_config()
+    port = args.port or int(CONFIG["port"])
+    CONFIG["tailscale"] = bool(args.tailscale or CONFIG["tailscale"])
+    if args.command == "install":
+        return install(port)
+    if args.command == "uninstall":
+        return uninstall()
+    state = State(Path(args.root or CONFIG["root"]).expanduser().resolve())
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(state, Tailnet(CONFIG["tailscale"])))
+    print(f"Agent office on http://127.0.0.1:{port}  (reading {state.root})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,109 @@
+# Agent office
+
+A local page that shows what your Claude Code agents are doing, as a small 3D office, and
+lets you answer the ones that wait on you, also from your phone.
+
+It has two views:
+
+- **Office**: every agent at a desk. You see who is working, who wrote a report, who is on a
+  break and who needs you.
+- **Needs you**: the questions that wait on you, with an answer box; failed reports; a box
+  to send a new message to a session; spend per project; the tickets of the last 7 days.
+
+There is no build step and no dependency to install: Python 3.9 or newer, plus `jq` and
+`curl` for the two small shell scripts. Three.js is included in `vendor/`.
+
+## Start
+
+```sh
+python3 server.py            # then open http://127.0.0.1:4477
+python3 server.py install    # start at login, add the status line and the hooks
+python3 server.py uninstall  # undo that
+```
+
+`install` changes three things, and `uninstall` reverts them:
+
+- `~/.claude/settings.json`: it adds hook entries that run `hook.sh`, and a status line
+  that runs `usage-statusline.sh` if you have none. A copy of the file from before the
+  first change is kept as `settings.json.before-agent-office`.
+- On macOS, a login item `~/Library/LaunchAgents/local.agent-office.plist`. The log is
+  `~/Library/Logs/agent-office.log`. On other systems, start `server.py` from your own
+  service manager.
+
+## Where the data comes from
+
+| Source | Gives | Needed |
+|---|---|---|
+| Claude Code hooks (`hook.sh`) | sessions, running subagents, "needs input" | `install` |
+| Status line (`usage-statusline.sh`) | plan limits left, cost per session | `install` |
+| Herdr (`hc`) | terminals, their screens, and answering from the page | optional |
+| `.agent-work/` folders | tickets, reports and their `Status:` lines, boards | optional |
+
+Without Herdr the page still shows sessions, subagents and questions, but it cannot type
+an answer into a terminal: you answer there yourself. Without `.agent-work/` folders the
+ticket panels stay empty.
+
+The plan limits appear only on a Claude subscription, after the first reply of a session.
+The spend figures are what the sessions would cost at API list prices.
+
+### The `.agent-work/` convention
+
+The page looks for folders named `.agent-work` up to four levels below the work root:
+
+```
+<repo>/.agent-work/
+  board.md                     free text; lines under a "Blocked" or "Waiting" heading are listed
+  tickets/<ticket>/brief.md    the task
+  tickets/<ticket>/<file>.md   one report per agent; <file> is the "file" of a roster entry
+```
+
+A report may hold a line `Status: pass`, `Status: fail: <why>` or `Status: blocked: <why>`.
+The last such line in the file is shown as the chip for that agent.
+
+## Settings
+
+Copy `config.example.json` to `config.json` and change what you need. Every key is optional.
+
+| Key | Meaning |
+|---|---|
+| `root` | Folder that is scanned for `.agent-work`. Default `~/Work`. |
+| `port` | Default 4477. Run `install` again after changing it. |
+| `tailscale` | `true` to allow access through `tailscale serve` (see below). |
+| `notify.ntfy_url` | An [ntfy](https://ntfy.sh) topic address. Empty means no notifications. |
+| `notify.detail` | `true` to name the session in the push. Default: a generic text. |
+| `notify.link` | Address of the page, so a tap on the push opens it. |
+| `roster` | Your team. Leave it out for the default team of 16. |
+
+A roster entry is `{ "file", "name", "role", "room", "robot" }`. `file` is both the name of
+the agent's report file and its Claude Code agent type, so a subagent of type `reviewer`
+lights up the entry with `"file": "reviewer"`. `room` is one of `Lead`, `Workshop`,
+`Review room`, `Checks`, `Studio`, `Back office`. The office has 18 desks; anyone beyond
+that stays in the break area. A subagent whose type is not on the roster visits as a guest.
+
+## Phone
+
+**Notifications.** Pick a long random topic name, set `notify.ntfy_url` to
+`https://ntfy.sh/<that name>`, install the ntfy app and subscribe to the same topic. A push
+is sent when a new question opens. Anyone who knows the topic name can read the pushes,
+which is why the default text says nothing about your work.
+
+**Access.** The server listens on this computer only. To open the page on your phone, use
+Tailscale: set `"tailscale": true`, run `tailscale serve --bg 4477` once, install Tailscale
+on the phone with the same account and open `https://<computer>.<tailnet>.ts.net`. Only the
+Tailscale user that owns the computer is let in. Do not use `tailscale funnel`: that would
+put a page that can type into your terminals on the public internet.
+
+## Safety
+
+- The server binds to `127.0.0.1`. Every request must come from the computer itself or,
+  in Tailscale mode, from the owner through `tailscale serve`.
+- Anything that acts (answer, message, hook event) also needs a token that only the page
+  and `hook.sh` have (`~/.claude/state/agent-office-token`).
+- An answer goes to the terminal that asked. A message goes only to one of your own agent
+  sessions. For a permission prompt the page sends single keys from a fixed list.
+- `data/questions.jsonl` keeps the last 500 questions with the text that was on screen.
+  It can hold anything your terminal showed; it is not in git.
+
+## Licence
+
+MIT, see `LICENSE`. `vendor/three.module.min.js` is three.js, also MIT, copyright the three.js authors.

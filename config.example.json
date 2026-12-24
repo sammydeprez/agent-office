@@ -1,0 +1,19 @@
+{
+  "root": "~/Work",
+  "port": 4477,
+  "tailscale": false,
+  "notify": {
+    "ntfy_url": "",
+    "detail": false,
+    "link": ""
+  },
+  "roster": [
+    { "file": "coordinator", "name": "Cora", "role": "coordinator", "room": "Lead" },
+    { "file": "builder", "name": "Bo", "role": "builder", "room": "Workshop" },
+    { "file": "reviewer", "name": "Remy", "role": "reviewer", "room": "Review room" },
+    { "file": "codex-reviewer", "name": "Rex", "role": "second reviewer", "room": "Review room", "robot": true },
+    { "file": "verifier", "name": "Vera", "role": "verifier", "room": "Checks" },
+    { "file": "ui-expert", "name": "Ivy", "role": "UI expert", "room": "Studio" },
+    { "file": "project-manager", "name": "Pim", "role": "project manager", "room": "Back office" }
+  ]
+}
