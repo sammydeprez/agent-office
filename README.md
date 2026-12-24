@@ -44,6 +44,7 @@ python3 server.py uninstall  # undo that
 |---|---|---|
 | Claude Code hooks (`hook.sh`) | sessions, running subagents, "needs input" | `install` |
 | Codex hooks (same `hook.sh`) | Codex sessions and their permission requests | `install`, then trust them with `/hooks` in Codex |
+| Antigravity hooks (same `hook.sh`) | Antigravity (`agy`) sessions: working or finished | `install` |
 | Status line (`usage-statusline.sh`) | plan limits left, cost per session | `install` |
 | Herdr (`hc`) | terminals, their screens, and answering from the page | optional |
 | `.agent-work/` folders | tickets, reports and their `Status:` lines, boards | optional |
@@ -88,11 +89,13 @@ Copy `config.example.json` to `config.json` and change what you need. Every key 
 | `notify.actions` | `true` to answer a stopped prompt from the push itself. See below. Default off. |
 | `roster` | Your team. Leave it out for the default team of 16. |
 
-A roster entry is `{ "file", "name", "role", "room", "robot", "codex" }`. The entry with
-`"codex": true` stands for every Codex session (by default the second reviewer); without
-one, Codex sessions count for the lead. `file` is both the name of
-the agent's report file and its Claude Code agent type, so a subagent of type `reviewer`
-lights up the entry with `"file": "reviewer"`. `room` is one of `Lead`, `Workshop`,
+A roster entry is `{ "file", "name", "role", "room", "robot", "tool" }`. `file` is both the
+name of the agent's report file and its Claude Code agent type, so a subagent of type
+`reviewer` lights up the entry with `"file": "reviewer"`. An entry with `"tool": "codex"` or
+`"tool": "antigravity"` stands for every session of that tool (by default the second
+reviewer stands for Codex); without one, Codex sessions count for the lead and Antigravity
+visits as a guest. Antigravity reports less than the others: no permission prompts and no
+session end, so its sessions only show working or finished. `room` is one of `Lead`, `Workshop`,
 `Review room`, `Checks`, `Studio`, `Back office`. The office has 18 desks; anyone beyond
 that stays in the break area. A subagent whose type is not on the roster visits as a guest.
 

@@ -42,7 +42,7 @@ DEFAULT_ROSTER = [
     {"file": "coordinator", "name": "Cora", "role": "coordinator", "room": "Lead"},
     {"file": "builder", "name": "Bo", "role": "builder", "room": "Workshop"},
     {"file": "reviewer", "name": "Remy", "role": "reviewer", "room": "Review room"},
-    {"file": "codex-reviewer", "name": "Rex", "role": "second reviewer", "room": "Review room", "robot": True, "codex": True},
+    {"file": "codex-reviewer", "name": "Rex", "role": "second reviewer", "room": "Review room", "robot": True, "tool": "codex"},
     {"file": "codex-adversarial", "name": "Sol", "role": "adversarial reviewer", "room": "Review room", "robot": True},
     {"file": "verifier", "name": "Vera", "role": "verifier", "room": "Checks"},
     {"file": "cost-checker", "name": "Penny", "role": "cost checker", "room": "Checks"},
@@ -78,14 +78,18 @@ def load_config(path=None):
     ROSTER.clear()
     for r in CONFIG["roster"] or DEFAULT_ROSTER:
         room = r.get("room") if r.get("room") in ROOMS else "Back office"
-        ROSTER.append((r["file"], r["name"], r.get("role", r["file"]), room, bool(r.get("robot")), bool(r.get("codex"))))
+        ROSTER.append((r["file"], r["name"], r.get("role", r["file"]), room, bool(r.get("robot")),
+                       r.get("tool") or ("codex" if r.get("codex") else "")))
     BY_STEM.clear(); BY_STEM.update({r[0]: r for r in ROSTER})
     BY_NAME.clear(); BY_NAME.update({r[1].lower(): r for r in ROSTER})
 
 
-def codex_agent():
-    """Who stands for a Codex session: the roster entry marked "codex", else the lead."""
-    return next((r for r in ROSTER if r[5]), None) or lead()
+OTHER_TOOLS = ("codex", "antigravity")
+
+
+def tool_agent(tool):
+    """The roster entry that stands for sessions of another tool ("tool": "codex"), if any."""
+    return next((r for r in ROSTER if tool and r[5] == tool), None)
 
 
 def lead():
@@ -370,19 +374,34 @@ class Hooks:
         self.sessions, self.guests = {}, []
         self.seen = {}                 # tool -> [events received, time of the last one]
 
+    @staticmethod
+    def from_antigravity(e):
+        """Antigravity's hook input in the shape of the others. It has no prompt, permission or
+        session-end events: PreInvocation means "working", Stop means the turn is over."""
+        root = e.get("rootConversationId") or e.get("conversationId")
+        if e.get("conversationId") != root:
+            return {}                  # a subagent's own conversation
+        paths = e.get("workspacePaths") if isinstance(e.get("workspacePaths"), list) else []
+        name = {"SessionStart": "SessionStart", "PreInvocation": "Working", "Stop": "Stop"}.get(e.get("hookEventName"))
+        return {"tool": "antigravity", "session_id": root, "hook_event_name": name,
+                "cwd": e.get("cwd") or (paths[0] if paths else "")}
+
     def event(self, e, now):
+        if e.get("tool") == "antigravity":
+            e = self.from_antigravity(e)
         sid, ev = e.get("session_id"), e.get("hook_event_name")
         if not sid or not ev:
             return
-        seen = self.seen.setdefault("codex" if e.get("tool") == "codex" else "claude-code", [0, 0.0])
+        tool = e.get("tool") if e.get("tool") in OTHER_TOOLS else "claude-code"
+        seen = self.seen.setdefault(tool, [0, 0.0])
         seen[0], seen[1] = seen[0] + 1, now
         if ev == "SessionEnd":
             self.sessions.pop(sid, None)
             return
         s = self.sessions.setdefault(sid, {"cwd": "", "state": "present", "subs": {}, "turn": 0, "msg": "", "agent": None,
                                            "tool": "claude-code"})
-        if e.get("tool") == "codex":
-            s["tool"] = "codex"
+        if tool != "claude-code":
+            s["tool"] = tool
         s["last"], s["cwd"] = now, e.get("cwd") or s["cwd"]
         if ev == "SubagentStart":
             s["subs"][e.get("agent_id")] = {"type": e.get("agent_type") or "agent", "since": now}
@@ -392,6 +411,9 @@ class Hooks:
             return                     # an ordinary event from inside a subagent says nothing about the session
         elif ev == "SessionStart":
             s["agent"] = e.get("agent_type") or s["agent"]
+        elif ev == "Working":
+            if s["state"] != "working":
+                s["state"], s["turn"], s["msg"] = "working", s["turn"] + 1, ""
         elif ev == "UserPromptSubmit":
             s["state"], s["turn"], s["msg"] = "working", s["turn"] + 1, ""
         elif ev == "Stop":
@@ -411,7 +433,9 @@ class Hooks:
                 s["state"] = "done"
 
     def prune(self, now):
-        for sid in [k for k, s in self.sessions.items() if now - s.get("last", now) > 6 * 3600]:
+        # Antigravity never says a session ended, so an idle one leaves after half an hour
+        for sid in [k for k, s in self.sessions.items() if now - s.get("last", now) >
+                    (1800 if s.get("tool") == "antigravity" and s["state"] != "working" else 6 * 3600)]:
             del self.sessions[sid]
         for s in self.sessions.values():
             for aid in [k for k, sub in s["subs"].items() if now - sub["since"] > 2 * 3600]:
@@ -564,8 +588,14 @@ def build_agents(workspaces, terminals, now, hooks=None):
         if not who:
             if term.get("agent") in (None, "zsh", "bash", "sh", "fish"):
                 continue
-            who = BY_STEM.get(term.get("agentType")) or (codex_agent() if term.get("agent") == "codex" else lead())
-        a = agents[who[1]]
+            who = BY_STEM.get(term.get("agentType")) or tool_agent(term.get("agent"))
+        if not who and term.get("agent") == "antigravity":      # no roster entry for it: a guest
+            a = agents.setdefault("Antigravity", {"name": "Antigravity", "role": "guest", "room": "Back office", "robot": True,
+                                                  "state": "away", "now": [], "last": None})
+            who = (None, "Antigravity")
+        else:
+            who = who or lead()
+            a = agents[who[1]]
         status = term.get("status") or "idle"
         a["now"].append({
             "ticket": m.group(2).upper() if (m and BY_NAME.get(m.group(1))) else (term.get("where") or term.get("address")),
@@ -844,7 +874,7 @@ class State:
                              "status": t.get("status") or "idle"} for t in agent_terms] if self.herdr else [],
                 # with Herdr, Codex runs outside its terminals (codex exec) are still worth showing
                 "agents": build_agents(workspaces, (terminals or []) + ([t for t in self.hooks.as_terminals()
-                                       if t["agent"] == "codex" and t["status"] == "working"] if self.herdr else []), now, self.hooks),
+                                       if t["agent"] in OTHER_TOOLS and t["status"] == "working"] if self.herdr else []), now, self.hooks),
                 "workspaces": workspaces,
                 "usage": read_usage(now, self.usage_file),
                 "cost": cost,
@@ -941,8 +971,8 @@ def make_handler(state: State, tailnet: Tailnet):
                 ok, msg = state.push_answer(str(body.get("id", "")), body.get("secret"), keys)
                 return self._send(200 if ok else 403, json.dumps({"ok": ok, "error": "" if ok else msg}).encode(), "application/json")
             if path == "/api/hook":
-                if self.headers.get("X-Office-Tool") == "codex":
-                    body["tool"] = "codex"
+                if self.headers.get("X-Office-Tool") in OTHER_TOOLS:
+                    body["tool"] = self.headers["X-Office-Tool"]
                 state.hook(body)
                 return self._send(200, b'{"ok":true}', "application/json")
             if path == "/api/message":
@@ -1050,6 +1080,31 @@ def write_codex_hooks(hook, port=None):
     return True
 
 
+AGY_HOOKS = Path.home() / ".gemini" / "config" / "hooks.json"
+
+
+def write_agy_hooks(hook, port=None):
+    """Add (or with port=None remove) the "agent-office" group in Antigravity's hooks.json."""
+    if not (shutil.which("agy") or AGY_HOOKS.is_file()):
+        return False
+    try:
+        data = json.loads(AGY_HOOKS.read_text()) if AGY_HOOKS.is_file() else {}
+    except ValueError:
+        return False
+    data.pop("agent-office", None)
+    if port:
+        handler = [{"type": "command", "command": f'"{hook}" {port} antigravity', "timeout": 3}]
+        data["agent-office"] = {"SessionStart": handler, "PreInvocation": handler, "Stop": handler}
+    elif not AGY_HOOKS.is_file():
+        return False
+    AGY_HOOKS.parent.mkdir(parents=True, exist_ok=True)
+    if data:
+        AGY_HOOKS.write_text(json.dumps(data, indent=2) + "\n")
+    else:
+        AGY_HOOKS.unlink(missing_ok=True)
+    return True
+
+
 def install(port):
     hook, status = str(HERE / "hook.sh"), str(HERE / "usage-statusline.sh")
     notes = []
@@ -1072,6 +1127,8 @@ def install(port):
     write_settings(change)
     if write_codex_hooks(hook, port):
         notes.append("Codex hooks added; Codex skips them until you start `codex`, type /hooks and trust them")
+    if write_agy_hooks(hook, port):
+        notes.append("Antigravity hooks added (check them with /hooks in agy)")
     if sys.platform == "darwin":
         tools = [shutil.which(t) for t in ("hc", "tailscale", "jq", "curl")]
         path = list(dict.fromkeys([str(Path(t).parent) for t in tools if t] + ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]))
@@ -1129,6 +1186,7 @@ def uninstall():
 
     write_settings(change)
     write_codex_hooks(hook)
+    write_agy_hooks(hook)
     if sys.platform == "darwin":
         subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
         (Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist").unlink(missing_ok=True)

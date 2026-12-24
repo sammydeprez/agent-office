@@ -83,6 +83,24 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(agents["Rex"]["state"], "working")          # the roster entry marked "codex"
         self.assertEqual(agents["Cora"]["state"], "away")
 
+    def test_antigravity_events(self):
+        agy = lambda name, conv="c1", **more: self.h.event({"tool": "antigravity", "hookEventName": name, "conversationId": conv,
+                                                         "rootConversationId": "c1", "workspacePaths": ["/w/shop"], **more}, 100.0)
+        agy("SessionStart")
+        agy("PreInvocation")
+        agy("PreInvocation")
+        agy("PreInvocation", conv="sub-7")                       # a subagent's conversation is ignored
+        s = self.h.sessions["c1"]
+        self.assertEqual((s["state"], s["turn"], s["cwd"], s["tool"]), ("working", 1, "/w/shop", "antigravity"))
+        self.assertNotIn("sub-7", self.h.sessions)
+        agents = {a["name"]: a for a in server.build_agents([], self.h.as_terminals(), 100.0, self.h)}
+        self.assertEqual((agents["Antigravity"]["state"], agents["Antigravity"]["role"]), ("working", "guest"))
+        self.assertEqual(agents["Cora"]["state"], "away")
+        agy("Stop", fullyIdle=True)
+        self.assertEqual(s["state"], "done")
+        self.h.prune(100.0 + 1900)                               # it never reports a session end
+        self.assertEqual(self.h.sessions, {})
+
     def test_agents_from_subagents(self):
         self.ev("SubagentStart", agent_id="a1", agent_type="reviewer")
         self.ev("SubagentStart", agent_id="a2", agent_type="plugin:mystery-helper")
