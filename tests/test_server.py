@@ -1,3 +1,4 @@
+import urllib.parse
 import os
 """Run with: python3 -m unittest discover tests
 
@@ -586,6 +587,21 @@ class HttpTest(unittest.TestCase):
             status, body = self.call("GET", icon["src"])
             self.assertEqual((status, body[:4]), (200, b"\x89PNG"))
         self.assertEqual(self.call("GET", "/icons/../config.json")[0], 404)
+
+    def test_ticket_can_be_read_with_the_token_only(self):
+        work = self.state.root / "acme" / ".agent-work"
+        (work / "tickets" / "T-1").mkdir(parents=True)
+        (work / "tickets" / "T-1" / "builder.md").write_text("Status: pass\n")
+        (work / "tickets" / "T-1" / "brief.md").write_text("# Do the thing\n")
+        (work / "secret.md").write_text("not a ticket")
+        self.state.dirs = [work]
+        ws = urllib.parse.quote(str(work.parent))
+        self.assertEqual(self.call("GET", f"/api/ticket?ws={ws}&id=T-1")[0], 403)
+        status, body = self.call("GET", f"/api/ticket?ws={ws}&id=T-1", token=self.state.token)
+        self.assertEqual((status, [f["file"] for f in json.loads(body)["files"]]), (200, ["brief.md", "builder.md"]))
+        for bad in ("..", "../..", "T-1/..", "nope", ""):
+            self.assertEqual(self.call("GET", f"/api/ticket?ws={ws}&id={urllib.parse.quote(bad, safe='')}", token=self.state.token)[0], 404)
+        self.assertEqual(self.call("GET", "/api/ticket?ws=/etc&id=T-1", token=self.state.token)[0], 404)
 
     def test_unknown_file_is_not_served(self):
         self.assertEqual(self.call("GET", "/server.py")[0], 404)

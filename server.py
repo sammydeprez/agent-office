@@ -24,6 +24,7 @@ import re
 import secrets
 import shutil
 import socket
+import urllib.parse
 import subprocess
 import sys
 import tempfile
@@ -1020,6 +1021,25 @@ class State:
             self.cache = None
         self.touch()
 
+    def ticket(self, ws_path, tid):
+        """The brief and reports of one ticket, for reading on the page. Only a ticket folder of
+        a workspace the office already watches; file names and text, nothing else."""
+        with self.lock:
+            base = next((d for d in self.dirs if str(d.parent) == ws_path), None)
+        tid = str(tid or "")
+        if not base or not tid or "/" in tid or "\\" in tid or tid.startswith("."):
+            return None
+        folder = base / "tickets" / tid
+        if not folder.is_dir() or folder.is_symlink():
+            return None
+        files = []
+        for f in sorted(folder.glob("*.md"), key=lambda f: (f.name != "brief.md", f.stat().st_mtime)):
+            if f.is_symlink() or not f.is_file():
+                continue
+            text = f.read_text(errors="replace")
+            files.append({"file": f.name, "mtime": f.stat().st_mtime, "text": text[:60000], "cut": len(text) > 60000})
+        return {"id": tid, "files": files[:40]}
+
     def touch(self):
         with self.changed:
             self.version += 1
@@ -1206,6 +1226,13 @@ def make_handler(state: State, tailnet: Tailnet):
                 self._send(200, json.dumps(state.get()).encode(), "application/json")
             elif path == "/api/events":
                 self.stream()
+            elif path == "/api/ticket":
+                # reports hold more than the overview does, so this takes the page's token too
+                if not secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token):
+                    return self._send(403, b'{"ok":false,"error":"forbidden"}', "application/json")
+                q = urllib.parse.parse_qs(self.path.partition("?")[2])
+                found = state.ticket((q.get("ws") or [""])[0], (q.get("id") or [""])[0])
+                self._send(200 if found else 404, json.dumps(found or {"ok": False, "error": "No such ticket."}).encode(), "application/json")
             elif path in ("/", "/index.html"):
                 page = (HERE / "index.html").read_text().replace("__OFFICE_TOKEN__", state.token)
                 self._send(200, page.encode(), "text/html; charset=utf-8")

@@ -168,7 +168,16 @@
   .empty { color: var(--muted); padding: 6px 0; }
   .ws-head { display: flex; align-items: baseline; gap: 8px; margin: 14px 0 4px; }
   .ws-head b { font-size: 13px; } .ws-head span { color: var(--muted); font-size: 12px; }
-  .ticket { padding: 8px 0; border-top: 1px solid var(--line); }
+  .ticket { padding: 8px 0; border-top: 1px solid var(--line); cursor: pointer; }
+  .ticket:hover .id { text-decoration: underline; }
+  dialog.reader { width: min(900px, 94vw); max-height: 88vh; padding: 0; border: 1px solid var(--line); border-radius: 14px;
+    background: var(--card); color: var(--ink); }
+  dialog.reader::backdrop { background: rgba(0,0,0,.55); }
+  dialog.reader header { position: sticky; top: 0; padding: 12px 16px; justify-content: space-between; background: var(--card); }
+  dialog.reader .body { padding: 4px 16px 16px; }
+  dialog.reader h3 { margin: 16px 0 6px; font-size: 14px; } dialog.reader h3 span { color: var(--muted); font-weight: 400; margin-left: 8px; }
+  dialog.reader pre { margin: 0; white-space: pre-wrap; word-break: break-word; background: var(--bg); border-radius: 8px; padding: 10px 12px;
+    font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
   .ticket .top { display: flex; gap: 8px; align-items: baseline; }
   .ticket .id { font-weight: 700; white-space: nowrap; }
   .ticket .ttl { color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
@@ -451,6 +460,25 @@ function renderToday(d) {
     panel("Timeline", "Newest first: briefs and reports as the agents write them.", t.events.filter(e => e.kind === "report" || e.kind === "brief").map(line)));
 }
 
+/* A ticket's brief and reports, to read. Shown as plain text: they come from files. */
+async function readTicket(ws, t) {
+  let dlg = document.getElementById("reader");
+  if (!dlg) { dlg = h("dialog", { id: "reader", class: "reader" }); document.body.append(dlg); dlg.onclick = e => { if (e.target === dlg) dlg.close(); }; }
+  const close = h("button", { class: "btn", onclick: () => dlg.close() }, "Close"), body = h("div", { class: "body" }, "Loading…");
+  dlg.replaceChildren(h("header", {}, h("b", {}, `${t.id} · ${t.title || ""}`), close), body);
+  dlg.showModal();
+  let data = null;
+  try {
+    const r = await fetch(`/api/ticket?ws=${encodeURIComponent(ws.path)}&id=${encodeURIComponent(t.id)}`, { headers: { "X-Office-Token": TOKEN } });
+    data = r.ok ? await r.json() : null;
+  } catch (e) {}
+  if (!data) return body.replaceChildren("Could not read this ticket.");
+  body.replaceChildren(...data.files.flatMap(f => [
+    h("h3", {}, f.file, h("span", {}, new Date(f.mtime * 1000).toLocaleString())),
+    h("pre", {}, f.text + (f.cut ? "\n… (cut here; the file is longer)" : ""))]),
+    ...(data.files.length ? [] : ["This ticket has no files yet."]));
+}
+
 function renderNeeds(d) {
   const left = document.getElementById("needs-left"), rest = left.querySelector("#needs-rest") || h("div", { id: "needs-rest" });
   if (!qHost) {
@@ -492,7 +520,8 @@ function renderNeeds(d) {
   const right = [];
   for (const ws of d.workspaces.filter(w => w.tickets.length).sort((a, b) => b.tickets[0].mtime - a.tickets[0].mtime)) {
     right.push(h("div", { class: "ws-head" }, h("b", {}, where(ws)), h("span", {}, `${ws.tickets.length} ticket${ws.tickets.length > 1 ? "s" : ""}`)));
-    for (const t of ws.tickets) right.push(h("div", { class: "ticket" },
+    for (const t of ws.tickets) right.push(h("div", { class: "ticket", role: "button", tabindex: "0", title: "Read the brief and reports",
+      onclick: () => readTicket(ws, t), onkeydown: e => { if (e.key === "Enter") readTicket(ws, t); } },
       h("div", { class: "top" }, h("span", { class: "id" }, t.id), h("span", { class: "ttl" }, t.title),
         ...(t.cost >= 0.5 ? [h("span", { class: "ago", title: "Estimated spend at API prices, last 7 days" }, "~$" + Math.round(t.cost))] : []),
         h("span", { class: "ago" }, ago(t.mtime, d.now))),
