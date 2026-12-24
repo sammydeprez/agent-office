@@ -4,6 +4,8 @@ A local page that shows what your coding agents are doing, as a small 3D office,
 you answer the ones that wait on you, also from your phone. It follows Claude Code, Codex
 and Antigravity sessions.
 
+![A few seconds of the office: agents walk to their desks, the cat does its round](docs/office.gif)
+
 ![The office view: agents at their desks, with who needs you and the latest reports](docs/office.png)
 
 It has four views:
