@@ -1020,8 +1020,8 @@ def codex_hooks(data, hook, port=None):
         entries = [e for e in hooks.get(ev, []) if not any(hook in (h.get("command") or "") for h in e.get("hooks", []))]
         if port and ev in CODEX_EVENTS:
             # Codex runs SessionEnd hooks synchronously and warns about "async" there
-            entries.append({"hooks": [{"type": "command", "command": f'"{hook}" {port} codex', "timeout": 5,
-                                       **({} if ev == "SessionEnd" else {"async": True})}]})
+            entries.append({"hooks": [{"type": "command", "command": f'"{hook}" {port} codex',
+                                       **({"timeout": 3} if ev == "SessionEnd" else {"timeout": 5, "async": True})}]})
         if entries:
             hooks[ev] = entries
         else:
