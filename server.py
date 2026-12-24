@@ -966,6 +966,24 @@ def write_settings(change):
     tmp.replace(SETTINGS)
 
 
+UNIT = Path.home() / ".config" / "systemd" / "user" / "agent-office.service"
+
+
+def systemd_unit():
+    return f"""[Unit]
+Description=Agent office
+After=network.target
+
+[Service]
+ExecStart={shutil.which("python3") or sys.executable} {HERE / "server.py"}
+Environment=PATH={os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")}
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+"""
+
+
 def install(port):
     hook, status = str(HERE / "hook.sh"), str(HERE / "usage-statusline.sh")
     notes = []
@@ -1013,8 +1031,15 @@ def install(port):
         subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
         out = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
         notes.append("starts at login and is running now" if out.returncode == 0 else f"launchctl refused: {out.stderr.strip()}")
+    elif shutil.which("systemctl"):
+        UNIT.parent.mkdir(parents=True, exist_ok=True)
+        UNIT.write_text(systemd_unit())
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+        out = subprocess.run(["systemctl", "--user", "enable", "--now", "agent-office.service"], capture_output=True, text=True)
+        notes.append("starts at login (systemd user service) and is running now" if out.returncode == 0
+                     else f"systemctl refused: {out.stderr.strip()}")
     else:
-        notes.append("start at login is only set up on macOS; elsewhere run `python3 server.py` from your own service manager")
+        notes.append("no launchd or systemd found; start `python3 server.py` from your own service manager")
     if CONFIG["tailscale"]:
         notes.append(f"for your tailnet, run once: tailscale serve --bg {port}")
     print("Agent office installed:\n  - " + "\n  - ".join(notes) + f"\nOpen http://127.0.0.1:{port}")
@@ -1038,6 +1063,10 @@ def uninstall():
     if sys.platform == "darwin":
         subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
         (Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist").unlink(missing_ok=True)
+    elif UNIT.exists():
+        subprocess.run(["systemctl", "--user", "disable", "--now", "agent-office.service"], capture_output=True)
+        UNIT.unlink()
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
     print("Agent office removed from login items and from Claude Code's settings. "
           "If you used it: tailscale serve --https=443 off")
 

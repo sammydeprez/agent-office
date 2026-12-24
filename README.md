@@ -33,8 +33,9 @@ python3 server.py uninstall  # undo that
   that runs `usage-statusline.sh` if you have none. A copy of the file from before the
   first change is kept as `settings.json.before-agent-office`.
 - On macOS, a login item `~/Library/LaunchAgents/local.agent-office.plist`. The log is
-  `~/Library/Logs/agent-office.log`. On other systems, start `server.py` from your own
-  service manager.
+  `~/Library/Logs/agent-office.log`. On Linux, a systemd user service
+  `~/.config/systemd/user/agent-office.service` (log: `journalctl --user -u agent-office`).
+  The Linux part has not been run on a real machine yet.
 
 ## Where the data comes from
 

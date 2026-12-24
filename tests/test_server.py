@@ -264,6 +264,13 @@ class CostTest(unittest.TestCase):
         self.assertIsNone(out["today"])
 
 
+class InstallTest(unittest.TestCase):
+    def test_systemd_unit_runs_this_server(self):
+        unit = server.systemd_unit()
+        self.assertIn(str(server.HERE / "server.py"), unit)
+        self.assertIn("WantedBy=default.target", unit)
+
+
 class UsageTest(unittest.TestCase):
     def test_only_reported_and_current_windows(self):
         with tempfile.TemporaryDirectory() as tmp:
