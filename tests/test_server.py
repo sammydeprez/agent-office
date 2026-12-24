@@ -526,6 +526,13 @@ class HttpTest(unittest.TestCase):
         conn.close()
         self.assertEqual(self.call("GET", "/api/events", host="evil.example")[0], 403)
 
+    def test_app_icons_are_served(self):
+        icons = json.loads(self.call("GET", "/manifest.json")[1])["icons"]
+        for icon in icons:
+            status, body = self.call("GET", icon["src"])
+            self.assertEqual((status, body[:4]), (200, b"\x89PNG"))
+        self.assertEqual(self.call("GET", "/icons/../config.json")[0], 404)
+
     def test_unknown_file_is_not_served(self):
         self.assertEqual(self.call("GET", "/server.py")[0], 404)
         self.assertEqual(self.call("GET", "/../config.json")[0], 404)

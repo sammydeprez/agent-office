@@ -1096,8 +1096,12 @@ def make_handler(state: State, tailnet: Tailnet):
                 self._send(200, page.encode(), "text/html; charset=utf-8")
             elif path == "/manifest.json":
                 self._send(200, json.dumps({"name": "Agent office", "short_name": "Office", "display": "standalone",
-                                            "start_url": "/", "background_color": "#12122a", "theme_color": "#12122a"}).encode(),
+                                            "start_url": "/", "background_color": "#12122a", "theme_color": "#12122a",
+                                            "icons": [{"src": f"/icons/icon-{n}.png", "sizes": f"{n}x{n}", "type": "image/png",
+                                                       "purpose": "any maskable"} for n in (192, 512)]}).encode(),
                            "application/manifest+json")
+            elif path in ("/icons/icon-180.png", "/icons/icon-192.png", "/icons/icon-512.png"):
+                self._send(200, (HERE / path.lstrip("/")).read_bytes(), "image/png")
             elif path in ("/office3d.js", "/vendor/three.module.min.js"):
                 self._send(200, (HERE / path.lstrip("/")).read_bytes(), "text/javascript; charset=utf-8")
             else:
