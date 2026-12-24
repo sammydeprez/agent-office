@@ -19,7 +19,7 @@ import server  # noqa: E402
 
 def setUpModule():
     server.load_config(Path("/nonexistent/config.json"))   # defaults only, so no notifications
-    server.read_screen = lambda address, reply=False: "screen of " + address
+    server.read_screen = lambda address, reply=False, tool=None: "screen of " + address
     server.hc = lambda *a, **k: (0, "", "")
 
 
@@ -129,6 +129,13 @@ class ScreenTest(unittest.TestCase):
     def test_rule_with_a_title_in_it(self):
         screen = ["  All done.", "", "─" * 40 + " my session ──", "❯\xa0", self.RULE, "  status"]
         self.assertEqual(server.tidy_reply(screen), ["  All done."])
+
+    def test_antigravity_and_codex_layouts(self):
+        agy = ["  Here is the answer.", "", " ┃ Auto is on", " ┃ esc to interrupt", self.RULE, "> ", self.RULE, "? for shortcuts"]
+        self.assertEqual(server.tidy_reply(agy, "antigravity"), ["  Here is the answer."])
+        codex = ["• Done, the tests pass.", "", "› Ask Codex to do anything", "", "  ⏎ send   ⌃J newline"]
+        self.assertEqual(server.tidy_reply(codex, "codex"), ["• Done, the tests pass."])
+        self.assertEqual(server.tidy_reply(codex, "claude-code"), codex[:5])        # other tools: left alone
 
     def test_screen_without_an_input_box_is_left_alone(self):
         screen = ["Do you want to proceed?", "❯ 1. Yes", "  2. No"]

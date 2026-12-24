@@ -671,7 +671,7 @@ PROMPT_RE = re.compile(r"^\s*[❯›>](\s|$)")
 TIMER_RE = re.compile(r"^\s*\S\s+\S+ for \d+\s?[smh]\b")
 
 
-def tidy_reply(lines):
+def tidy_reply(lines, tool=None):
     """For a session that finished its turn, keep what the agent said and drop the terminal's
     own furniture below it: the input box between two rules, the status lines under it and
     the "worked for 54s" line. Left alone when no input box is found."""
@@ -681,13 +681,16 @@ def tidy_reply(lines):
             rule = next((j for j in range(i - 1, max(i - 4, -1), -1) if RULE_RE.match(lines[j])), None)
             if rule is not None:
                 lines = lines[:rule]
+            elif tool == "codex" and lines[i].lstrip().startswith("›"):
+                lines = lines[:i]      # Codex's composer has no rules around it
             break
-    while lines and (not lines[-1].strip() or TIMER_RE.match(lines[-1])):
+    # blank lines, the "worked for 54s" line and Antigravity's "┃ ..." notices
+    while lines and (not lines[-1].strip() or TIMER_RE.match(lines[-1]) or lines[-1].lstrip().startswith("┃")):
         lines.pop()
     return lines
 
 
-def read_screen(address, reply=False):
+def read_screen(address, reply=False, tool=None):
     code, out, _ = hc("read", "--json", "--lines", "0", address)
     try:
         text = json.loads(out).get("text", "") if code == 0 else ""
@@ -697,7 +700,7 @@ def read_screen(address, reply=False):
     while lines and not lines[-1]:
         lines.pop()
     if reply:
-        lines = tidy_reply(lines)
+        lines = tidy_reply(lines, tool)
     return "\n".join(lines[-45:])
 
 
@@ -742,8 +745,8 @@ class Questions:
                 self.items.append({
                     "id": secrets.token_hex(6), "key": key, "address": t["address"],
                     "name": t.get("name") or t.get("where") or t["address"], "where": t.get("where"),
-                    "cwd": t.get("cwd"), "kind": kind, "askedAt": now, "status": "open",
-                    "screen": t["msg"] if "msg" in t else read_screen(t["address"], kind == "reply"),
+                    "cwd": t.get("cwd"), "kind": kind, "tool": t.get("agent"), "askedAt": now, "status": "open",
+                    "screen": t["msg"] if "msg" in t else read_screen(t["address"], kind == "reply", t.get("agent")),
                     "answer": None, "answeredAt": None,
                     "pushSecret": secrets.token_urlsafe(18),   # lets a notification button answer this one question
                 })
@@ -761,7 +764,7 @@ class Questions:
                 pass                   # no screen to read: the hook gave us the message
             elif now - self.screen_at.get(i["key"], 0) > 20:
                 self.screen_at[i["key"]] = now
-                screen = read_screen(i["address"], i["kind"] == "reply")
+                screen = read_screen(i["address"], i["kind"] == "reply", i.get("tool"))
                 if screen and screen != i["screen"]:
                     i["screen"], changed = screen, True
         self.started = True            # questions found at startup are not news
