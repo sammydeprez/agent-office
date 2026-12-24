@@ -42,7 +42,7 @@ DEFAULT_ROSTER = [
     {"file": "coordinator", "name": "Cora", "role": "coordinator", "room": "Lead"},
     {"file": "builder", "name": "Bo", "role": "builder", "room": "Workshop"},
     {"file": "reviewer", "name": "Remy", "role": "reviewer", "room": "Review room"},
-    {"file": "codex-reviewer", "name": "Rex", "role": "second reviewer", "room": "Review room", "robot": True},
+    {"file": "codex-reviewer", "name": "Rex", "role": "second reviewer", "room": "Review room", "robot": True, "codex": True},
     {"file": "codex-adversarial", "name": "Sol", "role": "adversarial reviewer", "room": "Review room", "robot": True},
     {"file": "verifier", "name": "Vera", "role": "verifier", "room": "Checks"},
     {"file": "cost-checker", "name": "Penny", "role": "cost checker", "room": "Checks"},
@@ -78,9 +78,14 @@ def load_config(path=None):
     ROSTER.clear()
     for r in CONFIG["roster"] or DEFAULT_ROSTER:
         room = r.get("room") if r.get("room") in ROOMS else "Back office"
-        ROSTER.append((r["file"], r["name"], r.get("role", r["file"]), room, bool(r.get("robot"))))
+        ROSTER.append((r["file"], r["name"], r.get("role", r["file"]), room, bool(r.get("robot")), bool(r.get("codex"))))
     BY_STEM.clear(); BY_STEM.update({r[0]: r for r in ROSTER})
     BY_NAME.clear(); BY_NAME.update({r[1].lower(): r for r in ROSTER})
+
+
+def codex_agent():
+    """Who stands for a Codex session: the roster entry marked "codex", else the lead."""
+    return next((r for r in ROSTER if r[5]), None) or lead()
 
 
 def lead():
@@ -363,15 +368,21 @@ class Hooks:
 
     def __init__(self):
         self.sessions, self.guests = {}, []
+        self.seen = {}                 # tool -> [events received, time of the last one]
 
     def event(self, e, now):
         sid, ev = e.get("session_id"), e.get("hook_event_name")
         if not sid or not ev:
             return
+        seen = self.seen.setdefault("codex" if e.get("tool") == "codex" else "claude-code", [0, 0.0])
+        seen[0], seen[1] = seen[0] + 1, now
         if ev == "SessionEnd":
             self.sessions.pop(sid, None)
             return
-        s = self.sessions.setdefault(sid, {"cwd": "", "state": "present", "subs": {}, "turn": 0, "msg": "", "agent": None})
+        s = self.sessions.setdefault(sid, {"cwd": "", "state": "present", "subs": {}, "turn": 0, "msg": "", "agent": None,
+                                           "tool": "claude-code"})
+        if e.get("tool") == "codex":
+            s["tool"] = "codex"
         s["last"], s["cwd"] = now, e.get("cwd") or s["cwd"]
         if ev == "SubagentStart":
             s["subs"][e.get("agent_id")] = {"type": e.get("agent_type") or "agent", "since": now}
@@ -385,6 +396,13 @@ class Hooks:
             s["state"], s["turn"], s["msg"] = "working", s["turn"] + 1, ""
         elif ev == "Stop":
             s["state"], s["msg"] = "done", (e.get("last_assistant_message") or "")[-1500:]
+        elif ev == "PermissionRequest":      # Codex's "may I run this"
+            tool_input = e.get("tool_input") if isinstance(e.get("tool_input"), dict) else {}
+            s["state"] = "blocked"
+            s["msg"] = str(tool_input.get("description") or tool_input.get("command") or f"Asks permission to use {e.get('tool_name') or 'a tool'}")[:1500]
+        elif ev == "PostToolUse":            # a tool ran, so a pending permission was answered
+            if s["state"] == "blocked":
+                s["state"] = "working"
         elif ev == "Notification":
             kind = e.get("notification_type")
             if kind in ("permission_prompt", "agent_needs_input"):
@@ -401,7 +419,7 @@ class Hooks:
 
     def as_terminals(self):
         """Sessions in the shape of Herdr terminals, for machines without Herdr."""
-        return [{"address": sid[:8], "name": None, "agent": "claude-code", "cwd": s["cwd"], "status": s["state"],
+        return [{"address": sid[:8], "name": None, "agent": s.get("tool") or "claude-code", "cwd": s["cwd"], "status": s["state"],
                  "where": Path(s["cwd"]).name or "session", "turn": s["turn"], "parent": None, "msg": s["msg"],
                  "agentType": s["agent"]} for sid, s in self.sessions.items()]
 
@@ -546,7 +564,7 @@ def build_agents(workspaces, terminals, now, hooks=None):
         if not who:
             if term.get("agent") in (None, "zsh", "bash", "sh", "fish"):
                 continue
-            who = BY_STEM.get(term.get("agentType")) or lead()
+            who = BY_STEM.get(term.get("agentType")) or (codex_agent() if term.get("agent") == "codex" else lead())
         a = agents[who[1]]
         status = term.get("status") or "idle"
         a["now"].append({
@@ -820,11 +838,13 @@ class State:
             self.cache = {
                 "now": now, "root": str(self.root), "herdrError": herdr_error,
                 "recentSeconds": RECENT_SECONDS,
-                "mode": {"herdr": self.herdr, "hooks": bool(self.hooks.sessions)},
+                "mode": {"herdr": self.herdr, "hooks": bool(self.hooks.sessions), "hookEvents": self.hooks.seen},
                 "terminals": terminals or [],
                 "targets": [{"address": t["address"], "label": t.get("name") or t.get("where") or t["address"],
                              "status": t.get("status") or "idle"} for t in agent_terms] if self.herdr else [],
-                "agents": build_agents(workspaces, terminals, now, self.hooks),
+                # with Herdr, Codex runs outside its terminals (codex exec) are still worth showing
+                "agents": build_agents(workspaces, (terminals or []) + ([t for t in self.hooks.as_terminals()
+                                       if t["agent"] == "codex" and t["status"] == "working"] if self.herdr else []), now, self.hooks),
                 "workspaces": workspaces,
                 "usage": read_usage(now, self.usage_file),
                 "cost": cost,
@@ -921,6 +941,8 @@ def make_handler(state: State, tailnet: Tailnet):
                 ok, msg = state.push_answer(str(body.get("id", "")), body.get("secret"), keys)
                 return self._send(200 if ok else 403, json.dumps({"ok": ok, "error": "" if ok else msg}).encode(), "application/json")
             if path == "/api/hook":
+                if self.headers.get("X-Office-Tool") == "codex":
+                    body["tool"] = "codex"
                 state.hook(body)
                 return self._send(200, b'{"ok":true}', "application/json")
             if path == "/api/message":
@@ -986,6 +1008,48 @@ WantedBy=default.target
 """
 
 
+CODEX_HOOKS = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "hooks.json"
+CODEX_EVENTS = ("SessionStart", "SessionEnd", "UserPromptSubmit", "Stop", "SubagentStart", "SubagentStop",
+                "PermissionRequest", "PostToolUse")
+
+
+def codex_hooks(data, hook, port=None):
+    """Add (or with port=None remove) our handlers in the content of Codex's hooks.json."""
+    hooks = data.setdefault("hooks", {})
+    for ev in list(hooks) + [e for e in CODEX_EVENTS if e not in hooks]:
+        entries = [e for e in hooks.get(ev, []) if not any(hook in (h.get("command") or "") for h in e.get("hooks", []))]
+        if port and ev in CODEX_EVENTS:
+            # Codex runs SessionEnd hooks synchronously and warns about "async" there
+            entries.append({"hooks": [{"type": "command", "command": f'"{hook}" {port} codex', "timeout": 5,
+                                       **({} if ev == "SessionEnd" else {"async": True})}]})
+        if entries:
+            hooks[ev] = entries
+        else:
+            hooks.pop(ev, None)
+    return data
+
+
+def write_codex_hooks(hook, port=None):
+    if not CODEX_HOOKS.parent.is_dir():
+        return False
+    try:
+        data = json.loads(CODEX_HOOKS.read_text()) if CODEX_HOOKS.is_file() else {}
+    except ValueError:
+        return False
+    if CODEX_HOOKS.is_file():
+        backup = CODEX_HOOKS.with_name("hooks.json.before-agent-office")
+        if not backup.exists():
+            backup.write_text(CODEX_HOOKS.read_text())
+    elif not port:
+        return False
+    data = codex_hooks(data, hook, port)
+    if data.get("hooks"):
+        CODEX_HOOKS.write_text(json.dumps(data, indent=2) + "\n")
+    else:
+        CODEX_HOOKS.unlink(missing_ok=True)
+    return True
+
+
 def install(port):
     hook, status = str(HERE / "hook.sh"), str(HERE / "usage-statusline.sh")
     notes = []
@@ -1006,6 +1070,8 @@ def install(port):
         notes.append("hooks added for " + ", ".join(HOOK_EVENTS))
 
     write_settings(change)
+    if write_codex_hooks(hook, port):
+        notes.append("Codex hooks added; Codex skips them until you start `codex`, type /hooks and trust them")
     if sys.platform == "darwin":
         tools = [shutil.which(t) for t in ("hc", "tailscale", "jq", "curl")]
         path = list(dict.fromkeys([str(Path(t).parent) for t in tools if t] + ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]))
@@ -1062,6 +1128,7 @@ def uninstall():
             del data["hooks"]
 
     write_settings(change)
+    write_codex_hooks(hook)
     if sys.platform == "darwin":
         subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
         (Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist").unlink(missing_ok=True)

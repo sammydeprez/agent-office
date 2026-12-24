@@ -71,6 +71,18 @@ class HooksTest(unittest.TestCase):
         self.h.prune(100.0 + 7 * 3600)
         self.assertEqual(self.h.sessions, {})
 
+    def test_codex_permission_request_and_tool_use(self):
+        self.ev("UserPromptSubmit", tool="codex")
+        self.ev("PermissionRequest", tool_name="shell", tool_input={"description": "run the migrations"})
+        self.assertEqual((self.h.sessions["s1"]["state"], self.h.sessions["s1"]["msg"]), ("blocked", "run the migrations"))
+        self.ev("PostToolUse", tool_name="shell")
+        self.assertEqual(self.h.sessions["s1"]["state"], "working")
+        term = self.h.as_terminals()[0]
+        self.assertEqual(term["agent"], "codex")
+        agents = {a["name"]: a for a in server.build_agents([], [term], 100.0, self.h)}
+        self.assertEqual(agents["Rex"]["state"], "working")          # the roster entry marked "codex"
+        self.assertEqual(agents["Cora"]["state"], "away")
+
     def test_agents_from_subagents(self):
         self.ev("SubagentStart", agent_id="a1", agent_type="reviewer")
         self.ev("SubagentStart", agent_id="a2", agent_type="plugin:mystery-helper")
@@ -265,6 +277,16 @@ class CostTest(unittest.TestCase):
 
 
 class InstallTest(unittest.TestCase):
+    def test_codex_hooks_are_added_and_removed_without_touching_others(self):
+        mine = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "my-own-hook"}]}]}}
+        data = server.codex_hooks(json.loads(json.dumps(mine)), "/x/hook.sh", 4477)
+        self.assertEqual(set(data["hooks"]), set(server.CODEX_EVENTS))
+        self.assertEqual(len(data["hooks"]["Stop"]), 2)
+        self.assertEqual(data["hooks"]["PermissionRequest"][0]["hooks"][0]["command"], '"/x/hook.sh" 4477 codex')
+        again = server.codex_hooks(data, "/x/hook.sh", 4477)             # installing twice adds nothing
+        self.assertEqual(len(again["hooks"]["Stop"]), 2)
+        self.assertEqual(server.codex_hooks(again, "/x/hook.sh"), mine)
+
     def test_systemd_unit_runs_this_server(self):
         unit = server.systemd_unit()
         self.assertIn(str(server.HERE / "server.py"), unit)
