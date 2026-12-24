@@ -265,6 +265,28 @@ class NotifierTest(unittest.TestCase):
         self.assertEqual(self.sent, ["Today: 3 tickets touched, 1 reports failed or blocked, 2 open questions, $12 at API prices."])
 
 
+class TimelineTest(unittest.TestCase):
+    def test_reports_and_waiting_times_are_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tl = server.Timeline(Path(tmp) / "t.jsonl")
+            q = server.Questions(Path(tmp) / "q.jsonl")
+            now = time.time()
+            rep = lambda mtime, status: {"file": "builder.md", "agent": "Bo", "mtime": mtime, "status": status, "round": 1}
+            ws = lambda r: [{"path": "/w/shop", "repo": "shop", "tickets": [{"id": "SHOP-1", "reports": [r]}]}]
+            term = lambda status: [{"address": "t1", "agent": "claude", "status": status, "turn": 1, "where": "shop"}]
+            tl.watch(ws(rep(now - 50, None)), q, now)                    # what is there at start is not news
+            self.assertEqual(tl.events, [])
+            tl.watch(ws(rep(now - 5, "pass")), q, now)
+            q.sync(term("done"), now)
+            tl.watch(ws(rep(now - 5, "pass")), q, now)
+            q.sync(term("working"), now + 120)
+            tl.watch(ws(rep(now - 5, "pass")), q, now + 120)
+            self.assertEqual([(e["kind"], e.get("status"), e.get("waited")) for e in tl.events],
+                             [("report", "pass", None), ("asked", None, None), ("answered", None, 120)])
+            today = server.Timeline(Path(tmp) / "t.jsonl").today(now + 121)      # read back from disk
+            self.assertEqual(today["waited"], {"count": 1, "total": 120, "longest": 120})
+
+
 class StuckTest(unittest.TestCase):
     def test_long_turn_is_reported_once(self):
         with tempfile.TemporaryDirectory() as tmp:

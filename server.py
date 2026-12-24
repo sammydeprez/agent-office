@@ -818,6 +818,63 @@ class Questions:
         return self.answer(qid, None, keys, now)
 
 
+class Timeline:
+    """What happened, kept in data/timeline.jsonl: reports written, questions asked and how
+    long each waited. Names of tickets and sessions only, never screen text."""
+
+    def __init__(self, path):
+        self.path, self.events = path, []
+        self.reports, self.baseline, self.asked = {}, False, {}
+        try:
+            self.events = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+        except (OSError, ValueError):
+            pass
+
+    def add(self, now, **event):
+        self.events.append({"ts": now, **event})
+        self.events = self.events[-3000:]
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text("".join(json.dumps(e) + "\n" for e in self.events))
+        tmp.replace(self.path)
+
+    def watch(self, workspaces, questions, now):
+        before = len(self.events)
+        for ws in workspaces:
+            for t in ws["tickets"]:
+                for r in t["reports"]:
+                    key = f"{ws['path']}|{t['id']}|{r['file']}"
+                    if self.reports.get(key) != r["mtime"]:
+                        self.reports[key] = r["mtime"]
+                        if self.baseline and now - r["mtime"] < 3600:
+                            self.add(r["mtime"], kind="brief" if r["file"] == "brief.md" else "report", who=r["agent"],
+                                     ticket=t["id"], repo=ws["repo"], status=r["status"], round=r["round"])
+        open_now = {i["id"]: i for i in questions.items if i["status"] == "open"}
+        for qid, item in open_now.items():
+            if qid not in self.asked:
+                self.asked[qid] = item["askedAt"]
+                if self.baseline:
+                    self.add(item["askedAt"], kind="asked", who=item["name"], what=item["kind"])
+        for qid in [q for q in self.asked if q not in open_now]:
+            asked = self.asked.pop(qid)
+            item = next((i for i in questions.items if i["id"] == qid), None)
+            if item:
+                self.add(now, kind="answered", who=item["name"], waited=round(now - asked),
+                         how="from the page" if item["status"] == "answered" else "in its terminal")
+        self.baseline = True           # what was already there at start is not news
+        if len(self.events) != before:
+            self.save()
+
+    def today(self, now):
+        midnight = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+        events = sorted((e for e in self.events if e["ts"] >= midnight), key=lambda e: -e["ts"])
+        waits = [e["waited"] for e in events if e["kind"] == "answered"]
+        return {"events": events[:300],
+                "waited": {"count": len(waits), "total": sum(waits), "longest": max(waits, default=0)}}
+
+
 class State:
     def __init__(self, root: Path, data_dir=None, state_dir=None):
         self.root = root
@@ -828,6 +885,7 @@ class State:
         self.herdr = shutil.which("hc") is not None
         self.targets = set()
         self.working, self.stuck_told = {}, set()
+        self.timeline = Timeline((data_dir or HERE / "data") / "timeline.jsonl")
         self.usage_file, self.cost_sources = None, None      # the demo points these at made-up files
         # One stable token: the page gets it embedded, hook.sh reads it from this file.
         token_file = (state_dir or STATE_DIR) / "agent-office-token"
@@ -918,6 +976,7 @@ class State:
             agent_terms = [t for t in terminals or [] if t.get("agent") not in SHELLS]
             self.targets = {t["address"] for t in agent_terms} if self.herdr else set()
             stuck = self.find_stuck(agent_terms, now)
+            self.timeline.watch(workspaces, self.questions, now)
             self.notifier.tick(now, lambda: self.summary(workspaces, now))
             cost = read_costs(self.root, now, self.cost_sources)
             cost["unassigned"] = ticket_costs(cost.pop("increments", []), workspaces)
@@ -937,6 +996,7 @@ class State:
                 "cost": cost,
                 "notify": self.notifier.info(),
                 "stuck": stuck,
+                "today": self.timeline.today(now),
                 "questions": self.questions.listing(),
                 "canFocus": shutil.which("herdr-app") is not None,
             }
