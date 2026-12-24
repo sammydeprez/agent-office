@@ -506,6 +506,26 @@ class HttpTest(unittest.TestCase):
         self.assertTrue(q["viewOnly"])
         self.assertFalse(self.state.questions.answer(q["id"], "yes", None, 51.0)[0])     # nothing to type into here
 
+    def test_event_stream_pushes_right_after_a_hook_event(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/api/events", headers={"Host": f"127.0.0.1:{self.port}"})
+        res = conn.getresponse()
+        self.assertEqual((res.status, res.getheader("Content-Type")), (200, "text/event-stream"))
+
+        def event():
+            line = res.fp.readline()
+            self.assertEqual(res.fp.readline(), b"\n")
+            return json.loads(line[len(b"data: "):])
+
+        self.assertIn("agents", event())
+        started = time.time()
+        self.call("POST", "/api/hook", {"session_id": "live-1", "hook_event_name": "UserPromptSubmit", "cwd": "/w/live"},
+                  token=self.state.token)
+        self.assertIn("agents", event())
+        self.assertLess(time.time() - started, 3)                 # not the 5-second beat
+        conn.close()
+        self.assertEqual(self.call("GET", "/api/events", host="evil.example")[0], 403)
+
     def test_unknown_file_is_not_served(self):
         self.assertEqual(self.call("GET", "/server.py")[0], 404)
         self.assertEqual(self.call("GET", "/../config.json")[0], 404)

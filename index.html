@@ -475,21 +475,37 @@ document.getElementById("tab-needs").onclick = () => show("needs");
 document.getElementById("tab-today").onclick = () => show("today");
 show(location.hash === "#today" ? "today" : location.hash === "#needs" || (!location.hash && innerWidth < 720) ? "needs" : "office");   // phones open on what needs you
 
-async function tick() {
-  const updated = document.getElementById("updated");
-  try {
-    const d = await (await fetch("/api/state")).json();
-    lastData = d;
-    renderOffice(d); renderUsage(d); renderNeeds(d); renderToday(d);
-    updated.textContent = "Updated " + new Date(d.now * 1000).toLocaleTimeString();
-    updated.classList.remove("warn");
-    document.getElementById("herdr").textContent = d.herdrError ? "Herdr not reachable: terminals missing" : "";
-  } catch (e) {
-    updated.textContent = "Server not reachable"; updated.classList.add("warn");
-  }
+const updated = document.getElementById("updated");
+let lastUpdate = 0, stream = null;
+function apply(d) {
+  lastData = d; lastUpdate = Date.now();
+  renderOffice(d); renderUsage(d); renderNeeds(d); renderToday(d);
+  updated.textContent = "Updated " + new Date(d.now * 1000).toLocaleTimeString();
+  updated.classList.remove("warn");
+  document.getElementById("herdr").textContent = d.herdrError ? "Herdr not reachable: terminals missing" : "";
 }
+async function tick() {
+  try { apply(await (await fetch("/api/state")).json()); }
+  catch (e) { updated.textContent = "Server not reachable"; updated.classList.add("warn"); }
+}
+/* The server pushes the state: at once after every agent event, otherwise every 5 seconds.
+   A hidden page closes the stream; a stream that goes quiet falls back to asking. */
+function listen() {
+  if (stream || document.hidden || !window.EventSource || location.search.includes("nolive")) return;   // ?nolive: ask every 5 s instead
+  stream = new EventSource("/api/events");
+  stream.onmessage = e => apply(JSON.parse(e.data));
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && stream) { stream.close(); stream = null; }
+  else if (!document.hidden) { listen(); if (Date.now() - lastUpdate > 5000) tick(); }
+});
 tick();
-setInterval(() => { if (!document.hidden) tick(); }, 5000);
+listen();
+setInterval(() => {
+  if (document.hidden || Date.now() - lastUpdate < (location.search.includes("nolive") ? 4000 : 12000)) return;
+  if (stream && stream.readyState === 2) { stream = null; listen(); }
+  tick();
+}, 5000);
 </script>
 </body>
 </html>

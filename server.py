@@ -880,6 +880,7 @@ class State:
         self.root = root
         self.lock = threading.Lock()
         self.cache, self.cache_at = None, 0.0
+        self.changed, self.version = threading.Condition(), 0      # wakes the pages' live streams
         self.dirs, self.dirs_at = [], 0.0
         self.questions, self.hooks, self.notifier = Questions((data_dir or HERE / "data") / "questions.jsonl"), Hooks(), Notifier()
         self.herdr = shutil.which("hc") is not None
@@ -903,6 +904,19 @@ class State:
         with self.lock:
             self.hooks.event(event, time.time())
             self.cache = None
+        self.touch()
+
+    def touch(self):
+        with self.changed:
+            self.version += 1
+            self.changed.notify_all()
+
+    def wait_for_change(self, seen, timeout):
+        """Blocks until something happened since version `seen`, or the timeout passed."""
+        with self.changed:
+            if self.version == seen:
+                self.changed.wait(timeout)
+            return self.version
 
     def find_stuck(self, terms, now):
         """Sessions that have been working on one turn for longer than notify.stuck_minutes."""
@@ -948,13 +962,15 @@ class State:
         with self.lock:
             ok, msg = self.questions.push_answer(qid, secret, keys, time.time())
             self.cache = None
-            return ok, msg
+        self.touch()
+        return ok, msg
 
     def answer(self, qid, text, keys):
         with self.lock:
             ok, msg = self.questions.answer(qid, text, keys, time.time())
             self.cache = None
-            return ok, msg
+        self.touch()
+        return ok, msg
 
     def get(self):
         with self.lock:
@@ -1049,12 +1065,32 @@ def make_handler(state: State, tailnet: Tailnet):
             self.end_headers()
             self.wfile.write(body)
 
+        def stream(self):
+            """Server-sent events: the state at once, again right after every hook event, and
+            otherwise every 5 seconds. Ends when the page goes away."""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            try:
+                while True:
+                    seen, sent = state.version, time.time()
+                    self.wfile.write(b"data: " + json.dumps(state.get()).encode() + b"\n\n")
+                    self.wfile.flush()
+                    state.wait_for_change(seen, 5)
+                    time.sleep(max(0.0, 0.5 - (time.time() - sent)))      # a burst of events is one update
+            except OSError:
+                pass
+
         def do_GET(self):
             if not self.allowed():
                 return self._send(403, b"forbidden", "text/plain")
             path = self.path.split("?")[0]
             if path == "/api/state":
                 self._send(200, json.dumps(state.get()).encode(), "application/json")
+            elif path == "/api/events":
+                self.stream()
             elif path in ("/", "/index.html"):
                 page = (HERE / "index.html").read_text().replace("__OFFICE_TOKEN__", state.token)
                 self._send(200, page.encode(), "text/html; charset=utf-8")
