@@ -969,6 +969,16 @@ class Questions:
         self.save()
         return True, ""
 
+    def dismiss(self, qid, now):
+        """Closes a question without sending anything: it was a message, not a question.
+        The same turn of that terminal does not open again."""
+        item = next((i for i in self.items if i["id"] == qid), None)
+        if not item or item["status"] != "open":
+            return False, "This question is no longer open."
+        item.update(status="dismissed", answer="(closed without an answer)", answeredAt=now)
+        self.save()
+        return True, ""
+
     def listing(self):
         opened = [i for i in self.items if i["status"] == "open"]
         done = [i for i in self.items if i["status"] != "open"][-40:]
@@ -1049,7 +1059,7 @@ class Timeline:
             item = next((i for i in questions.items if i["id"] == qid), None)
             if item:
                 self.add(now, kind="answered", who=item["name"], waited=round(now - asked),
-                         how="from the page" if item["status"] == "answered" else "in its terminal")
+                         how={"answered": "from the page", "dismissed": "closed without an answer"}.get(item["status"], "in its terminal"))
         self.baseline = True           # what was already there at start is not news
         if len(self.events) != before:
             self.save()
@@ -1269,6 +1279,13 @@ class State:
         self.touch()
         return ok, msg
 
+    def dismiss(self, qid):
+        with self.lock:
+            ok, msg = self.questions.dismiss(qid, time.time())
+            self.cache = None
+        self.touch()
+        return ok, msg
+
     def answer(self, qid, text, keys):
         with self.lock:
             ok, msg = self.questions.answer(qid, text, keys, time.time())
@@ -1455,6 +1472,8 @@ def make_handler(state: State, tailnet: Tailnet):
                 return self._send(200, b'{"ok":true}', "application/json")
             if path == "/api/message":
                 ok, msg = state.message(str(body.get("address", "")), body.get("text"))
+            elif path == "/api/dismiss":
+                ok, msg = state.dismiss(str(body.get("id", "")))
             elif path == "/api/roster":
                 ok, msg = save_roster(body.get("roster") if "roster" in body else False, state.config_path)
                 if ok:

@@ -14,6 +14,7 @@
 - Today view: the last night's result (with an optional morning push) and the last 7 days.
 - Themes: brick and stone walls, scenery outside the room (brick trees and a baseplate; pines,
   a well, a signpost and fireflies), a campfire, shields, potions and a slime in the village.
+- A question card can be closed without an answer, for when it was only a message.
 - The Linux install (systemd user service) is tried on Ubuntu 24.04 in a container.
 - Sending a message to a session that is stopped on a prompt is refused with a clear note.
 

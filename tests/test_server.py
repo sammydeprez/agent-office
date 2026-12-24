@@ -208,6 +208,24 @@ class QuestionsTest(unittest.TestCase):
         self.q.sync([child("done")], 30.0)                               # its parent is gone: now it is yours
         self.assertEqual([i["kind"] for i in self.q.listing()["open"]], ["reply"])
 
+    def test_dismiss_closes_without_sending_and_stays_closed(self):
+        done = lambda turn: [{"address": "t1", "agent": "claude-code", "status": "done", "turn": turn, "name": "shop"}]
+        self.q.sync(done(1), 10.0)
+        qid = self.q.listing()["open"][0]["id"]
+        calls, real = [], server.hc
+        server.hc = lambda *a, **k: (calls.append(a), (0, "", ""))[1]
+        try:
+            self.assertEqual(self.q.dismiss(qid, 11.0), (True, ""))
+            self.assertFalse(self.q.dismiss(qid, 12.0)[0])
+        finally:
+            server.hc = real
+        self.assertEqual(calls, [])                                   # nothing was typed anywhere
+        self.q.sync(done(1), 20.0)
+        self.assertEqual(self.q.listing()["open"], [])                # the same turn stays closed
+        self.assertEqual(self.q.listing()["history"][0]["status"], "dismissed")
+        self.q.sync(done(2), 30.0)
+        self.assertEqual(len(self.q.listing()["open"]), 1)            # its next turn is a new one
+
     def test_log_survives_restart(self):
         self.sync(self.term("done", msg="shall I push?"))
         again = server.Questions(Path(self.tmp.name) / "q.jsonl")

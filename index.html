@@ -367,7 +367,10 @@ function questionCard(q, d) {
   const focus = h("button", { class: "btn" }, "Show in Herdr");
   focus.onclick = async () => { const r = await post("/api/focus", { address: q.address }); err.textContent = r.ok ? "" : (r.error || "Failed"); };
   focus.hidden = !d.canFocus;   // only where the Herdr app is installed on this machine
-  row.append(focus, err); card.append(row);
+  // not every stop is a question: close it here without sending anything to the terminal
+  const done = h("button", { class: "btn", title: "Closes this card. Nothing is sent to the terminal." }, q.kind === "blocked" ? "Dismiss" : "Just a message, close");
+  done.onclick = async () => { done.disabled = true; const r = await post("/api/dismiss", { id: q.id }); if (r.ok) tick(); else { err.textContent = r.error || "Failed"; done.disabled = false; } };
+  row.append(focus, done, err); card.append(row);
   return { card, pre, agoEl };
 }
 function renderQuestions(d, host) {
@@ -475,7 +478,7 @@ function renderToday(d) {
   const clock = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const line = e => {
     if (e.kind === "asked") return item("board", `${clock(e.ts)}  ${e.who} ${e.what === "blocked" ? "stopped on a prompt" : "finished and waits for your reply"}`, "");
-    if (e.kind === "answered") return item("answered", `${clock(e.ts)}  ${e.who} got its answer ${e.how}`, `it waited ${span(e.waited)}`);
+    if (e.kind === "answered") return item("answered", `${clock(e.ts)}  ${e.who} ${e.how === "closed without an answer" ? "was closed without an answer" : "got its answer " + e.how}`, `it waited ${span(e.waited)}`);
     if (e.kind === "brief") return item("", `${clock(e.ts)}  ${e.ticket}: new brief`, e.repo);
     return item(e.status === "pass" ? "answered" : e.status ? "fail" : "", `${clock(e.ts)}  ${e.ticket}: ${e.who} reported${e.status ? " " + e.status : ""}${e.round > 1 ? `, round ${e.round}` : ""}`, e.repo);
   };
