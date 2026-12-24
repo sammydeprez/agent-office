@@ -328,10 +328,14 @@ function questionCard(q, d) {
   if (!d.mode.herdr || q.viewOnly) {
     row.append(h("span", { class: "src" }, q.viewOnly && d.mode.herdr ? "Answer it in its own terminal: this session is not in a Herdr terminal on this computer." : "Answer it in its own terminal: without Herdr this page can show questions, not answer them."));
   } else if (q.kind === "blocked") {
-    const btns = [["1", ["1"]], ["2", ["2"]], ["3", ["3"]], ["Enter", ["enter"]], ["Esc", ["esc"]]].map(([label, keys]) => {
+    // the prompt's own choices when the screen shows them, else plain keys
+    const choices = (q.options || []).length ? [...q.options.map(o => [`${o.key}. ${o.label}`, [o.key]]), ["Esc (cancel)", ["esc"]]]
+      : [["1", ["1"]], ["2", ["2"]], ["3", ["3"]], ["Enter", ["enter"]], ["Esc", ["esc"]]];
+    const btns = choices.map(([label, keys]) => {
       const b = h("button", { class: "btn" }, label); b.onclick = () => act(btns, { keys }); return b;
     });
-    row.append(h("span", { class: "src" }, "Press:"), ...btns);
+    row.append(...((q.options || []).length ? [] : [h("span", { class: "src" }, "Press:")]), ...btns);
+    row.style.flexWrap = "wrap";
   } else {
     const ta = h("textarea", { placeholder: "Your reply. It is typed into this terminal and sent with Enter.", "aria-label": "Reply to " + q.name });
     const send = h("button", { class: "btn primary" }, "Send to Herdr");

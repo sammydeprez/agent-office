@@ -312,6 +312,27 @@ class CodexTest(unittest.TestCase):
             self.assertIsNone(server.read_codex(Path("/w"), now, base / "none"))
 
 
+class PromptOptionsTest(unittest.TestCase):
+    def test_numbered_choices_are_read(self):
+        screen = " Bash command\n\n   touch /tmp/x\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for touch\n   3. No\n\n Esc to cancel"
+        self.assertEqual(server.prompt_options(screen), [{"key": "1", "label": "Yes"},
+                         {"key": "2", "label": "Yes, and don't ask again for touch"}, {"key": "3", "label": "No"}])
+
+    def test_no_choices_when_the_list_is_incomplete_or_absent(self):
+        self.assertEqual(server.prompt_options("   2. Yes always\n   3. No"), [])
+        self.assertEqual(server.prompt_options("Trust this folder?\n ❯ No, exit\n   Yes"), [])
+        self.assertEqual(server.prompt_options("1. only one"), [])
+        self.assertEqual(server.prompt_options(None), [])
+
+    def test_push_buttons_use_the_choices(self):
+        server.CONFIG["notify"].update(ntfy_url="https://ntfy.example/topic", link="https://office.example")
+        n = server.Notifier()
+        item = {"id": "q1", "name": "shop", "pushSecret": "s", "screen": "Proceed?\n ❯ 1. Yes\n   2. No"}
+        self.assertEqual([a["label"] for a in n.prompt_payload(item)["actions"]], ["1. Yes", "2. No"])
+        item["screen"] = "Trust this folder?"
+        self.assertEqual([a["label"] for a in n.prompt_payload(item)["actions"]], ["Press 1", "Press Esc"])
+
+
 class SendErrorTest(unittest.TestCase):
     def test_blocked_session_is_explained(self):
         out = '{"error":{"hint":"...","kind":"blocked","message":"t5 is blocked (permission)"}}'

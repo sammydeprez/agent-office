@@ -589,12 +589,16 @@ class Notifier:
         n = CONFIG["notify"]
         link, topic = n["link"].rstrip("/"), n["ntfy_url"].rstrip("/").rsplit("/", 1)[1]
         lines = [l.strip() for l in (item.get("screen") or "").splitlines() if l.strip()][-8:]
+        options = prompt_options(item.get("screen"))
         button = lambda label, keys: {
             "action": "http", "label": label, "url": link + "/api/push-answer", "method": "POST", "clear": True,
             "headers": {"Content-Type": "application/json"},
             "body": json.dumps({"id": item["id"], "secret": item["pushSecret"], "keys": keys})}
         return {"topic": topic, "title": f"{item['name']} stopped on a prompt", "message": "\n".join(lines)[-700:] or "(empty screen)",
-                "click": link + "/#needs", "tags": ["bell"], "actions": [button("Press 1", ["1"]), button("Press Esc", ["esc"])]}
+                "click": link + "/#needs", "tags": ["bell"],
+                # a push takes three buttons at most: the prompt's own choices, else 1 and Esc
+                "actions": ([button(f"{o['key']}. {o['label']}"[:38], [o["key"]]) for o in options[:3]] if 2 <= len(options) <= 3
+                            else [button("Press 1", ["1"]), button("Press Esc", ["esc"])])}
 
     def deliver_prompt(self, item):
         def post():
@@ -748,6 +752,27 @@ PROMPT_RE = re.compile(r"^\s*[❯›>](\s|$)")
 TIMER_RE = re.compile(r"^\s*\S\s+\S+ for \d+\s?[smh]\b")
 
 
+OPTION_RE = re.compile(r"^\s*(?:[❯›>]\s*)?(\d)[.)]\s+(\S.*?)\s*$")
+
+
+def prompt_options(screen):
+    """The numbered choices of a stopped prompt ("❯ 1. Yes", "2. No"), read from the end of its
+    screen: [{"key": "1", "label": "Yes"}, ...]. Empty unless they count up from 1."""
+    found = []
+    for line in reversed((screen or "").splitlines()[-25:]):
+        m = OPTION_RE.match(line)
+        if m:
+            found.append((m.group(1), m.group(2)))
+            if m.group(1) == "1":
+                break
+        elif found and line.strip() and not line.startswith(" "):
+            return []                      # the list was cut off before it reached 1
+    found.reverse()
+    if len(found) < 2 or [k for k, _ in found] != [str(n) for n in range(1, len(found) + 1)]:
+        return []
+    return [{"key": k, "label": label[:60]} for k, label in found]
+
+
 def tidy_reply(lines, tool=None):
     """For a session that finished its turn, keep what the agent said and drop the terminal's
     own furniture below it: the input box between two rules, the status lines under it and
@@ -879,7 +904,9 @@ class Questions:
         opened = [i for i in self.items if i["status"] == "open"]
         done = [i for i in self.items if i["status"] != "open"][-40:]
         public = lambda i, drop: {k: v for k, v in i.items() if k not in drop}
-        return {"open": [public(i, ("pushSecret",)) for i in opened],
+        return {"open": [{**public(i, ("pushSecret",)),
+                          "options": prompt_options(i["screen"]) if i["kind"] == "blocked" and not i.get("viewOnly") else []}
+                         for i in opened],
                 "history": [public(i, ("pushSecret", "screen")) for i in reversed(done)]}
 
     def push_answer(self, qid, secret, keys, now):
