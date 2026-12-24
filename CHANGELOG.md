@@ -4,6 +4,8 @@
 
 - Small talk: agents on a break who stand close to each other chat in made-up words, with
   speech bubbles. Can be switched off in Settings.
+- Board tab: one line per session, and the tickets in columns by their newest report.
+- Hook events in Settings: the last 300 events as they arrived, with a filter.
 
 ## 0.2.0 (2026-12-24)
 

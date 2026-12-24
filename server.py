@@ -566,6 +566,7 @@ class Hooks:
     def __init__(self):
         self.sessions, self.guests = {}, []
         self.seen = {}                 # tool -> [events received, time of the last one]
+        self.log = []                  # the last events as they arrived, for the page's hook log: no prompts, no messages
 
     @staticmethod
     def from_antigravity(e):
@@ -588,6 +589,11 @@ class Hooks:
         tool = e.get("tool") if e.get("tool") in OTHER_TOOLS else "claude-code"
         seen = self.seen.setdefault(tool, [0, 0.0])
         seen[0], seen[1] = seen[0] + 1, now
+        self.log.append({"ts": now, "tool": tool, "event": str(ev)[:40], "session": str(sid)[:8],
+                         "folder": Path(str(e.get("cwd") or "")).name[:60], "machine": str(e.get("machine") or "")[:40],
+                         "agent": str(e.get("agent_type") or "")[:40],
+                         "note": str(e.get("notification_type") or e.get("tool_name") or "")[:40]})
+        del self.log[:-300]
         if ev == "SessionEnd":
             self.sessions.pop(sid, None)
             return
@@ -1562,6 +1568,13 @@ def make_handler(state: State, tailnet: Tailnet):
                 self._send(200, json.dumps(state.get()).encode(), "application/json")
             elif path == "/api/events":
                 self.stream()
+            elif path == "/api/hooks":
+                if not secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token):
+                    return self._send(403, b'{"ok":false,"error":"forbidden"}', "application/json")
+                with state.lock:
+                    body = json.dumps({"events": list(reversed(state.hooks.log)), "now": time.time(),
+                                       "seen": {k: {"count": v[0], "last": v[1]} for k, v in state.hooks.seen.items()}})
+                self._send(200, body.encode(), "application/json")
             elif path == "/api/screen":
                 if not secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token):
                     return self._send(403, b'{"ok":false,"error":"forbidden"}', "application/json")

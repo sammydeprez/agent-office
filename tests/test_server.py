@@ -514,6 +514,21 @@ class ControlTest(unittest.TestCase):
                 server.hc = real
 
 
+class HookLogTest(unittest.TestCase):
+    def test_log_keeps_the_event_not_the_words(self):
+        hooks = server.Hooks()
+        hooks.event({"session_id": "abcdef123456", "hook_event_name": "UserPromptSubmit", "cwd": "/home/me/shop", "prompt": "the secret plan"}, 5.0)
+        hooks.event({"session_id": "abcdef123456", "hook_event_name": "Stop", "cwd": "/home/me/shop", "last_assistant_message": "private words"}, 6.0)
+        for i in range(320):
+            hooks.event({"session_id": "s", "hook_event_name": "Working", "tool": "codex"}, 7.0 + i)
+        self.assertEqual(len(hooks.log), 300)
+        hooks = server.Hooks()
+        hooks.event({"session_id": "abcdef123456", "hook_event_name": "UserPromptSubmit", "cwd": "/home/me/shop", "prompt": "the secret plan"}, 5.0)
+        self.assertEqual(hooks.log[0], {"ts": 5.0, "tool": "claude-code", "event": "UserPromptSubmit", "session": "abcdef12",
+                                        "folder": "shop", "machine": "", "agent": "", "note": ""})
+        self.assertNotIn("secret", json.dumps(hooks.log))
+
+
 class HookSilenceTest(unittest.TestCase):
     def test_warns_only_for_a_tool_whose_hooks_worked_before(self):
         with tempfile.TemporaryDirectory() as tmp:
