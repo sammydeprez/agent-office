@@ -113,3 +113,11 @@ put a page that can type into your terminals on the public internet.
 ## Licence
 
 MIT, see `LICENSE`. `vendor/three.module.min.js` is three.js, also MIT, copyright the three.js authors.
+
+## Tests
+
+```sh
+python3 -m unittest discover tests
+```
+
+They run in temporary folders and never touch Herdr, your settings or your data.

@@ -1,0 +1,254 @@
+"""Run with: python3 -m unittest discover tests
+
+Nothing here touches real data: every test works in a temporary folder, with Herdr and
+notifications switched off.
+"""
+import http.client
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import server  # noqa: E402
+
+
+def setUpModule():
+    server.load_config(Path("/nonexistent/config.json"))   # defaults only, so no notifications
+    server.read_screen = lambda address: "screen of " + address
+    server.hc = lambda *a, **k: (0, "", "")
+
+
+class HooksTest(unittest.TestCase):
+    def setUp(self):
+        self.h = server.Hooks()
+
+    def ev(self, name, sid="s1", **more):
+        self.h.event({"session_id": sid, "hook_event_name": name, "cwd": "/w/shop", **more}, 100.0)
+
+    def test_prompt_then_stop(self):
+        self.ev("UserPromptSubmit")
+        self.assertEqual(self.h.sessions["s1"]["state"], "working")
+        self.ev("Stop", last_assistant_message="done, shall I push?")
+        self.assertEqual(self.h.sessions["s1"]["state"], "done")
+        self.assertEqual(self.h.sessions["s1"]["msg"], "done, shall I push?")
+
+    def test_permission_prompt_blocks(self):
+        self.ev("UserPromptSubmit")
+        self.ev("Notification", notification_type="permission_prompt", message="needs Bash")
+        self.assertEqual(self.h.sessions["s1"]["state"], "blocked")
+
+    def test_other_notification_does_not_block(self):
+        self.ev("UserPromptSubmit")
+        self.ev("Notification", notification_type="auth_success", message="x")
+        self.assertEqual(self.h.sessions["s1"]["state"], "working")
+
+    def test_subagents_start_and_stop(self):
+        self.ev("SubagentStart", agent_id="a1", agent_type="reviewer")
+        self.assertEqual(self.h.sessions["s1"]["subs"]["a1"]["type"], "reviewer")
+        self.ev("SubagentStop", agent_id="a1", agent_type="reviewer")
+        self.assertEqual(self.h.sessions["s1"]["subs"], {})
+
+    def test_event_inside_subagent_leaves_session_state(self):
+        self.ev("UserPromptSubmit")
+        self.ev("Stop", agent_id="a1", agent_type="reviewer")
+        self.assertEqual(self.h.sessions["s1"]["state"], "working")
+
+    def test_session_end_and_junk(self):
+        self.ev("UserPromptSubmit")
+        self.ev("SessionEnd")
+        self.assertEqual(self.h.sessions, {})
+        self.h.event({}, 1.0)
+        self.h.event({"session_id": "x"}, 1.0)
+        self.assertEqual(self.h.sessions, {})
+
+    def test_prune_drops_old_sessions(self):
+        self.ev("UserPromptSubmit")
+        self.h.prune(100.0 + 7 * 3600)
+        self.assertEqual(self.h.sessions, {})
+
+    def test_agents_from_subagents(self):
+        self.ev("SubagentStart", agent_id="a1", agent_type="reviewer")
+        self.ev("SubagentStart", agent_id="a2", agent_type="plugin:mystery-helper")
+        agents = {a["name"]: a for a in server.build_agents([], self.h.as_terminals(), 100.0, self.h)}
+        self.assertEqual(agents["Remy"]["state"], "working")
+        self.assertEqual(agents["mystery-helper"]["role"], "guest")
+        self.assertEqual(agents["Bo"]["state"], "away")
+
+
+class QuestionsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.q = server.Questions(Path(self.tmp.name) / "q.jsonl")
+        self.news = []
+
+    def term(self, status, turn=1, **more):
+        return [{"address": "t1", "agent": "claude", "status": status, "turn": turn, "where": "shop", **more}]
+
+    def sync(self, terminals, now=10.0):
+        self.q.sync(terminals, now, lambda item, n: self.news.append(item["kind"]))
+
+    def test_opens_once_and_closes_when_terminal_moves_on(self):
+        self.sync(self.term("working"))
+        self.sync(self.term("blocked"))
+        self.sync(self.term("blocked"))
+        self.assertEqual(len(self.q.listing()["open"]), 1)
+        self.assertEqual(self.news, ["blocked"])
+        self.sync(self.term("working"))
+        listing = self.q.listing()
+        self.assertEqual(listing["open"], [])
+        self.assertEqual(listing["history"][0]["status"], "closed")
+
+    def test_questions_found_at_startup_are_not_news(self):
+        self.sync(self.term("done"))
+        self.assertEqual(len(self.q.listing()["open"]), 1)
+        self.assertEqual(self.news, [])
+
+    def test_shell_terminals_are_ignored(self):
+        self.sync([{"address": "t9", "agent": "zsh", "status": "done", "turn": 1}])
+        self.assertEqual(self.q.listing()["open"], [])
+
+    def test_answer_rules(self):
+        self.sync(self.term("blocked"))
+        qid = self.q.listing()["open"][0]["id"]
+        self.assertFalse(self.q.answer(qid, "some text", None, 11.0)[0])        # blocked takes keys
+        self.assertFalse(self.q.answer(qid, None, ["rm"], 11.0)[0])             # not on the key list
+        self.assertTrue(self.q.answer(qid, None, ["1"], 11.0)[0])
+        self.assertFalse(self.q.answer(qid, None, ["1"], 12.0)[0])              # no longer open
+        self.assertFalse(self.q.answer("nope", "hi", None, 12.0)[0])
+
+    def test_log_survives_restart(self):
+        self.sync(self.term("done", msg="shall I push?"))
+        again = server.Questions(Path(self.tmp.name) / "q.jsonl")
+        self.assertEqual(again.listing()["open"][0]["screen"], "shall I push?")
+
+
+class CostTest(unittest.TestCase):
+    def test_sums_per_project_today_and_week(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Work"
+            (root / "acme" / "shop").mkdir(parents=True)
+            now = time.time()
+            midnight = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+            rows = [
+                (midnight - 3600, "s1", root / "acme" / "shop", 2.0),     # yesterday
+                (midnight + 1, "s1", root / "acme" / "shop", 5.0),        # same session, today: +3
+                (midnight + 2, "s2", root / "acme" / "shop", 1.5),        # new session today
+                (now - 9 * 86400, "s3", root / "acme" / "api", 4.0),      # before the week
+                (midnight + 3, "s3", root / "acme" / "api", 4.5),         # +0.5 today and this week
+            ]
+            log = Path(tmp) / "cost.jsonl"
+            log.write_text("".join(json.dumps({"timestamp": t, "session_id": s, "cwd": str(c), "estimated_cost_usd": v}) + "\n"
+                                   for t, s, c, v in rows))
+            out = server.read_costs(root, now, [log])
+            by = {r["project"]: r for r in out["byProject"]}
+            self.assertAlmostEqual(by["acme/shop"]["today"], 4.5)
+            self.assertAlmostEqual(by["acme/shop"]["week"], 6.5)
+            self.assertAlmostEqual(by["acme/api"]["today"], 0.5)
+            self.assertAlmostEqual(by["acme/api"]["week"], 0.5)
+            self.assertAlmostEqual(out["today"], 5.0)
+
+    def test_no_log(self):
+        out = server.read_costs(Path("/nonexistent"), time.time(), [Path("/nonexistent/x.jsonl")])
+        self.assertIsNone(out["today"])
+
+
+class UsageTest(unittest.TestCase):
+    def test_only_reported_and_current_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "u.json"
+            f.write_text(json.dumps({"asOf": 1000, "rate_limits": {
+                "five_hour": {"used_percentage": 10, "resets_at": 900},      # already reset
+                "seven_day": {"used_percentage": 53, "resets_at": 5000}}}))
+            out = server.read_usage(1001, f)
+            self.assertEqual([w["key"] for w in out["windows"]], ["week"])
+
+
+class TailnetTest(unittest.TestCase):
+    def setUp(self):
+        self.t = server.Tailnet(True)
+        self.t.host, self.t.login = "box.tail1234.ts.net", "owner@example.com"
+
+    def test_owner_through_serve(self):
+        self.assertTrue(self.t.allows({"Host": "box.tail1234.ts.net", "Tailscale-User-Login": "owner@example.com"}))
+
+    def test_other_user_wrong_host_or_disabled(self):
+        self.assertFalse(self.t.allows({"Host": "box.tail1234.ts.net", "Tailscale-User-Login": "guest@example.com"}))
+        self.assertFalse(self.t.allows({"Host": "evil.example", "Tailscale-User-Login": "owner@example.com"}))
+        self.assertFalse(self.t.allows({"Host": "box.tail1234.ts.net"}))
+        off = server.Tailnet(False)
+        off.host, off.login = self.t.host, self.t.login
+        self.assertFalse(off.allows({"Host": "box.tail1234.ts.net", "Tailscale-User-Login": "owner@example.com"}))
+
+
+class HttpTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls.tmp.name)
+        (tmp / "Work").mkdir()
+        cls.state = server.State(tmp / "Work", data_dir=tmp / "data", state_dir=tmp / "state")
+        cls.state.herdr = False                    # never talk to a real Herdr
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(cls.state, server.Tailnet(False)))
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.tmp.cleanup()
+
+    def call(self, method, path, body=None, host=None, token=None, extra=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {"Host": host or f"127.0.0.1:{self.port}", **(extra or {})}
+        if token:
+            headers["X-Office-Token"] = token
+        data = json.dumps(body).encode() if body is not None else None
+        if data:
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=data, headers=headers)
+        res = conn.getresponse()
+        out = (res.status, res.read())
+        conn.close()
+        return out
+
+    def test_local_get_is_allowed(self):
+        self.assertEqual(self.call("GET", "/api/state")[0], 200)
+        status, page = self.call("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(self.state.token.encode(), page)
+
+    def test_foreign_host_is_refused(self):                      # DNS rebinding
+        self.assertEqual(self.call("GET", "/api/state", host="evil.example")[0], 403)
+
+    def test_proxied_request_is_refused_without_tailscale(self):
+        self.assertEqual(self.call("GET", "/api/state", extra={"X-Forwarded-For": "100.1.2.3"})[0], 403)
+        self.assertEqual(self.call("GET", "/api/state", extra={"Tailscale-User-Login": "a@b.c"})[0], 403)
+
+    def test_post_needs_the_token(self):
+        self.assertEqual(self.call("POST", "/api/message", {"address": "t1", "text": "x"})[0], 403)
+        self.assertEqual(self.call("POST", "/api/hook", {"session_id": "s", "hook_event_name": "Stop"}, token="wrong")[0], 403)
+
+    def test_message_only_to_known_sessions(self):
+        status, body = self.call("POST", "/api/message", {"address": "t1", "text": "x"}, token=self.state.token)
+        self.assertFalse(json.loads(body)["ok"])
+
+    def test_hook_event_reaches_state(self):
+        ev = {"session_id": "http-s1", "hook_event_name": "UserPromptSubmit", "cwd": "/w/shop"}
+        self.assertEqual(self.call("POST", "/api/hook", ev, token=self.state.token)[0], 200)
+        self.assertIn("http-s1", self.state.hooks.sessions)
+        self.assertEqual(self.call("POST", "/api/hook", [1, 2], token=self.state.token)[0], 200)   # junk is ignored
+
+    def test_unknown_file_is_not_served(self):
+        self.assertEqual(self.call("GET", "/server.py")[0], 404)
+        self.assertEqual(self.call("GET", "/../config.json")[0], 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

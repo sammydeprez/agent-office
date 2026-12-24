@@ -60,8 +60,8 @@ CONFIG = {"root": "~/Work", "port": 4477, "tailscale": False,
           "notify": {"ntfy_url": "", "detail": False, "link": ""}, "roster": None}
 
 
-def load_config():
-    path = HERE / "config.json"
+def load_config(path=None):
+    path = path or HERE / "config.json"
     if path.is_file():
         try:
             user = json.loads(path.read_text())
@@ -268,10 +268,10 @@ def read_usage(now, path=None):
     return {"windows": windows, "note": note, "asOf": data.get("asOf")}
 
 
-def read_costs(root: Path, now):
+def read_costs(root: Path, now, sources=None):
     """Spend per project, from cumulative per-session cost snapshots. Prices are API list prices."""
     home = str(Path.home())
-    sources = [Path.home() / ".claude" / "metrics" / "costs.jsonl", STATE_DIR / "agent-office-cost.jsonl"]
+    sources = sources or [Path.home() / ".claude" / "metrics" / "costs.jsonl", STATE_DIR / "agent-office-cost.jsonl"]
     path = next((p for p in sources if p.is_file()), None)
     if not path:
         return {"today": None, "week": None, "byProject": [], "note": "No cost data yet. It builds up as sessions run."}
@@ -615,23 +615,23 @@ class Questions:
 
 
 class State:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, data_dir=None, state_dir=None):
         self.root = root
         self.lock = threading.Lock()
         self.cache, self.cache_at = None, 0.0
         self.dirs, self.dirs_at = [], 0.0
-        self.questions, self.hooks, self.notifier = Questions(), Hooks(), Notifier()
+        self.questions, self.hooks, self.notifier = Questions((data_dir or HERE / "data") / "questions.jsonl"), Hooks(), Notifier()
         self.herdr = shutil.which("hc") is not None
         self.targets = set()
         # One stable token: the page gets it embedded, hook.sh reads it from this file.
-        token_file = STATE_DIR / "agent-office-token"
+        token_file = (state_dir or STATE_DIR) / "agent-office-token"
         try:
             self.token = token_file.read_text().strip()
         except OSError:
             self.token = ""
         if len(self.token) < 20:
             self.token = secrets.token_urlsafe(24)
-            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            token_file.parent.mkdir(parents=True, exist_ok=True)
             token_file.write_text(self.token)
             token_file.chmod(0o600)
 
