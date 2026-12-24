@@ -122,6 +122,17 @@ class QuestionsTest(unittest.TestCase):
         self.assertFalse(self.q.answer(qid, None, ["1"], 12.0)[0])              # no longer open
         self.assertFalse(self.q.answer("nope", "hi", None, 12.0)[0])
 
+    def test_push_answer_needs_that_questions_secret(self):
+        self.sync(self.term("blocked"))
+        item = self.q.items[-1]
+        self.assertNotIn("pushSecret", self.q.listing()["open"][0])             # never sent to the page
+        self.assertFalse(self.q.push_answer(item["id"], "wrong", ["1"], 11.0)[0])
+        self.assertFalse(self.q.push_answer(item["id"], None, ["1"], 11.0)[0])
+        self.assertFalse(self.q.push_answer(item["id"], item["pushSecret"], ["rm"], 11.0)[0])
+        self.assertFalse(self.q.push_answer(item["id"], item["pushSecret"], None, 11.0)[0])
+        self.assertTrue(self.q.push_answer(item["id"], item["pushSecret"], ["1"], 11.0)[0])
+        self.assertFalse(self.q.push_answer(item["id"], item["pushSecret"], ["1"], 12.0)[0])   # used up
+
     def test_log_survives_restart(self):
         self.sync(self.term("done", msg="shall I push?"))
         again = server.Questions(Path(self.tmp.name) / "q.jsonl")
@@ -170,6 +181,16 @@ class NotifierTest(unittest.TestCase):
         server.CONFIG["notify"]["ntfy_url"] = ""
         self.n.queue("g", "d")
         self.assertEqual(len(self.n.pending), 1)
+
+    def test_prompt_push_carries_the_prompt_and_two_buttons(self):
+        server.CONFIG["notify"].update(link="https://box.example/", actions=True)
+        item = {"id": "q1", "name": "shop", "kind": "blocked", "pushSecret": "s3cret", "screen": "a\n\nAllow Bash: ls?\n 1. Yes\n 3. No"}
+        p = self.n.prompt_payload(item)
+        self.assertEqual(p["topic"], "x")
+        self.assertIn("Allow Bash: ls?", p["message"])
+        self.assertEqual([a["label"] for a in p["actions"]], ["Press 1", "Press Esc"])
+        self.assertEqual(p["actions"][0]["url"], "https://box.example/api/push-answer")
+        self.assertEqual(json.loads(p["actions"][1]["body"]), {"id": "q1", "secret": "s3cret", "keys": ["esc"]})
 
     def test_digest_once_a_day(self):
         server.CONFIG["notify"]["digest_at"] = "18:00"
@@ -313,6 +334,17 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/hook", ev, token=self.state.token)[0], 200)
         self.assertIn("http-s1", self.state.hooks.sessions)
         self.assertEqual(self.call("POST", "/api/hook", [1, 2], token=self.state.token)[0], 200)   # junk is ignored
+
+    def test_push_answer_is_off_by_default_and_checked_when_on(self):
+        body = {"id": "x", "secret": "y", "keys": ["1"]}
+        self.assertEqual(self.call("POST", "/api/push-answer", body)[0], 403)
+        server.CONFIG["notify"]["actions"] = True
+        try:
+            self.assertEqual(self.call("POST", "/api/push-answer", body)[0], 403)          # unknown question
+            self.assertEqual(self.call("POST", "/api/message", {"address": "t", "text": "x"})[0], 403)   # others still need the token
+            self.assertEqual(self.call("POST", "/api/push-answer", body, host="evil.example")[0], 403)
+        finally:
+            server.CONFIG["notify"]["actions"] = False
 
     def test_unknown_file_is_not_served(self):
         self.assertEqual(self.call("GET", "/server.py")[0], 404)

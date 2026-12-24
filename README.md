@@ -82,6 +82,7 @@ Copy `config.example.json` to `config.json` and change what you need. Every key 
 | `notify.quiet` | Hours without pushes, for example `["22:00", "07:00"]`. Held pushes go out after. |
 | `notify.stuck_minutes` | Push when a session works this long on one turn. Default 60, 0 turns it off. |
 | `notify.digest_at` | A time such as `"18:00"` for one daily summary push. Empty means none. |
+| `notify.actions` | `true` to answer a stopped prompt from the push itself. See below. Default off. |
 | `roster` | Your team. Leave it out for the default team of 16. |
 
 A roster entry is `{ "file", "name", "role", "room", "robot" }`. `file` is both the name of
@@ -96,6 +97,13 @@ that stays in the break area. A subagent whose type is not on the roster visits 
 `https://ntfy.sh/<that name>`, install the ntfy app and subscribe to the same topic. A push
 is sent when a new question opens. Anyone who knows the topic name can read the pushes,
 which is why the default text says nothing about your work.
+
+**Answering from the push.** With `notify.actions` and `notify.link` set, the push for a
+stopped prompt shows the last lines of that prompt and two buttons, "Press 1" and "Press
+Esc", which press that key in the terminal. What the key means depends on the prompt, so
+read it first. Two things to know before turning it on: the prompt text then travels
+through ntfy, and the buttons only work while your phone can reach the page (Tailscale).
+Each button carries a secret that is valid for that one question only.
 
 **Access.** The server listens on this computer only. To open the page on your phone, use
 Tailscale: set `"tailscale": true`, run `tailscale serve --bg 4477` once, install Tailscale

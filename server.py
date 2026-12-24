@@ -58,7 +58,7 @@ DEFAULT_ROSTER = [
 ROSTER, BY_STEM, BY_NAME = [], {}, {}
 CONFIG = {"root": "~/Work", "port": 4477, "tailscale": False,
           "notify": {"ntfy_url": "", "detail": False, "link": "", "group_seconds": 20, "quiet": [],
-                     "stuck_minutes": 60, "digest_at": ""},
+                     "stuck_minutes": 60, "digest_at": "", "actions": False},
           "roster": None}
 
 
@@ -421,6 +421,30 @@ class Notifier:
     def deliver(self, body):
         threading.Thread(target=self.send, args=("Agent office", body), daemon=True).start()
 
+    def prompt_payload(self, item):
+        """A push for one stopped prompt, with buttons that press a key in that terminal.
+        Only used with notify.actions: it sends the prompt's text through ntfy, so that you
+        can see what you answer."""
+        n = CONFIG["notify"]
+        link, topic = n["link"].rstrip("/"), n["ntfy_url"].rstrip("/").rsplit("/", 1)[1]
+        lines = [l.strip() for l in (item.get("screen") or "").splitlines() if l.strip()][-8:]
+        button = lambda label, keys: {
+            "action": "http", "label": label, "url": link + "/api/push-answer", "method": "POST", "clear": True,
+            "headers": {"Content-Type": "application/json"},
+            "body": json.dumps({"id": item["id"], "secret": item["pushSecret"], "keys": keys})}
+        return {"topic": topic, "title": f"{item['name']} stopped on a prompt", "message": "\n".join(lines)[-700:] or "(empty screen)",
+                "click": link + "/#needs", "tags": ["bell"], "actions": [button("Press 1", ["1"]), button("Press Esc", ["esc"])]}
+
+    def deliver_prompt(self, item):
+        def post():
+            try:
+                base = CONFIG["notify"]["ntfy_url"].rstrip("/").rsplit("/", 1)[0]
+                req = urllib.request.Request(base, data=json.dumps(self.prompt_payload(item)).encode(), method="POST")
+                urllib.request.urlopen(req, timeout=8).read()
+            except (OSError, ValueError, IndexError) as e:
+                print(f"notify: {e}", file=sys.stderr, flush=True)
+        threading.Thread(target=post, daemon=True).start()
+
     def quiet(self, now):
         hours = CONFIG["notify"].get("quiet") or []
         start, end = (clock_minutes(hours[0]), clock_minutes(hours[1])) if len(hours) == 2 else (None, None)
@@ -438,6 +462,9 @@ class Notifier:
         self.pending.append(detailed if CONFIG["notify"].get("detail") else generic)
 
     def question(self, item, open_count):
+        n = CONFIG["notify"]
+        if n.get("actions") and n.get("link") and item["kind"] == "blocked" and item.get("pushSecret") and not self.quiet(time.time()):
+            return self.deliver_prompt(item)
         what = "stopped on a prompt" if item["kind"] == "blocked" else "is waiting for your reply"
         self.queue("An agent is waiting for you.", f"{item['name']} {what}.")
 
@@ -605,6 +632,7 @@ class Questions:
                     "cwd": t.get("cwd"), "kind": kind, "askedAt": now, "status": "open",
                     "screen": t["msg"] if "msg" in t else read_screen(t["address"]),
                     "answer": None, "answeredAt": None,
+                    "pushSecret": secrets.token_urlsafe(18),   # lets a notification button answer this one question
                 })
                 if on_new and self.started:
                     on_new(self.items[-1], sum(1 for i in self.items if i["status"] == "open"))
@@ -653,7 +681,17 @@ class Questions:
     def listing(self):
         opened = [i for i in self.items if i["status"] == "open"]
         done = [i for i in self.items if i["status"] != "open"][-40:]
-        return {"open": opened, "history": [{k: v for k, v in i.items() if k != "screen"} for i in reversed(done)]}
+        public = lambda i, drop: {k: v for k, v in i.items() if k not in drop}
+        return {"open": [public(i, ("pushSecret",)) for i in opened],
+                "history": [public(i, ("pushSecret", "screen")) for i in reversed(done)]}
+
+    def push_answer(self, qid, secret, keys, now):
+        """An answer from a notification button: allowed with that question's own secret, keys only."""
+        item = next((i for i in self.items if i["id"] == qid), None)
+        if not item or not item.get("pushSecret") or not isinstance(secret, str) or \
+                not secrets.compare_digest(secret, item["pushSecret"]) or not keys:
+            return False, "forbidden"
+        return self.answer(qid, None, keys, now)
 
 
 class State:
@@ -722,6 +760,12 @@ class State:
             return False, "The message is empty or too long."
         code, _, err = hc("send", address, text)
         return (True, "") if code == 0 else (False, f"Herdr refused it: {err or 'exit ' + str(code)}")
+
+    def push_answer(self, qid, secret, keys):
+        with self.lock:
+            ok, msg = self.questions.push_answer(qid, secret, keys, time.time())
+            self.cache = None
+            return ok, msg
 
     def answer(self, qid, text, keys):
         with self.lock:
@@ -833,8 +877,11 @@ def make_handler(state: State, tailnet: Tailnet):
 
         def do_POST(self):
             # Only this page may act: same host, and the token only this page was given.
-            if not self.allowed() or \
-                    not secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token):
+            # The one exception is a notification button, which carries its question's own secret.
+            path = self.path.split("?")[0]
+            from_push = path == "/api/push-answer" and bool(CONFIG["notify"].get("actions"))
+            if not self.allowed() or not (from_push or
+                    secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token)):
                 return self._send(403, b'{"ok":false,"error":"forbidden"}', "application/json")
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -844,6 +891,10 @@ def make_handler(state: State, tailnet: Tailnet):
             path = self.path.split("?")[0]
             if not isinstance(body, dict):
                 body = {}
+            if from_push:
+                keys = body.get("keys") if isinstance(body.get("keys"), list) else None
+                ok, msg = state.push_answer(str(body.get("id", "")), body.get("secret"), keys)
+                return self._send(200 if ok else 403, json.dumps({"ok": ok, "error": "" if ok else msg}).encode(), "application/json")
             if path == "/api/hook":
                 state.hook(body)
                 return self._send(200, b'{"ok":true}', "application/json")
