@@ -19,7 +19,7 @@ import server  # noqa: E402
 
 def setUpModule():
     server.load_config(Path("/nonexistent/config.json"))   # defaults only, so no notifications
-    server.read_screen = lambda address: "screen of " + address
+    server.read_screen = lambda address, reply=False: "screen of " + address
     server.hc = lambda *a, **k: (0, "", "")
 
 
@@ -108,6 +108,25 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(agents["Remy"]["state"], "working")
         self.assertEqual(agents["mystery-helper"]["role"], "guest")
         self.assertEqual(agents["Bo"]["state"], "away")
+
+
+class ScreenTest(unittest.TestCase):
+    RULE = "─" * 60
+
+    def test_input_box_and_status_lines_are_dropped(self):
+        screen = ["  The screenshots are updated.", "  > a quoted line stays", "", "✻ Churned for 54s · done 2:34 PM", "",
+                  self.RULE, "Some session title —", "❯ a half-typed prompt", self.RULE, "─" * 30,
+                  "  ~/Work/x  ·  Model  ·  ctx 80%", "  ▸▸ auto mode on (shift+tab to cycle)"]
+        self.assertEqual(server.tidy_reply(screen), ["  The screenshots are updated.", "  > a quoted line stays"])
+
+    def test_rule_with_a_title_in_it(self):
+        screen = ["  All done.", "", "─" * 40 + " my session ──", "❯\xa0", self.RULE, "  status"]
+        self.assertEqual(server.tidy_reply(screen), ["  All done."])
+
+    def test_screen_without_an_input_box_is_left_alone(self):
+        screen = ["Do you want to proceed?", "❯ 1. Yes", "  2. No"]
+        self.assertEqual(server.tidy_reply(screen), screen)
+        self.assertEqual(server.tidy_reply([]), [])
 
 
 class QuestionsTest(unittest.TestCase):
