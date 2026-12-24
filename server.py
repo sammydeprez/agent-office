@@ -1490,6 +1490,21 @@ def demo_state():
     state = State(root, data_dir=tmp / "data", state_dir=tmp / "state")
     state.herdr = False
     state.usage_file, state.cost_sources = tmp / "usage.json", [tmp / "cost.jsonl"]
+    t0 = time.time()
+    since_midnight = time.localtime(t0).tm_hour * 3600 + time.localtime(t0).tm_min * 60      # keep the sample events in today
+    ev = lambda ago, **e: {"ts": t0 - min(ago, since_midnight), **e}
+    state.timeline.events = [
+        ev(3 * 3600, kind="brief", who="Cora", ticket="SHOP-142", repo="webshop", status=None, round=1),
+        ev(9200, kind="report", who="Remy", ticket="SHOP-142", repo="webshop", status="pass", round=1),
+        ev(8100, kind="asked", who="webshop", what="reply"),
+        ev(7400, kind="answered", who="webshop", waited=700, how="from the page"),
+        ev(6000, kind="report", who="Remy", ticket="SHOP-139", repo="webshop", status="fail", round=1),
+        ev(5200, kind="report", who="Bo", ticket="SHOP-139", repo="webshop", status="pass", round=2),
+        ev(4000, kind="report", who="Terra", ticket="API-77", repo="api", status="blocked", round=1),
+        ev(2500, kind="asked", who="api", what="blocked"),
+        ev(2380, kind="answered", who="api", waited=120, how="in its terminal"),
+        ev(900, kind="report", who="Uma", ticket="PORT-12", repo="portal", status="pass", round=1),
+    ]
     now = time.time()
     state.usage_file.write_text(json.dumps({"asOf": now, "rate_limits": {
         "five_hour": {"used_percentage": 38, "resets_at": now + 3 * 3600},

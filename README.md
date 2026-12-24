@@ -6,7 +6,7 @@ and Antigravity sessions.
 
 ![The office view: agents at their desks, with who needs you and the latest reports](docs/office.png)
 
-It has two views:
+It has four views:
 
 - **Office**: every agent at a desk. You see who is working, who wrote a report, who is on a
   break and who needs you.
@@ -14,7 +14,21 @@ It has two views:
   message to a session; failed reports; sessions that work unusually long; spend per project
   and per ticket; the tickets of the last 7 days. The badge counts only the open questions.
 
+- **Today**: a timeline of the day. Briefs and reports as the agents write them, each
+  question with how long it waited for your answer, and the totals.
+- **Settings**: the theme and the view the page opens on, kept in your browser.
+
 ![The needs-you view: an open question, failed reports, spend and tickets](docs/needs.png)
+
+![The Today view: totals, waiting times and a timeline of reports](docs/today.png)
+
+The room comes in three themes: the office, toy bricks and an adventure village.
+
+| Toy bricks | Adventure village |
+|---|---|
+| ![The office built from toy bricks](docs/theme-bricks.png) | ![The office as a village hall on the grass](docs/theme-adventure.png) |
+
+The page updates by itself: the server pushes the new state right after every agent event.
 
 The screenshots show made-up projects.
 

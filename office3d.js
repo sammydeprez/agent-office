@@ -59,7 +59,54 @@ function route(from, to) {
   return out.map(p => p.clone());
 }
 
-export function createOffice(container, { onSelect } = {}) {
+/* Themes change colours, surfaces and a few props; the layout and what the room shows stay the same.
+   map: colour for colour; tint: applied to every other colour. */
+const saturate = c => { const k = new THREE.Color(c), h = {}; k.getHSL(h); return h.s < 0.08 ? c : k.setHSL(h.h, Math.min(1, h.s * 1.35 + 0.12), h.l).getHex(); };
+const earthy = c => { const k = new THREE.Color(c), h = {}; k.getHSL(h); return k.setHSL(h.h, h.s * 0.8, h.l * 0.94).getHex(); };
+export const THEMES = {
+  office: { name: "Office", hemi: [0xfff4e0, 0x6b6f9c, 1.5], sun: [0xfff1d6, 2.2], rough: 0.85, map: {}, tint: c => c },
+  bricks: { name: "Toy bricks", hemi: [0xffffff, 0x8fa4c8, 1.6], sun: [0xffffff, 2.3], rough: 0.32, tint: saturate,
+    map: { 0xf3ead8: 0xf2f4f7, 0x2fb5a0: 0xe3262e, 0xe7c08c: 0xffd23f, 0xb98a55: 0x1f6fd1, 0x9a6a3c: 0xe3262e, 0x8f6a45: 0x2f7d3d,
+           0x3d4a8a: 0x1f6fd1, 0x22253a: 0x2a2d34, 0x30344a: 0x3a3e48, 0xf1e2c6: 0xffd23f } },
+  adventure: { name: "Adventure village", hemi: [0xffe2b0, 0x4a5a40, 1.7], sun: [0xffd9a0, 2.1], rough: 0.95, tint: earthy,
+    map: { 0xf3ead8: 0x9b9a8c, 0x2fb5a0: 0x5d4630, 0xffffff: 0xe6d7b5, 0x22253a: 0x3a2a1c, 0x30344a: 0x4b3626, 0x3d4a8a: 0x7a5230,
+           0x2c7fb8: 0x8a5a34, 0x3d4fb8: 0x8a3b2e, 0x3345a3: 0x742f25, 0x2b3050: 0x4a3b2a, 0xb4bccb: 0x9aa08e, 0x7d8794: 0x6f7566,
+           0x39408f: 0x7a2f2f, 0x9aa0b8: 0x5d4630, 0x4a4f6e: 0x5d4630, 0x2b2f4a: 0x3a2a1c, 0x8f6a45: 0x6b4a2d } },
+};
+
+function floorCanvas(theme) {
+  const c = document.createElement("canvas"); c.width = 512; c.height = 512;
+  const g = c.getContext("2d");
+  if (theme === "bricks") {                       // a studded baseplate
+    g.fillStyle = "#43a553"; g.fillRect(0, 0, 512, 512);
+    for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) {
+      const x = i * 64 + 32, y = j * 64 + 32;
+      g.fillStyle = "rgba(0,0,0,.2)"; g.beginPath(); g.arc(x + 3, y + 4, 21, 0, 7); g.fill();
+      g.fillStyle = "#52b862"; g.beginPath(); g.arc(x, y, 21, 0, 7); g.fill();
+      g.fillStyle = "rgba(255,255,255,.16)"; g.beginPath(); g.arc(x - 5, y - 6, 9, 0, 7); g.fill();
+    }
+  } else if (theme === "adventure") {             // grass with a few flowers
+    g.fillStyle = "#6c9648"; g.fillRect(0, 0, 512, 512);
+    let r = 11; const rnd = () => (r = (r * 1103515245 + 12345) >>> 0) / 4294967296;
+    for (let i = 0; i < 2600; i++) {
+      g.fillStyle = ["#7aa653", "#5f873f", "#86b25d", "#648d43"][i % 4];
+      g.fillRect(rnd() * 512, rnd() * 512, 2 + rnd() * 3, 5 + rnd() * 9);
+    }
+    for (let i = 0; i < 26; i++) { g.fillStyle = ["#f4e9a1", "#f2f2f2", "#e9a3c0"][i % 3]; g.beginPath(); g.arc(rnd() * 512, rnd() * 512, 3.2, 0, 7); g.fill(); }
+  } else {                                        // wooden boards
+    for (let i = 0; i < 16; i++) {
+      g.fillStyle = ["#d9b381", "#d3ab77", "#dcb98a", "#cfa672"][(i * 7) % 4];
+      g.fillRect(0, i * 32, 512, 32);
+      g.fillStyle = "rgba(90,60,30,.28)"; g.fillRect(0, i * 32, 512, 1.5);
+      for (let j = 0; j < 3; j++) g.fillRect(((i * 97 + j * 190) % 512), i * 32, 1.5, 32);
+    }
+  }
+  return c;
+}
+
+export function createOffice(container, { onSelect, theme = "office" } = {}) {
+  const T = THEMES[theme] || THEMES.office;
+  if (!THEMES[theme]) theme = "office";
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.shadowMap.enabled = true;
@@ -72,8 +119,8 @@ export function createOffice(container, { onSelect } = {}) {
   const scene = new THREE.Scene();
   const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 200);
   const view = { az: 0.6, el: 0.5, zoom: 1, drift: 0 };
-  scene.add(new THREE.HemisphereLight(0xfff4e0, 0x6b6f9c, 1.5));
-  const sun = new THREE.DirectionalLight(0xfff1d6, 2.2);
+  scene.add(new THREE.HemisphereLight(...T.hemi));
+  const sun = new THREE.DirectionalLight(...T.sun);
   sun.position.set(-9, 22, 14);
   sun.castShadow = true;
   sun.shadow.mapSize.set(2048, 2048);
@@ -83,10 +130,25 @@ export function createOffice(container, { onSelect } = {}) {
 
   const mats = new Map();
   function mat(color, extra) {
+    color = T.map[color] ?? T.tint(color);
     const key = color + JSON.stringify(extra || {});
-    if (!mats.has(key)) mats.set(key, new THREE.MeshStandardMaterial({ color, roughness: 0.85, ...extra }));
+    if (!mats.has(key)) mats.set(key, new THREE.MeshStandardMaterial({ color, roughness: T.rough, ...extra }));
     return mats.get(key);
   }
+  const studGeo = new THREE.CylinderGeometry(0.075, 0.075, 0.05, 12);
+  function studs(parent, w, d, color, x, y, z, step = 0.3) {      // the knobs on top of a toy brick
+    const nx = Math.max(1, Math.floor(w / step)), nz = Math.max(1, Math.floor(d / step));
+    for (let i = 0; i < nx; i++) for (let j = 0; j < nz; j++) {
+      const m = new THREE.Mesh(studGeo, mat(color));
+      m.position.set(x - w / 2 + (i + 0.5) * w / nx, y + 0.025, z - d / 2 + (j + 0.5) * d / nz);
+      m.castShadow = true; parent.add(m);
+    }
+  }
+  function cone(parent, r, h, color, x, y, z, seg = 14) {
+    const m = new THREE.Mesh(new THREE.CylinderGeometry(0.02, r, h, seg), mat(color));
+    m.position.set(x, y, z); m.castShadow = true; parent.add(m); return m;
+  }
+  const flames = [];
   function box(parent, w, h, d, color, x, y, z, extra) {
     const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), extra && extra.isMaterial ? extra : mat(color, extra));
     m.position.set(x, y, z); m.castShadow = true; m.receiveShadow = true;
@@ -101,17 +163,10 @@ export function createOffice(container, { onSelect } = {}) {
   /* ---------- the room ---------- */
   const room = new THREE.Group(); scene.add(room);
   {
-    const c = document.createElement("canvas"); c.width = 512; c.height = 512;
-    const g = c.getContext("2d");
-    for (let i = 0; i < 16; i++) {
-      g.fillStyle = ["#d9b381", "#d3ab77", "#dcb98a", "#cfa672"][(i * 7) % 4];
-      g.fillRect(0, i * 32, 512, 32);
-      g.fillStyle = "rgba(90,60,30,.28)"; g.fillRect(0, i * 32, 512, 1.5);
-      for (let j = 0; j < 3; j++) g.fillRect(((i * 97 + j * 190) % 512), i * 32, 1.5, 32);
-    }
+    const c = floorCanvas(theme);
     const tex = new THREE.CanvasTexture(c); tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(5.5, 3.5);
     tex.colorSpace = THREE.SRGBColorSpace;
-    const floor = box(room, 22.6, 0.5, 14.6, 0xffffff, 0, -0.25, 0, new THREE.MeshStandardMaterial({ map: tex, roughness: 0.9 }));
+    const floor = box(room, 22.6, 0.5, 14.6, 0xffffff, 0, -0.25, 0, new THREE.MeshStandardMaterial({ map: tex, roughness: theme === "bricks" ? 0.4 : 0.9 }));
     floor.castShadow = false;
     box(room, 22.6, 0.5, 14.6, 0x8f6a45, 0, -0.76, 0).castShadow = false;   // the slab under the floor
   }
@@ -120,6 +175,28 @@ export function createOffice(container, { onSelect } = {}) {
   box(room, 0.3, 3.4, 14.6, WALL, -11.15, 1.7, 0);       // left wall
   box(room, 22.3, 0.16, 0.05, TRIM, 0.15, 0.55, -6.98);
   box(room, 0.05, 0.16, 14.3, TRIM, -10.98, 0.55, 0.15);
+  if (theme === "bricks") {
+    studs(room, 22.6, 0.3, WALL, 0, 3.4, -7.15); studs(room, 0.3, 14.3, WALL, -11.15, 3.4, 0.15);
+    [[0xe3262e, 0], [0x1f6fd1, 0.4], [0xffd23f, 0.8]].forEach(([color, y], i) => {       // loose bricks in a corner
+      box(room, 0.9, 0.4, 0.45, color, 10.3 - i * 0.15, y + 0.2, 0.2 + i * 0.1); studs(room, 0.9, 0.45, color, 10.3 - i * 0.15, y + 0.4, 0.2 + i * 0.1);
+    });
+  }
+  if (theme === "adventure") {
+    [-7.4, -4.4, -1.4].forEach(x => {                 // torches between the windows
+      box(room, 0.08, 0.5, 0.08, 0x5a3a22, x, 1.95, -6.92);
+      const flame = box(room, 0.16, 0.22, 0.16, 0, x, 2.3, -6.92, new THREE.MeshStandardMaterial({ color: 0xffb347, emissive: 0xff8a1f, emissiveIntensity: 1.2 }));
+      flame.castShadow = false; flames.push(flame.material);
+    });
+    [[-10.3, 0xb8343a], [0.4, 0x2f6f8f]].forEach(([x, color]) => {                       // banners
+      box(room, 0.8, 0.06, 0.06, 0x5a3a22, x, 3.05, -6.95); box(room, 0.66, 1.5, 0.03, color, x, 2.28, -6.96);
+      box(room, 0.3, 0.3, 0.035, 0xe2c044, x, 2.45, -6.95).rotation.z = Math.PI / 4;
+    });
+    [[-10.4, 6.8], [-9.7, 6.85]].forEach(([x, z]) => {                                    // barrels
+      cyl(room, 0.3, 0.8, 0x8a5a34, x, 0.4, z, {}, 14); cyl(room, 0.31, 0.06, 0x3a2a1c, x, 0.2, z, {}, 14); cyl(room, 0.31, 0.06, 0x3a2a1c, x, 0.62, z, {}, 14);
+    });
+    box(room, 0.8, 0.4, 0.5, 0x7a5230, 10.4, 0.2, 0.2); box(room, 0.84, 0.16, 0.54, 0x5a3a22, 10.4, 0.48, 0.2);   // a chest
+    box(room, 0.1, 0.16, 0.56, 0xe2c044, 10.4, 0.36, 0.2);
+  }
   const sky = hour => (hour >= 7 && hour < 18 ? 0xa9dcf7 : hour >= 18 && hour < 21 ? 0xf2a66b : 0x1d2547);
   const glassMat = new THREE.MeshStandardMaterial({ color: sky(new Date().getHours()), emissive: sky(new Date().getHours()), emissiveIntensity: 0.55 });
   function windowAt(x, z, alongX) {
@@ -187,6 +264,7 @@ export function createOffice(container, { onSelect } = {}) {
     const g = new THREE.Group(); g.position.set(x, 0, z); room.add(g);
     const w = wide ? 2.2 : 1.7;
     box(g, w, 0.08, 0.85, 0xe7c08c, 0, 0.75, 0);
+    if (theme === "bricks") studs(g, w, 0.2, 0xe7c08c, 0, 0.79, -0.3);
     box(g, 0.08, 0.71, 0.75, 0xb98a55, -w / 2 + 0.08, 0.355, 0); box(g, 0.08, 0.71, 0.75, 0xb98a55, w / 2 - 0.08, 0.355, 0);
     box(g, w - 0.2, 0.4, 0.05, 0xb98a55, 0, 0.5, 0.35);
     const lap = laptop(g, 0, 0.79, 0.05, 0);
@@ -277,6 +355,14 @@ export function createOffice(container, { onSelect } = {}) {
       box(head, 0.46, 0.14, 0.42, hair, 0, 0.42, 0); box(head, 0.46, 0.3, 0.1, hair, 0, 0.27, -0.17);
       if (style === 1) { box(head, 0.08, 0.34, 0.3, hair, -0.21, 0.2, -0.03); box(head, 0.08, 0.34, 0.3, hair, 0.21, 0.2, -0.03); }
       if (style === 2) box(head, 0.2, 0.18, 0.2, hair, 0, 0.56, -0.05);
+      const cloth = new THREE.Color().setHSL(((n >>> 9) % 360) / 360, 0.5, 0.36).getHex();
+      if (theme === "bricks") studs(head, 0.16, 0.16, hair, 0, style === 2 ? 0.65 : 0.49, style === 2 ? -0.05 : 0);
+      if (theme === "adventure") {
+        box(body, 0.46, 0.62, 0.04, cloth, 0, 0.76, -0.18);                                 // a cape
+        if (style === 0) { cyl(head, 0.36, 0.04, cloth, 0, 0.51, 0, {}, 16); cone(head, 0.23, 0.46, cloth, 0, 0.76, 0); }    // a pointed hat
+        else if (style === 1) { box(head, 0.5, 0.16, 0.46, cloth, 0, 0.47, -0.01); box(head, 0.5, 0.42, 0.1, cloth, 0, 0.26, -0.2); }   // a hood
+        else box(head, 0.48, 0.06, 0.44, 0xe2c044, 0, 0.38, 0);                             // a circlet
+      }
     }
     const ring = new THREE.Mesh(new THREE.RingGeometry(0.5, 0.66, 40), new THREE.MeshBasicMaterial({ color: 0x8a8fa8, transparent: true, opacity: 0.8 }));
     ring.rotation.x = -Math.PI / 2; ring.position.y = 0.045; g.add(ring);
@@ -438,6 +524,7 @@ export function createOffice(container, { onSelect } = {}) {
     view.drift = reduceMotion || drag ? view.drift : Math.sin(t * 0.18) * 0.07;
     aim();
     for (const p of people.values()) animatePerson(p, dt, t);
+    if (!reduceMotion) flames.forEach((f, i) => { f.emissiveIntensity = 1.2 + Math.sin(t * 9 + i * 2) * 0.35; });
     if (!reduceMotion) {
       const [cp, ch] = loop(t * 0.7, CAT_PATH); cat.position.copy(cp); cat.rotation.y = ch; tail.rotation.x = Math.sin(t * 3) * 0.5 - 0.4;
       const [vp, vh] = loop(t * 0.45 + 11, VAC_PATH); vac.position.copy(vp); vac.rotation.y = vh;

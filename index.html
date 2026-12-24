@@ -10,6 +10,10 @@
 <link rel="icon" type="image/png" href="/icons/icon-192.png">
 <link rel="apple-touch-icon" href="/icons/icon-180.png">
 <title>Agent office</title>
+<script>
+  // ?theme=bricks in the address shows a theme once, without keeping it
+  try { document.documentElement.dataset.theme = new URLSearchParams(location.search).get("theme") || localStorage.getItem("office.theme") || "office"; } catch (e) {}
+</script>
 <style>
   :root {
     --bg: #12122a; --ink: #eef0ff; --muted: #9aa0c3; --line: #2b2d55; --card: #1b1c3c;
@@ -52,7 +56,23 @@
 
   /* ---------- the 3D office ---------- */
   .stage { position: relative; height: calc(100vh - 92px); min-height: 460px; border-radius: 18px; overflow: hidden;
-    background: radial-gradient(ellipse at 50% 55%, #33307a 0%, #26245c 55%, #1d1c48 100%); border: 1px solid var(--line); }
+    background: var(--stage, radial-gradient(ellipse at 50% 55%, #33307a 0%, #26245c 55%, #1d1c48 100%)); border: 1px solid var(--line); }
+  /* themes: chosen in Settings, kept in this browser */
+  html[data-theme="bricks"] { --bg: #10203f; --card: #18305c; --line: #2b4a88; --muted: #a9bbe0; --present: #ffd23f;
+    --stage: radial-gradient(ellipse at 50% 55%, #4f9be8 0%, #2f72c4 55%, #1c4f96 100%); }
+  html[data-theme="bricks"] .tabs button[aria-selected="true"] { background: #e3262e; color: #fff; }
+  html[data-theme="bricks"] h1 { color: #ffd23f; }
+  html[data-theme="adventure"] { --bg: #141d16; --card: #1e2b21; --line: #34483a; --ink: #f3ead2; --muted: #a9b596; --present: #d9b64a;
+    --stage: radial-gradient(ellipse at 50% 55%, #3f6a4a 0%, #264a36 55%, #183024 100%);
+    font-family: "Iowan Old Style", Palatino, "Palatino Linotype", Georgia, serif; }
+  html[data-theme="adventure"] .tabs button[aria-selected="true"] { background: #d9b64a; color: #1e2b21; }
+  .themes { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+  .theme { text-align: left; background: var(--bg); color: var(--ink); border: 2px solid var(--line); border-radius: 12px; padding: 12px; cursor: pointer; }
+  .theme[aria-pressed="true"] { border-color: var(--present); }
+  .theme b { display: block; font-size: 15px; } .theme small { color: var(--muted); display: block; margin: 2px 0 10px; }
+  .theme .sw { display: flex; gap: 4px; } .theme .sw i { flex: 1; height: 22px; border-radius: 5px; }
+  .setting { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .setting select { font: inherit; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
   .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
   .stage canvas:active { cursor: grabbing; }
   .tags { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
@@ -166,6 +186,7 @@
     <button role="tab" id="tab-office" aria-controls="view-office" aria-selected="true">Office</button>
     <button role="tab" id="tab-needs" aria-controls="view-needs" aria-selected="false">Needs you<span class="count zero" id="needs-count">0</span></button>
     <button role="tab" id="tab-today" aria-controls="view-today" aria-selected="false">Today</button>
+    <button role="tab" id="tab-settings" aria-controls="view-settings" aria-selected="false">Settings</button>
   </div>
   <div class="usage" id="usage" aria-label="Claude usage left"></div>
   <div class="spend" id="spend" title="What today's sessions would cost at API prices. On a subscription you do not pay this."></div>
@@ -183,13 +204,18 @@
     </div>
     <div class="detail" id="detail" hidden></div>
   </div>
+  <div id="view-settings" role="tabpanel" aria-labelledby="tab-settings" hidden><div id="settings" style="max-width:860px"></div></div>
   <div id="view-today" role="tabpanel" aria-labelledby="tab-today" hidden><div class="cols"><div id="today-left"></div><div id="today-right"></div></div></div>
   <div id="view-needs" role="tabpanel" aria-labelledby="tab-needs" hidden>
     <div class="cols"><div id="needs-left"></div><div id="needs-right"></div></div>
   </div>
 </main>
 <script type="module">
-import { createOffice } from "/office3d.js";
+import { createOffice, THEMES } from "/office3d.js";
+const prefs = { get: (k, d) => { try { return localStorage.getItem("office." + k) || d; } catch (e) { return d; } },
+                set: (k, v) => { try { localStorage.setItem("office." + k, v); } catch (e) {} } };
+const theme = [new URLSearchParams(location.search).get("theme"), prefs.get("theme", "office"), "office"].find(t => THEMES[t]);
+document.documentElement.dataset.theme = theme;
 const TOKEN = "__OFFICE_TOKEN__";
 const ROOMS = [["Lead", "r-Lead"], ["Workshop", "r-Workshop"], ["Review room", "r-Review"],
                ["Checks", "r-Checks"], ["Studio", "r-Studio"], ["Back office", "r-Back"]];
@@ -198,7 +224,8 @@ const STATE_TEXT = { working: "Working", blocked: "Needs you", recent: "Just wro
 function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
-    if (k === "class") el.className = v; else if (k === "style") el.style.cssText = v; else el.setAttribute(k, v);
+    if (k === "class") el.className = v; else if (k === "style") el.style.cssText = v;
+    else if (typeof v === "function") el[k] = v; else el.setAttribute(k, v);
   }
   for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
   return el;
@@ -255,7 +282,7 @@ let office = null, officeFailed = false, selected = null, lastData = null;
 function select(name) { selected = selected === name ? null : name; if (office) office.setSelected(selected); if (lastData) renderOffice(lastData); }
 function renderOffice(d) {
   if (!office && !officeFailed) {
-    try { office = createOffice(document.getElementById("stage"), { onSelect: name => { if (name || selected) select(name || selected); } }); }
+    try { office = createOffice(document.getElementById("stage"), { theme, onSelect: name => { if (name || selected) select(name || selected); } }); }
     catch (e) { officeFailed = true; document.getElementById("stage").append(h("div", { class: "nogl" }, "This browser could not start 3D graphics (WebGL), so the office cannot be drawn. The Needs you view still works.")); }
   }
   if (office) office.update(d);
@@ -474,8 +501,9 @@ function renderNeeds(d) {
       right.length ? right : h("div", { class: "empty" }, "Nothing.")));
 }
 
+const VIEWS = ["office", "needs", "today", "settings"];
 function show(view) {
-  for (const v of ["office", "needs", "today"]) {
+  for (const v of VIEWS) {
     document.getElementById("view-" + v).hidden = v !== view;
     document.getElementById("tab-" + v).setAttribute("aria-selected", String(v === view));
   }
@@ -485,7 +513,34 @@ function show(view) {
 document.getElementById("tab-office").onclick = () => show("office");
 document.getElementById("tab-needs").onclick = () => show("needs");
 document.getElementById("tab-today").onclick = () => show("today");
-show(location.hash === "#today" ? "today" : location.hash === "#needs" || (!location.hash && innerWidth < 720) ? "needs" : "office");   // phones open on what needs you
+document.getElementById("tab-settings").onclick = () => show("settings");
+
+/* ---------- settings ---------- */
+const THEME_INFO = {
+  office: ["The office as it was: wooden floor, desks, a quiet evening.", ["#d9b381", "#f3ead8", "#2fb5a0", "#3d4a8a", "#12122a"]],
+  bricks: ["Everything is built from glossy toy bricks, on a green baseplate.", ["#43a553", "#e3262e", "#ffd23f", "#1f6fd1", "#f2f4f7"]],
+  adventure: ["A village hall on the grass: stone walls, torches, capes and pointed hats.", ["#6c9648", "#9b9a8c", "#8a5a34", "#b8343a", "#d9b64a"]],
+};
+function renderSettings() {
+  const start = prefs.get("start", "auto");
+  document.getElementById("settings").replaceChildren(
+    h("section", { class: "panel" }, h("h2", {}, "Theme"),
+      h("p", { class: "hint" }, "Changes the look of the room and the page, not what they show. Kept in this browser only."),
+      h("div", { class: "themes" }, ...Object.keys(THEMES).map(id => h("button", { class: "theme", "aria-pressed": String(id === theme),
+        onclick: () => { if (id !== theme) { prefs.set("theme", id); location.reload(); } } },
+        h("b", {}, THEMES[id].name), h("small", {}, THEME_INFO[id][0]),
+        h("div", { class: "sw" }, ...THEME_INFO[id][1].map(c => h("i", { style: `background:${c}` }))))))),
+    h("section", { class: "panel" }, h("h2", {}, "Opening view"),
+      h("div", { class: "setting" }, h("span", {}, "What the page shows when you open it without a view in the address."),
+        h("select", { "aria-label": "Opening view", onchange: e => prefs.set("start", e.target.value) },
+          ...[["auto", "Automatic: Needs you on a phone, Office otherwise"], ["office", "Office"], ["needs", "Needs you"], ["today", "Today"]]
+            .map(([v, label]) => h("option", { value: v, ...(v === start ? { selected: "" } : {}) }, label))))));
+}
+renderSettings();
+{
+  const asked = location.hash.slice(1), start = prefs.get("start", "auto");
+  show(VIEWS.includes(asked) ? asked : VIEWS.includes(start) ? start : innerWidth < 720 ? "needs" : "office");
+}   // phones open on what needs you
 
 const updated = document.getElementById("updated");
 let lastUpdate = 0, stream = null;
