@@ -146,6 +146,21 @@ on the phone with the same account and open `https://<computer>.<tailnet>.ts.net
 Tailscale user that owns the computer is let in. Do not use `tailscale funnel`: that would
 put a page that can type into your terminals on the public internet.
 
+## A second computer
+
+Sessions on another computer can show in the same office. The main computer runs the office
+with Tailscale access (see above). On the second one, clone this repo and run:
+
+```sh
+python3 server.py install --report-to https://<main computer>.<tailnet>.ts.net --token <token>
+```
+
+The token is the content of `~/.claude/state/agent-office-token` on the main computer. No
+server runs on the second computer; its hooks send their events to the main office, which
+shows those sessions with `@<computer name>` behind the folder. Their questions appear too,
+but can only be answered in their own terminal. Tickets, spend and plan limits still come
+from the main computer only.
+
 ## Safety
 
 - The server binds to `127.0.0.1`. Every request must come from the computer itself or,

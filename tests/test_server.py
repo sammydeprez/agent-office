@@ -473,6 +473,17 @@ class HttpTest(unittest.TestCase):
         finally:
             server.CONFIG["notify"]["actions"] = False
 
+    def test_session_from_another_machine(self):
+        ev = {"session_id": "far-1", "hook_event_name": "Stop", "cwd": "/w/shop", "last_assistant_message": "Shall I push?"}
+        self.call("POST", "/api/hook", ev, token=self.state.token, extra={"X-Office-Machine": "my book!"})
+        self.assertEqual(self.state.hooks.sessions["far-1"]["machine"], "mybook")
+        term = [t for t in self.state.hooks.as_terminals() if t["address"] == "far-1"[:8]][0]
+        self.assertEqual(term["where"], "shop @mybook")
+        self.state.questions.sync([term], 50.0)
+        q = [i for i in self.state.questions.items if i["address"] == term["address"]][-1]
+        self.assertTrue(q["viewOnly"])
+        self.assertFalse(self.state.questions.answer(q["id"], "yes", None, 51.0)[0])     # nothing to type into here
+
     def test_unknown_file_is_not_served(self):
         self.assertEqual(self.call("GET", "/server.py")[0], 404)
         self.assertEqual(self.call("GET", "/../config.json")[0], 404)

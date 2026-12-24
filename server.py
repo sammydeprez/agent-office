@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -419,6 +420,8 @@ class Hooks:
                                            "tool": "claude-code"})
         if tool != "claude-code":
             s["tool"] = tool
+        if e.get("machine"):
+            s["machine"] = e["machine"]
         s["last"], s["cwd"] = now, e.get("cwd") or s["cwd"]
         if ev == "SubagentStart":
             s["subs"][e.get("agent_id")] = {"type": e.get("agent_type") or "agent", "since": now}
@@ -464,7 +467,8 @@ class Hooks:
     def as_terminals(self):
         """Sessions in the shape of Herdr terminals, for machines without Herdr."""
         return [{"address": sid[:8], "name": None, "agent": s.get("tool") or "claude-code", "cwd": s["cwd"], "status": s["state"],
-                 "where": Path(s["cwd"]).name or "session", "turn": s["turn"], "parent": None, "msg": s["msg"],
+                 "where": (Path(s["cwd"]).name or "session") + (f" @{s['machine']}" if s.get("machine") else ""),
+                 "machine": s.get("machine"), "turn": s["turn"], "parent": None, "msg": s["msg"],
                  "agentType": s["agent"]} for sid, s in self.sessions.items()]
 
 
@@ -745,7 +749,9 @@ class Questions:
                 self.items.append({
                     "id": secrets.token_hex(6), "key": key, "address": t["address"],
                     "name": t.get("name") or t.get("where") or t["address"], "where": t.get("where"),
-                    "cwd": t.get("cwd"), "kind": kind, "tool": t.get("agent"), "askedAt": now, "status": "open",
+                    "cwd": t.get("cwd"), "kind": kind, "tool": t.get("agent"),
+                    "viewOnly": "msg" in t,     # known from a hook only: there is no terminal here to type into
+                    "askedAt": now, "status": "open",
                     "screen": t["msg"] if "msg" in t else read_screen(t["address"], kind == "reply", t.get("agent")),
                     "answer": None, "answeredAt": None,
                     "pushSecret": secrets.token_urlsafe(18),   # lets a notification button answer this one question
@@ -775,6 +781,8 @@ class Questions:
         item = next((i for i in self.items if i["id"] == qid), None)
         if not item or item["status"] != "open":
             return False, "This question is no longer open."
+        if item.get("viewOnly"):
+            return False, "This session can only be answered in its own terminal."
         if keys:
             if item["kind"] != "blocked" or not all(k in ALLOWED_KEYS for k in keys) or len(keys) > 6:
                 return False, "Those keys are not allowed here."
@@ -903,8 +911,10 @@ class State:
                 terminals, herdr_error = herdr_terminals()
             else:                      # no Herdr on this machine: the hooks are the source of live state
                 terminals, herdr_error = self.hooks.as_terminals(), None
+            # sessions that Herdr here cannot see: other machines, and other tools' headless runs
+            extra = [t for t in self.hooks.as_terminals() if t["machine"]] if self.herdr else []
             if terminals is not None:
-                self.questions.sync(terminals, now, self.notifier.question)
+                self.questions.sync(terminals + extra, now, self.notifier.question)
             agent_terms = [t for t in terminals or [] if t.get("agent") not in SHELLS]
             self.targets = {t["address"] for t in agent_terms} if self.herdr else set()
             stuck = self.find_stuck(agent_terms, now)
@@ -919,8 +929,9 @@ class State:
                 "targets": [{"address": t["address"], "label": t.get("name") or t.get("where") or t["address"],
                              "status": t.get("status") or "idle"} for t in agent_terms] if self.herdr else [],
                 # with Herdr, Codex runs outside its terminals (codex exec) are still worth showing
-                "agents": build_agents(workspaces, (terminals or []) + ([t for t in self.hooks.as_terminals()
-                                       if t["agent"] in OTHER_TOOLS and t["status"] == "working"] if self.herdr else []), now, self.hooks),
+                "agents": build_agents(workspaces, (terminals or []) + extra + ([t for t in self.hooks.as_terminals()
+                                       if t["agent"] in OTHER_TOOLS and t["status"] == "working" and not t["machine"]]
+                                       if self.herdr else []), now, self.hooks),
                 "workspaces": workspaces,
                 "usage": read_usage(now, self.usage_file),
                 "cost": cost,
@@ -1019,6 +1030,8 @@ def make_handler(state: State, tailnet: Tailnet):
             if path == "/api/hook":
                 if self.headers.get("X-Office-Tool") in OTHER_TOOLS:
                     body["tool"] = self.headers["X-Office-Tool"]
+                machine = re.sub(r"[^A-Za-z0-9-]", "", self.headers.get("X-Office-Machine") or "")[:40]
+                body["machine"] = machine if machine and machine.lower() != socket.gethostname().split(".")[0].lower() else None
                 state.hook(body)
                 return self._send(200, b'{"ok":true}', "application/json")
             if path == "/api/message":
@@ -1151,6 +1164,35 @@ def write_agy_hooks(hook, port=None):
     return True
 
 
+REMOTE_FILE = STATE_DIR / "agent-office-remote"
+
+
+def install_reporter(url, token):
+    """On a second computer: no server, only hooks that report to the office at `url`."""
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d+)?", url or "") or not token:
+        sys.exit("Use: python3 server.py install --report-to https://<main computer>.<tailnet>.ts.net --token <token>\n"
+                 "The token is the content of ~/.claude/state/agent-office-token on the main computer.")
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    REMOTE_FILE.write_text(url + "\n")
+    token_file = STATE_DIR / "agent-office-token"
+    token_file.write_text(token.strip() + "\n")
+    token_file.chmod(0o600)
+    hook = str(HERE / "hook.sh")
+
+    def change(data):
+        hooks = data.setdefault("hooks", {})
+        for ev in HOOK_EVENTS:
+            entries = [e for e in hooks.get(ev, []) if not any(hook in (h.get("command") or "") for h in e.get("hooks", []))]
+            entries.append({"hooks": [{"type": "command", "command": f'"{hook}" 4477', "async": True}]})
+            hooks[ev] = entries
+
+    write_settings(change)
+    extra = [name for name, ok in (("Codex (trust them with /hooks)", write_codex_hooks(hook, 4477)),
+                                   ("Antigravity", write_agy_hooks(hook, 4477))) if ok]
+    print(f"This computer now reports its sessions to {url}.\nHooks added for Claude Code"
+          + "".join(f", {e}" for e in extra) + ".\nUndo with: python3 server.py uninstall")
+
+
 def install(port):
     hook, status = str(HERE / "hook.sh"), str(HERE / "usage-statusline.sh")
     notes = []
@@ -1231,6 +1273,7 @@ def uninstall():
             del data["hooks"]
 
     write_settings(change)
+    REMOTE_FILE.unlink(missing_ok=True)
     write_codex_hooks(hook)
     write_agy_hooks(hook)
     if sys.platform == "darwin":
@@ -1306,13 +1349,18 @@ def main():
                     help="demo serves made-up data on port 4478, so you can look around first")
     ap.add_argument("--port", type=int, help="default 4477, or `port` in config.json")
     ap.add_argument("--root", help="folder to scan for .agent-work, default ~/Work or `root` in config.json")
+    ap.add_argument("--report-to", help="with install on a second computer: the main office's https address")
+    ap.add_argument("--token", help="with --report-to: the main office's token")
     ap.add_argument("--tailscale", action="store_true",
                     help="also accept requests proxied by `tailscale serve`, from this machine's own Tailscale user only")
     args = ap.parse_args()
     load_config()
     port = args.port or int(CONFIG["port"])
     CONFIG["tailscale"] = bool(args.tailscale or CONFIG["tailscale"])
+    if args.command == "install" and args.report_to:
+        return install_reporter(args.report_to.rstrip("/"), args.token)
     if args.command == "install":
+        REMOTE_FILE.unlink(missing_ok=True)
         return install(port)
     if args.command == "uninstall":
         return uninstall()

@@ -5,9 +5,13 @@
 # It never blocks or changes a session: when the office is not running, the event is dropped.
 input=$(cat)
 token_file="$HOME/.claude/state/agent-office-token"
+# On a second computer, agent-office-remote holds the main office's address.
+office="http://127.0.0.1:${1:-4477}"
+[ -r "$HOME/.claude/state/agent-office-remote" ] && office=$(head -1 "$HOME/.claude/state/agent-office-remote")
 if [ -r "$token_file" ]; then
-  printf '%s' "$input" | curl -s -m 1 -o /dev/null -X POST "http://127.0.0.1:${1:-4477}/api/hook" \
+  printf '%s' "$input" | curl -s -m 2 -o /dev/null -X POST "$office/api/hook" \
     -H "X-Office-Tool: ${2:-claude-code}" \
+    -H "X-Office-Machine: ${AGENT_OFFICE_MACHINE:-$(hostname -s)}" \
     -H @<(printf 'X-Office-Token: %s' "$(cat "$token_file")") \
     -H 'Content-Type: application/json' --data-binary @- 2>/dev/null
 fi

@@ -294,8 +294,8 @@ function questionCard(q, d) {
     const r = await post("/api/answer", { id: q.id, ...body });
     if (r.ok) tick(); else { err.textContent = r.error || "Failed"; btns.forEach(b => b.disabled = false); }
   };
-  if (!d.mode.herdr) {
-    row.append(h("span", { class: "src" }, "Answer it in its own terminal: without Herdr this page can show questions, not answer them."));
+  if (!d.mode.herdr || q.viewOnly) {
+    row.append(h("span", { class: "src" }, q.viewOnly && d.mode.herdr ? "Answer it in its own terminal: this session is not in a Herdr terminal on this computer." : "Answer it in its own terminal: without Herdr this page can show questions, not answer them."));
   } else if (q.kind === "blocked") {
     const btns = [["1", ["1"]], ["2", ["2"]], ["3", ["3"]], ["Enter", ["enter"]], ["Esc", ["esc"]]].map(([label, keys]) => {
       const b = h("button", { class: "btn" }, label); b.onclick = () => act(btns, { keys }); return b;
