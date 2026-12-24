@@ -293,20 +293,34 @@ class CostTest(unittest.TestCase):
             self.assertAlmostEqual(out["today"], 5.0)
 
     def test_ticket_estimate_follows_time_and_folder(self):
-        t = lambda start, end: {"start": start, "mtime": end, "cost": 0.0}
+        t = lambda start, end: {"id": "x", "start": start, "mtime": end, "cost": 0.0}
         a, b, c = t(1000, 2000), t(1500, 3000), t(1000, 3000)
         workspaces = [{"path": "/w/acme/shop", "tickets": [a, b]}, {"path": "/w/acme/api", "tickets": [c]}]
-        loose = server.ticket_costs([
+        loose = server.ticket_costs([(ts, usd, path, path) for ts, usd, path in [
             (1100, 4.0, "/w/acme/shop"),      # only a is active (b starts at 1500, minus 5 minutes)
             (1800, 2.0, "/w/acme"),           # session one level up: a, b and c share it
             (2900, 1.0, "/w/acme/api"),       # c
             (9000, 5.0, "/w/acme/shop"),      # nothing active then
             (1200, 7.0, None),                # folder unknown
-        ], workspaces)
+        ]], workspaces)
         self.assertAlmostEqual(a["cost"], 4.0 + 2.0 / 3)
         self.assertAlmostEqual(b["cost"], 2.0 / 3)
         self.assertAlmostEqual(c["cost"], 1.0 + 2.0 / 3)
         self.assertAlmostEqual(loose, 12.0)
+
+    def test_session_in_a_folder_named_after_the_ticket(self):
+        t = lambda tid: {"id": tid, "start": 1000, "mtime": 2000, "cost": 0.0}
+        a, b = t("SHOP-142"), t("SHOP-14")
+        loose = server.ticket_costs([
+            (99999, 3.0, None, "/w/worktrees/shop-SHOP-142"),            # outside the repo and outside the time span
+            (99999, 2.0, None, "-Users-x-Work-worktrees-shop-shop-142"),  # the same, as a transcript folder name
+            (99999, 1.0, None, "/w/worktrees/shop-1420"),                 # no whole match
+        ], [{"path": "/w/acme/shop", "tickets": [a, b]}])
+        self.assertEqual((a["cost"], b["cost"], loose), (5.0, 0.0, 1.0))
+        c = t("300")
+        loose = server.ticket_costs([(1, 4.0, None, "/w/ngp-worktrees/300-service"), (1, 2.0, None, "/w/room-300/x")],
+                                    [{"path": "/w/acme/shop", "tickets": [c]}])
+        self.assertEqual((c["cost"], loose), (4.0, 2.0))
 
     def test_no_log(self):
         out = server.read_costs(Path("/nonexistent"), time.time(), [Path("/nonexistent/x.jsonl")])

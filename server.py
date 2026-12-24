@@ -320,6 +320,7 @@ def read_costs(root: Path, now, sources=None):
         except (ValueError, KeyError, TypeError):
             continue
         folder_path = r.get("cwd")
+        hint = r.get("cwd") or Path(r.get("transcript_path", "")).parent.name
         if r.get("cwd"):
             where = r["cwd"]
             where = where[len(str(root)) + 1:] if where.startswith(str(root) + "/") else Path(where).name
@@ -337,7 +338,7 @@ def read_costs(root: Path, now, sources=None):
         if ts < week_ago:
             s["before_week"] = cost
         if cost > s["last"] and ts >= week_ago:
-            increments.append((ts, cost - s["last"], folder_path))
+            increments.append((ts, cost - s["last"], folder_path, hint))
         s["last"] = cost
     by = {}
     for s in sessions.values():
@@ -350,15 +351,26 @@ def read_costs(root: Path, now, sources=None):
             "note": "What the sessions would cost at API list prices; on a subscription you do not pay this."}
 
 
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-")
+
+
 def ticket_costs(increments, workspaces):
-    """An estimate of spend per ticket: each rise in a session's cost goes to the tickets that
-    were active (first to last file written, plus five minutes) in that session's folder at
-    that moment, shared equally. Returns what could not be assigned."""
+    """Spend per ticket. A session whose folder name holds a ticket's ID (a worktree such as
+    shop-SHOP-142) belongs to that ticket outright. Otherwise it is an estimate: a rise in the
+    session's cost goes to the tickets that were active (first to last file written, plus five
+    minutes) in that session's folder at that moment, shared equally.
+    Returns what could not be assigned."""
     spans = [(ws["path"], t["start"] - 300, t["mtime"] + 300, t) for ws in workspaces for t in ws["tickets"]]
+    by_id = sorted(((slug(t["id"]), t) for _, _, _, t in spans if slug(t["id"])), key=lambda x: -len(x[0]))
     loose = 0.0
-    for ts, delta, path in increments:
-        hits = [t for wp, a, b, t in spans if path and a <= ts <= b
-                and (wp == path or wp.startswith(path + "/") or path.startswith(wp + "/"))]
+    for ts, delta, path, hint in increments:
+        folder = f"-{slug(hint)}-"
+        # a short ID such as "300" only counts as the name of a worktree folder
+        named = next((t for tid, t in by_id if (f"-{tid}-" in folder if len(tid) >= 5 else f"worktrees-{tid}-" in folder)), None)
+        hits = [named] if named else [
+            t for wp, a, b, t in spans if path and a <= ts <= b
+            and (wp == path or wp.startswith(path + "/") or path.startswith(wp + "/"))]
         for t in hits:
             t["cost"] += delta / len(hits)
         if not hits:

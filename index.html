@@ -375,7 +375,7 @@ function renderSide(d) {
   sideHost.spend.replaceChildren(h("h2", {}, "Spend by project"), h("p", { class: "hint" }, c.note || ""),
     ...(top.length ? [h("div", { class: "kv" }, h("b", {}, "Most expensive tickets, 7 days"),
       h("span", {}, top.map(x => `${x.t.id} ~${money(x.t.cost)}`).join(" · "))),
-      h("p", { class: "hint" }, `Ticket figures are estimates: a session's spend goes to the tickets that were active in its folder at that moment. ${money(c.unassigned || 0)} could not be assigned.`)] : []),
+      h("p", { class: "hint" }, `A session in a folder named after a ticket counts for that ticket; otherwise its spend goes to the tickets that were active in its folder at that moment, which is an estimate. ${money(c.unassigned || 0)} belongs to no ticket: coordination between tickets, and tickets older than 7 days.`)] : []),
     ...(c.byProject || []).map(r => h("div", { class: "kv" }, h("b", {}, r.project), h("span", {}, `${money(r.today)} today · ${money(r.week)} in 7 days`))),
     ...((c.byProject || []).length ? [] : [h("div", { class: "empty" }, "No cost data yet.")]));
   const spend = document.getElementById("spend");
