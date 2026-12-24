@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Small talk: agents on a break who stand close to each other chat in made-up words, with
+  speech bubbles. Can be switched off in Settings.
+
 ## 0.2.0 (2026-12-24)
 
 - A session that ends its turn without asking anything goes to a quiet list, "Finished,

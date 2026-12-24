@@ -107,7 +107,7 @@ function floorCanvas(theme, base = "#43a553", knob = "#52b862") {
 /* The parts a theme of your own (config.json, "themes") may recolour, by the office colour they replace. */
 const PARTS = { wall: 0xf3ead8, trim: 0x2fb5a0, desk: 0xe7c08c, deskLegs: 0xb98a55, chair: 0x3d4a8a, sofa: 0x3d4fb8, sofaBack: 0x3345a3, rug: 0x39408f, shelf: 0x9a6a3c };
 
-export function createOffice(container, { onSelect, theme = "office", colors = null } = {}) {
+export function createOffice(container, { onSelect, theme = "office", colors = null, smallTalk = () => true } = {}) {
   if (!THEMES[theme]) theme = "office";
   let T = THEMES[theme];
   if (colors) {
@@ -604,7 +604,13 @@ export function createOffice(container, { onSelect, theme = "office", colors = n
       else { target.al = target.ar = -0.5; target.head = Math.sin(t * 0.6 + p.phase) * 0.35; }
     } else {
       target.bob = Math.sin(t * 1.6 + p.phase) * 0.012; target.head = Math.sin(t * 0.5 + p.phase) * 0.4;
+      if (p.talk && p.talk.speaker === p) { target.al = -0.9 + Math.sin(t * 7 + p.phase) * 0.5; target.bob = Math.abs(Math.sin(t * 6)) * 0.02; }
       if (p.place && p.place.sip && Math.sin(t * 0.7 + p.phase) > 0.55) target.ar = -2.0;
+    }
+    if (p.talk && !walking) {              // look at the one you talk with
+      const o = (p.talk.a === p ? p.talk.b : p.talk.a).g.position, want = Math.atan2(o.x - p.g.position.x, o.z - p.g.position.z) - p.g.rotation.y;
+      target.head = Math.max(-1.1, Math.min(1.1, Math.atan2(Math.sin(want), Math.cos(want)))) + (p.talk.speaker === p ? Math.sin(t * 5) * 0.08 : 0);
+      if (sit && p.talk.speaker === p) target.ar = -1.3 + Math.sin(t * 7 + p.phase) * 0.4;
     }
     const k = reduceMotion ? 1 : Math.min(1, dt * 12), mix = (a, b) => a + (b - a) * k;
     p.body.position.y = mix(p.body.position.y, target.y + target.bob);
@@ -624,12 +630,47 @@ export function createOffice(container, { onSelect, theme = "office", colors = n
       if (d.lightMat) d.lightMat.emissive.setHex(on ? color : 0x000000);
     }
   }
+  /* ---------- small talk: two on a break near each other chat, in made-up words ---------- */
+  const SYL = ["blo", "zib", "wap", "nim", "doh", "frel", "sha", "gorn", "mip", "vek", "oobi", "tra", "plim", "zu", "hork", "fi", "bada", "lum", "kwee", "sno"];
+  const SIGNS = ["♪", "☕", "?!", "★", "…", "♥", "☀", "!!"];
+  const oneOf = list => list[Math.floor(Math.random() * list.length)];
+  function babble() {
+    if (Math.random() < 0.18) return oneOf(SIGNS);
+    const words = Array.from({ length: 1 + Math.floor(Math.random() * 3) }, () => Array.from({ length: 1 + Math.floor(Math.random() * 2.4) }, () => oneOf(SYL)).join(""));
+    const text = words.join(" ");
+    return text[0].toUpperCase() + text.slice(1) + oneOf(["!", "?", ".", "…", "!", " ♪"]);
+  }
+  let talks = [], talkCheck = 2;
+  const canTalk = p => p.state === "away" && !p.path.length && people.get(p.name) === p;
+  function endTalk(c, t) { for (const p of [c.a, c.b]) { p.talk = null; p.bubble.hidden = true; p.quietUntil = t + 10 + Math.random() * 16; } }
+  function chatter(t) {
+    const on = !reduceMotion && smallTalk();
+    talks = talks.filter(c => {
+      if (!on || !canTalk(c.a) || !canTalk(c.b) || (c.turns <= 0 && t >= c.next)) { endTalk(c, t); return false; }
+      if (t >= c.next) {
+        c.speaker = c.speaker === c.a ? c.b : c.a; c.turns--; c.next = t + 1.5 + Math.random() * 1.1;
+        const other = c.speaker === c.a ? c.b : c.a;
+        other.bubble.hidden = true; c.speaker.bubble.textContent = babble(); c.speaker.bubble.hidden = false;
+      }
+      return true;
+    });
+    if (!on || t < talkCheck) return;
+    talkCheck = t + 1.2;
+    const free = [...people.values()].filter(p => canTalk(p) && !p.talk && (p.quietUntil || 0) < t);
+    for (const a of free) for (const b of free) {
+      if (a === b || a.talk || b.talk || a.g.position.distanceTo(b.g.position) > 2.4 || Math.random() > 0.5) continue;
+      const c = { a, b, speaker: b, turns: 3 + Math.floor(Math.random() * 5), next: t };
+      a.talk = b.talk = c; talks.push(c);
+    }
+  }
+
   function frame() {
     requestAnimationFrame(frame);
     if (!visible || document.hidden || !container.clientWidth) return;
     const dt = Math.min(clockT.getDelta(), 0.1), t = clockT.elapsedTime;
     view.drift = reduceMotion || drag ? view.drift : Math.sin(t * 0.18) * 0.07;
     aim();
+    chatter(t);
     for (const p of people.values()) animatePerson(p, dt, t);
     if (!reduceMotion) flames.forEach((f, i) => { f.emissiveIntensity = 1.2 + Math.sin(t * 9 + i * 2) * 0.35; });
     if (fireflies && !reduceMotion) { fireflies.position.y = Math.sin(t * 0.6) * 0.25; fireflies.rotation.y = t * 0.02; fireflies.material.opacity = 0.6 + Math.sin(t * 2.3) * 0.3; }
@@ -673,6 +714,7 @@ export function createOffice(container, { onSelect, theme = "office", colors = n
         p = makeCharacter(a.name, !!a.robot); people.set(a.name, p);
         const el = label("tag person"); tagEls.set(a.name, el);
         el.addEventListener("click", () => onSelect && onSelect(a.name));
+        p.bubble = document.createElement("em"); p.bubble.hidden = true;
       }
       if (p.state !== a.state || !p.place) {
         p.state = a.state;
@@ -688,6 +730,7 @@ export function createOffice(container, { onSelect, theme = "office", colors = n
       const el = tagEls.get(a.name);
       el.className = "tag person " + a.state + (selected === a.name ? " sel" : "");
       setText(el, [["b", a.name], ["span", says(a)]]);
+      el.append(p.bubble);               // the small-talk bubble lives outside the data, so a refresh keeps it
     }
   }
   function setSelected(name) { selected = name; for (const [n, el] of tagEls) el.classList.toggle("sel", n === name); }
