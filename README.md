@@ -108,16 +108,19 @@ Copy `config.example.json` to `config.json` and change what you need. Every key 
 | `notify.actions` | `true` to answer a stopped prompt from the push itself. See below. Default off. |
 | `roster` | Your team. Leave it out for the default team of 16. |
 
-A roster entry is `{ "file", "name", "role", "room", "robot", "tool" }`:
+A roster entry is `{ "file", "name", "role", "room", "robot", "tool", "match" }`:
 
 - `file` is both the name of the agent's report file and its Claude Code agent type, so a
   subagent of type `reviewer` lights up the entry with `"file": "reviewer"`.
 - `room` is one of `Lead`, `Workshop`, `Review room`, `Checks`, `Studio`, `Back office`. The
   office has 18 desks; anyone beyond that stays in the break area.
 - `robot` draws the agent as a robot.
-- `tool` set to `"codex"` or `"antigravity"` makes the entry stand for every session of that
-  tool. In the default team the second reviewer stands for Codex. Without such an entry,
-  Codex sessions count for the lead and Antigravity visits as a guest.
+- `tool` set to `"codex"` or `"antigravity"` makes the entry stand for sessions of that
+  tool. With several entries for one tool, add `"match"`: the session goes to the entry
+  whose match word, or file name, is in its first prompt, and otherwise to the first one. In
+  the default team Rex is the Codex reviewer and Sol takes the sessions whose prompt says
+  "adversarial". Without any entry, Codex sessions count for the lead and Antigravity
+  visits as a guest.
 
 A subagent whose type is not on the roster visits as a guest.
 

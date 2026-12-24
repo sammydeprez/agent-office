@@ -83,6 +83,13 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(agents["Rex"]["state"], "working")          # the roster entry marked "codex"
         self.assertEqual(agents["Cora"]["state"], "away")
 
+    def test_codex_role_is_read_from_the_prompt(self):
+        self.ev("UserPromptSubmit", sid="c1", tool="codex", prompt="Review this diff for correctness.")
+        self.ev("UserPromptSubmit", sid="c2", tool="codex", prompt="Do an ADVERSARIAL review: try to break it.")
+        agents = {a["name"]: a for a in server.build_agents([], self.h.as_terminals(), 100.0, self.h)}
+        self.assertEqual((agents["Rex"]["state"], agents["Sol"]["state"]), ("working", "working"))
+        self.assertNotIn("prompt", self.h.sessions["c2"])
+
     def test_antigravity_events(self):
         agy = lambda name, conv="c1", **more: self.h.event({"tool": "antigravity", "hookEventName": name, "conversationId": conv,
                                                          "rootConversationId": "c1", "workspacePaths": ["/w/shop"], **more}, 100.0)

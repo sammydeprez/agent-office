@@ -43,7 +43,8 @@ DEFAULT_ROSTER = [
     {"file": "builder", "name": "Bo", "role": "builder", "room": "Workshop"},
     {"file": "reviewer", "name": "Remy", "role": "reviewer", "room": "Review room"},
     {"file": "codex-reviewer", "name": "Rex", "role": "second reviewer", "room": "Review room", "robot": True, "tool": "codex"},
-    {"file": "codex-adversarial", "name": "Sol", "role": "adversarial reviewer", "room": "Review room", "robot": True},
+    {"file": "codex-adversarial", "name": "Sol", "role": "adversarial reviewer", "room": "Review room", "robot": True,
+     "tool": "codex", "match": "adversarial"},
     {"file": "verifier", "name": "Vera", "role": "verifier", "room": "Checks"},
     {"file": "cost-checker", "name": "Penny", "role": "cost checker", "room": "Checks"},
     {"file": "infra-checker", "name": "Terra", "role": "infra checker", "room": "Checks"},
@@ -79,7 +80,7 @@ def load_config(path=None):
     for r in CONFIG["roster"] or DEFAULT_ROSTER:
         room = r.get("room") if r.get("room") in ROOMS else "Back office"
         ROSTER.append((r["file"], r["name"], r.get("role", r["file"]), room, bool(r.get("robot")),
-                       r.get("tool") or ("codex" if r.get("codex") else "")))
+                       r.get("tool") or ("codex" if r.get("codex") else ""), str(r.get("match") or "").lower()))
     BY_STEM.clear(); BY_STEM.update({r[0]: r for r in ROSTER})
     BY_NAME.clear(); BY_NAME.update({r[1].lower(): r for r in ROSTER})
 
@@ -87,9 +88,13 @@ def load_config(path=None):
 OTHER_TOOLS = ("codex", "antigravity")
 
 
-def tool_agent(tool):
-    """The roster entry that stands for sessions of another tool ("tool": "codex"), if any."""
-    return next((r for r in ROSTER if tool and r[5] == tool), None)
+def tool_agent(tool, prompt=""):
+    """The roster entry that stands for a session of another tool ("tool": "codex"), if any.
+    With several entries for one tool, the one whose "match" word or file name is in the
+    session's prompt; otherwise the first."""
+    entries = [r for r in ROSTER if tool and r[5] == tool]
+    text = str(prompt or "").lower()
+    return next((r for r in entries if text and ((r[6] and r[6] in text) or r[0].lower() in text)), entries[0] if entries else None)
 
 
 def lead():
@@ -428,6 +433,9 @@ class Hooks:
                 s["state"], s["turn"], s["msg"] = "working", s["turn"] + 1, ""
         elif ev == "UserPromptSubmit":
             s["state"], s["turn"], s["msg"] = "working", s["turn"] + 1, ""
+            who = tool_agent(s["tool"], e.get("prompt")) if s["tool"] != "claude-code" else None
+            if who and not s["agent"]:      # only the matching role is kept, never the prompt
+                s["agent"] = who[0]
         elif ev == "Stop":
             s["state"], s["msg"] = "done", (e.get("last_assistant_message") or "")[-1500:]
         elif ev == "PermissionRequest":      # Codex's "may I run this"
