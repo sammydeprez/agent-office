@@ -61,6 +61,9 @@
   html[data-theme="bricks"] { --bg: #10203f; --card: #18305c; --line: #2b4a88; --muted: #a9bbe0; --present: #ffd23f;
     --stage: radial-gradient(ellipse at 50% 55%, #4f9be8 0%, #2f72c4 55%, #1c4f96 100%); }
   html[data-theme="bricks"] { --hud: rgba(13,32,68,.78); } html[data-theme="adventure"] { --hud: rgba(24,36,27,.8); }
+  html[data-theme="bricks"] .tag.person span { border-radius: 5px; }
+  html[data-theme="adventure"] .tag.person span { background: #f3ead2; color: #2a2416; }
+  html[data-theme="adventure"] .tag.person.blocked span { background: var(--blocked); color: #fff; }
   html[data-theme="bricks"] .tabs button[aria-selected="true"] { background: #e3262e; color: #fff; }
   html[data-theme="bricks"] h1 { color: #ffd23f; }
   html[data-theme="adventure"] { --bg: #141d16; --card: #1e2b21; --line: #34483a; --ink: #f3ead2; --muted: #a9b596; --present: #d9b64a;
@@ -94,6 +97,7 @@
   .tag.person.blocked span { background: var(--blocked); color: #fff; border-bottom-color: #fff; }
   .tag.person.away b { opacity: .75; font-weight: 600; }
   .tag.person.sel b { background: #fff; color: #1b1c3c; }
+  .hud, .stage .legend { z-index: 3; }      /* above the room, also where a theme draws scenery behind them */
   .hud { position: absolute; width: 250px; max-height: 42%; overflow: hidden; background: var(--hud, rgba(18,18,42,.72)); border: 1px solid var(--line);
     border-radius: 12px; padding: 10px 12px; font-size: 12px; backdrop-filter: blur(6px); }
   .hud.tl { left: 12px; top: 12px; } .hud.tr { right: 12px; top: 12px; } .hud.bl { left: 12px; bottom: 12px; }
