@@ -206,13 +206,13 @@ def scan_workspace(aw: Path, root: Path, now: float):
     for folder in tickets.iterdir():
         if not folder.is_dir():
             continue
-        reports, latest = [], 0.0
+        reports, latest, first = [], 0.0, now
         for f in folder.glob("*.md"):
             try:
                 mtime = f.stat().st_mtime
             except OSError:
                 continue
-            latest = max(latest, mtime)
+            latest, first = max(latest, mtime), min(first, mtime)
             who = lead() if f.stem == "brief" else BY_STEM.get(f.stem)
             if not who:
                 continue
@@ -226,7 +226,7 @@ def scan_workspace(aw: Path, root: Path, now: float):
         reports.sort(key=lambda r: r["mtime"])
         ws["tickets"].append({
             "id": folder.name, "title": ticket_title(folder),
-            "mtime": latest, "reports": reports,
+            "mtime": latest, "start": first, "cost": 0.0, "reports": reports,
         })
     ws["tickets"].sort(key=lambda t: -t["mtime"])
     return ws
@@ -293,7 +293,7 @@ def read_costs(root: Path, now, sources=None):
                         names[re.sub(r"[^A-Za-z0-9]", "-", f"{a.name}/{b.name}")] = f"{a.name}/{b.name}"
     except OSError:
         pass
-    sessions = {}
+    sessions, increments = {}, []
     try:
         with path.open("rb") as fh:
             start = max(0, path.stat().st_size - 6_000_000)
@@ -309,6 +309,7 @@ def read_costs(root: Path, now, sources=None):
             ts = ts if isinstance(ts, (int, float)) else calendar.timegm(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S"))
         except (ValueError, KeyError, TypeError):
             continue
+        folder_path = r.get("cwd")
         if r.get("cwd"):
             where = r["cwd"]
             where = where[len(str(root)) + 1:] if where.startswith(str(root) + "/") else Path(where).name
@@ -319,11 +320,14 @@ def read_costs(root: Path, now, sources=None):
             project = project.strip("-") or "(root)"
             hit = max((k for k in names if project == k or project.startswith(k + "-")), key=len, default=None)
             project = names[hit] if hit else project
+            folder_path = str(root / names[hit]) if hit else (str(root) if project == "(root)" else None)
         s = sessions.setdefault(r.get("session_id"), {"project": project, "before_day": 0.0, "before_week": 0.0, "last": 0.0})
         if ts < midnight:
             s["before_day"] = cost
         if ts < week_ago:
             s["before_week"] = cost
+        if cost > s["last"] and ts >= week_ago:
+            increments.append((ts, cost - s["last"], folder_path))
         s["last"] = cost
     by = {}
     for s in sessions.values():
@@ -332,7 +336,24 @@ def read_costs(root: Path, now, sources=None):
         row["week"] += max(0.0, s["last"] - s["before_week"])
     rows = sorted((r for r in by.values() if r["week"] >= 0.01), key=lambda r: -r["week"])
     return {"today": sum(r["today"] for r in rows), "week": sum(r["week"] for r in rows), "byProject": rows[:12],
-            "note": "What the sessions would cost at API list prices; on a subscription you do not pay this. Per project, not per ticket."}
+            "increments": increments,
+            "note": "What the sessions would cost at API list prices; on a subscription you do not pay this."}
+
+
+def ticket_costs(increments, workspaces):
+    """An estimate of spend per ticket: each rise in a session's cost goes to the tickets that
+    were active (first to last file written, plus five minutes) in that session's folder at
+    that moment, shared equally. Returns what could not be assigned."""
+    spans = [(ws["path"], t["start"] - 300, t["mtime"] + 300, t) for ws in workspaces for t in ws["tickets"]]
+    loose = 0.0
+    for ts, delta, path in increments:
+        hits = [t for wp, a, b, t in spans if path and a <= ts <= b
+                and (wp == path or wp.startswith(path + "/") or path.startswith(wp + "/"))]
+        for t in hits:
+            t["cost"] += delta / len(hits)
+        if not hits:
+            loose += delta
+    return loose
 
 
 class Hooks:
@@ -792,6 +813,8 @@ class State:
             self.targets = {t["address"] for t in agent_terms} if self.herdr else set()
             stuck = self.find_stuck(agent_terms, now)
             self.notifier.tick(now, lambda: self.summary(workspaces, now))
+            cost = read_costs(self.root, now)
+            cost["unassigned"] = ticket_costs(cost.pop("increments", []), workspaces)
             self.cache = {
                 "now": now, "root": str(self.root), "herdrError": herdr_error,
                 "recentSeconds": RECENT_SECONDS,
@@ -802,7 +825,7 @@ class State:
                 "agents": build_agents(workspaces, terminals, now, self.hooks),
                 "workspaces": workspaces,
                 "usage": read_usage(now),
-                "cost": read_costs(self.root, now),
+                "cost": cost,
                 "notify": self.notifier.info(),
                 "stuck": stuck,
                 "questions": self.questions.listing(),

@@ -243,6 +243,22 @@ class CostTest(unittest.TestCase):
             self.assertAlmostEqual(by["acme/api"]["week"], 0.5)
             self.assertAlmostEqual(out["today"], 5.0)
 
+    def test_ticket_estimate_follows_time_and_folder(self):
+        t = lambda start, end: {"start": start, "mtime": end, "cost": 0.0}
+        a, b, c = t(1000, 2000), t(1500, 3000), t(1000, 3000)
+        workspaces = [{"path": "/w/acme/shop", "tickets": [a, b]}, {"path": "/w/acme/api", "tickets": [c]}]
+        loose = server.ticket_costs([
+            (1100, 4.0, "/w/acme/shop"),      # only a is active (b starts at 1500, minus 5 minutes)
+            (1800, 2.0, "/w/acme"),           # session one level up: a, b and c share it
+            (2900, 1.0, "/w/acme/api"),       # c
+            (9000, 5.0, "/w/acme/shop"),      # nothing active then
+            (1200, 7.0, None),                # folder unknown
+        ], workspaces)
+        self.assertAlmostEqual(a["cost"], 4.0 + 2.0 / 3)
+        self.assertAlmostEqual(b["cost"], 2.0 / 3)
+        self.assertAlmostEqual(c["cost"], 1.0 + 2.0 / 3)
+        self.assertAlmostEqual(loose, 12.0)
+
     def test_no_log(self):
         out = server.read_costs(Path("/nonexistent"), time.time(), [Path("/nonexistent/x.jsonl")])
         self.assertIsNone(out["today"])

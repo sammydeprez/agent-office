@@ -371,7 +371,11 @@ function renderSide(d) {
   }
   sideHost.on.hidden = !n.enabled; sideHost.off.hidden = !!n.enabled;
   sideHost.on.querySelector("code").textContent = n.topic || "";
+  const top = d.workspaces.flatMap(ws => ws.tickets.map(t => ({ t, ws }))).filter(x => x.t.cost >= 0.5).sort((a, b) => b.t.cost - a.t.cost).slice(0, 6);
   sideHost.spend.replaceChildren(h("h2", {}, "Spend by project"), h("p", { class: "hint" }, c.note || ""),
+    ...(top.length ? [h("div", { class: "kv" }, h("b", {}, "Most expensive tickets, 7 days"),
+      h("span", {}, top.map(x => `${x.t.id} ~${money(x.t.cost)}`).join(" · "))),
+      h("p", { class: "hint" }, `Ticket figures are estimates: a session's spend goes to the tickets that were active in its folder at that moment. ${money(c.unassigned || 0)} could not be assigned.`)] : []),
     ...(c.byProject || []).map(r => h("div", { class: "kv" }, h("b", {}, r.project), h("span", {}, `${money(r.today)} today · ${money(r.week)} in 7 days`))),
     ...((c.byProject || []).length ? [] : [h("div", { class: "empty" }, "No cost data yet.")]));
   const spend = document.getElementById("spend");
@@ -418,7 +422,9 @@ function renderNeeds(d) {
   for (const ws of d.workspaces.filter(w => w.tickets.length).sort((a, b) => b.tickets[0].mtime - a.tickets[0].mtime)) {
     right.push(h("div", { class: "ws-head" }, h("b", {}, where(ws)), h("span", {}, `${ws.tickets.length} ticket${ws.tickets.length > 1 ? "s" : ""}`)));
     for (const t of ws.tickets) right.push(h("div", { class: "ticket" },
-      h("div", { class: "top" }, h("span", { class: "id" }, t.id), h("span", { class: "ttl" }, t.title), h("span", { class: "ago" }, ago(t.mtime, d.now))),
+      h("div", { class: "top" }, h("span", { class: "id" }, t.id), h("span", { class: "ttl" }, t.title),
+        ...(t.cost >= 0.5 ? [h("span", { class: "ago", title: "Estimated spend at API prices, last 7 days" }, "~$" + Math.round(t.cost))] : []),
+        h("span", { class: "ago" }, ago(t.mtime, d.now))),
       h("div", { class: "chips" }, t.reports.filter(r => r.file !== "brief.md").map(r =>
         h("span", { class: "chip " + (r.status || ""), title: r.why || "no Status line in this report" },
           `${r.agent}${r.round > 1 ? " r" + r.round : ""}${r.status ? ": " + r.status : ""}`)))));
