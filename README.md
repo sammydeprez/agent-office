@@ -132,7 +132,7 @@ Copy `config.example.json` to `config.json` and change what you need. Every key 
 terminal, with your task added as its last argument. The default is `["claude"]`; a team
 with a coordinator agent could use `["claude", "--agent", "coordinator"]`.
 
-A roster entry is `{ "file", "name", "role", "room", "robot", "tool", "match" }`:
+The team can be edited on the Settings page, which writes `roster` for you. A roster entry is `{ "file", "name", "role", "room", "robot", "tool", "match" }`:
 
 - `file` is both the name of the agent's report file and its Claude Code agent type, so a
   subagent of type `reviewer` lights up the entry with `"file": "reviewer"`.

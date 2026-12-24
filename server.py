@@ -91,6 +91,58 @@ def load_config(path=None):
 OTHER_TOOLS = ("codex", "antigravity")
 
 
+def roster_listing():
+    return [{"file": r[0], "name": r[1], "role": r[2], "room": r[3], "robot": r[4], "tool": r[5], "match": r[6]} for r in ROSTER]
+
+
+def save_roster(entries, path=None):
+    """Checks a team edited on the Settings page and writes it to "roster" in config.json,
+    leaving every other key alone. None puts the default team back."""
+    path = path or HERE / "config.json"
+    clean_entries = None
+    if entries is not None:
+        if not isinstance(entries, list) or not 1 <= len(entries) <= 40:
+            return False, "A team has 1 to 40 agents."
+        clean_entries, files, names = [], set(), set()
+        for e in entries:
+            if not isinstance(e, dict):
+                return False, "An entry is not valid."
+            file, name = str(e.get("file") or "").strip().lower(), str(e.get("name") or "").strip()
+            if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", file):
+                return False, f"\"{file or '(empty)'}\": the report file is 1 to 40 lowercase letters, digits or dashes."
+            if not 1 <= len(name) <= 24 or not re.fullmatch(r"[\w .'-]+", name):
+                return False, f"\"{name or '(empty)'}\": a name is 1 to 24 letters."
+            if file in files or name.lower() in names:
+                return False, f"\"{name}\" or its report file \"{file}\" is used twice."
+            files.add(file); names.add(name.lower())
+            tool = str(e.get("tool") or "")
+            if (e.get("room") not in ROOMS) or tool not in ("",) + OTHER_TOOLS:
+                return False, f"\"{name}\": unknown room or tool."
+            entry = {"file": file, "name": name, "role": str(e.get("role") or file).strip()[:40], "room": e["room"]}
+            if e.get("robot"):
+                entry["robot"] = True
+            if tool:
+                entry["tool"] = tool
+                if str(e.get("match") or "").strip():
+                    entry["match"] = str(e["match"]).strip().lower()[:30]
+            clean_entries.append(entry)
+    try:
+        data = json.loads(path.read_text()) if path.is_file() else {}
+    except ValueError:
+        return False, "config.json is not valid JSON; fix it by hand first."
+    if clean_entries is None:
+        data.pop("roster", None)
+    else:
+        data["roster"] = clean_entries
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    tmp.chmod(0o600)
+    tmp.replace(path)
+    CONFIG["roster"] = clean_entries
+    load_config(path)
+    return True, ""
+
+
 def tool_agent(tool, prompt=""):
     """The roster entry that stands for a session of another tool ("tool": "codex"), if any.
     With several entries for one tool, the one whose "match" word or file name is in the
@@ -829,11 +881,16 @@ class Questions:
 
     def sync(self, terminals, now, on_new=None):
         changed, waiting = False, {}
+        agents_here = {t["address"] for t in terminals if t.get("agent") not in SHELLS}
         for t in terminals:
             if t.get("agent") in SHELLS:
                 continue
             status = t.get("status")
             kind = "blocked" if status in ("blocked", "error") else ("reply" if status == "done" else None)
+            # An agent started by another agent reports back to that one: its finished turn is
+            # not a question for you. A prompt it is stopped on still is, as only a person can answer it.
+            if kind == "reply" and t.get("parent") in agents_here:
+                kind = None
             sig = (status, t.get("turn"))
             entered = self.prev.get(t["address"]) != sig
             self.prev[t["address"]] = sig
@@ -1004,6 +1061,7 @@ class State:
         self.timeline = Timeline((data_dir or HERE / "data") / "timeline.jsonl")
         self.usage_file, self.cost_sources = None, None      # the demo points these at made-up files
         self.codex_dir = CODEX_SESSIONS if state_dir is None else state_dir / "codex-sessions"
+        self.config_path = HERE / "config.json" if state_dir is None else state_dir / "config.json"   # tests and the demo keep their own
         # One stable token: the page gets it embedded, hook.sh reads it from this file.
         token_file = (state_dir or STATE_DIR) / "agent-office-token"
         try:
@@ -1177,6 +1235,7 @@ class State:
                 "today": self.timeline.today(now),
                 "questions": self.questions.listing(),
                 "canFocus": shutil.which("herdr-app") is not None,
+                "roster": roster_listing(), "rooms": list(ROOMS), "rosterIsDefault": not CONFIG["roster"],
                 "canStart": bool(self.herdr and CONFIG["start"].get("argv")), "startWith": " ".join(CONFIG["start"].get("argv") or []),
             }
             self.cache_at = now
@@ -1306,6 +1365,12 @@ def make_handler(state: State, tailnet: Tailnet):
                 return self._send(200, b'{"ok":true}', "application/json")
             if path == "/api/message":
                 ok, msg = state.message(str(body.get("address", "")), body.get("text"))
+            elif path == "/api/roster":
+                ok, msg = save_roster(body.get("roster") if "roster" in body else False, state.config_path)
+                if ok:
+                    with state.lock:
+                        state.cache = None
+                    state.touch()
             elif path == "/api/start":
                 ok, msg = state.start(str(body.get("ws", "")), body.get("task"))
             elif path == "/api/notify-test":

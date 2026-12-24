@@ -71,6 +71,10 @@
   .theme[aria-pressed="true"] { border-color: var(--present); }
   .theme b { display: block; font-size: 15px; } .theme small { color: var(--muted); display: block; margin: 2px 0 10px; }
   .theme .sw { display: flex; gap: 4px; } .theme .sw i { flex: 1; height: 22px; border-radius: 5px; }
+  .team { width: 100%; border-collapse: collapse; } .team th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 2px 4px; }
+  .team td { padding: 3px 4px; } .team input[type="text"], .team select { width: 100%; min-width: 70px; font: inherit; background: var(--bg); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
+  .teamwrap { overflow-x: auto; }
   .setting { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   .setting select { font: inherit; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
   .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
@@ -591,6 +595,42 @@ function renderSettings() {
             .map(([v, label]) => h("option", { value: v, ...(v === start ? { selected: "" } : {}) }, label))))));
 }
 renderSettings();
+
+/* The team, edited here and saved to config.json on the computer that runs the office. */
+let teamHost = null;
+function renderTeam(d) {
+  if (teamHost || !d.roster) return;          // built once: a refresh must not wipe what you are typing
+  const body = h("tbody"), note = h("span", {});
+  const row = r => {
+    const text = (key, label, width) => h("input", { type: "text", value: r[key] || "", "data-k": key, "aria-label": label, style: `width:${width}` });
+    const pick = (key, label, options) => h("select", { "data-k": key, "aria-label": label },
+      ...options.map(([v, l]) => h("option", { value: v, ...(v === (r[key] || "") ? { selected: "" } : {}) }, l)));
+    const tr = h("tr", {}, h("td", {}, text("name", "Name", "100%")), h("td", {}, text("role", "Role", "100%")),
+      h("td", {}, text("file", "Report file", "100%")), h("td", {}, pick("room", "Room", d.rooms.map(x => [x, x]))),
+      h("td", {}, pick("tool", "Tool", [["", "Claude Code"], ["codex", "Codex"], ["antigravity", "Antigravity"]])),
+      h("td", {}, text("match", "Prompt word", "100%")),
+      h("td", {}, h("input", { type: "checkbox", "data-k": "robot", "aria-label": "Robot", ...(r.robot ? { checked: "" } : {}) })),
+      h("td", {}, h("button", { class: "btn", title: "Remove", onclick: () => tr.remove() }, "×")));
+    return tr;
+  };
+  body.append(...d.roster.map(row));
+  const read = () => [...body.children].map(tr => Object.fromEntries([...tr.querySelectorAll("[data-k]")].map(el =>
+    [el.dataset.k, el.type === "checkbox" ? el.checked : el.value])));
+  const save = async roster => {
+    note.className = ""; note.textContent = "";
+    const r = await post("/api/roster", { roster });
+    note.className = r.ok ? "ok" : "err"; note.textContent = r.ok ? "Saved. The room follows within a few seconds; reload to seat everyone afresh." : (r.error || "Failed");
+    return r.ok;
+  };
+  teamHost = h("section", { class: "panel" }, h("h2", {}, "Team"),
+    h("p", { class: "hint" }, "Who sits in the office. \"Report file\" is the name of the report an agent writes in a ticket folder (builder.md is \"builder\") and its agent type. For Codex or Antigravity entries, \"Prompt word\" picks the entry whose word is in the session's prompt. Saved to config.json on the computer that runs the office."),
+    h("div", { class: "teamwrap" }, h("table", { class: "team" }, h("thead", {}, h("tr", {}, ...["Name", "Role", "Report file", "Room", "Tool", "Prompt word", "Robot", ""].map(x => h("th", {}, x)))), body)),
+    h("div", { class: "row", style: "margin-top:10px;flex-wrap:wrap" },
+      h("button", { class: "btn", onclick: () => body.append(row({ room: d.rooms[d.rooms.length - 1] })) }, "Add an agent"),
+      h("button", { class: "btn primary", onclick: () => save(read()) }, "Save team"),
+      h("button", { class: "btn", onclick: async () => { if (confirm("Put the default team back?") && await save(null)) location.reload(); } }, "Default team"), note));
+  document.getElementById("settings").append(teamHost);
+}
 {
   const asked = location.hash.slice(1), start = prefs.get("start", "auto");
   show(VIEWS.includes(asked) ? asked : VIEWS.includes(start) ? start : innerWidth < 720 ? "needs" : "office");
@@ -600,7 +640,7 @@ const updated = document.getElementById("updated");
 let lastUpdate = 0, stream = null;
 function apply(d) {
   lastData = d; lastUpdate = Date.now();
-  renderOffice(d); renderUsage(d); renderNeeds(d); renderToday(d);
+  renderOffice(d); renderUsage(d); renderNeeds(d); renderToday(d); renderTeam(d);
   updated.textContent = "Updated " + new Date(d.now * 1000).toLocaleTimeString();
   updated.classList.remove("warn");
   document.getElementById("herdr").textContent = d.herdrError ? "Herdr not reachable: terminals missing" : "";

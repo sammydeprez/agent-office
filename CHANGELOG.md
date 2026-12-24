@@ -5,6 +5,9 @@
 - Start a new session from the page: pick a repo, type the task.
 - A stopped prompt shows its own choices as buttons, on the page and on the push.
 - A click on a ticket opens its brief and reports.
+- Team editor in Settings, saved to config.json.
+- An agent started by another agent no longer counts as a question for you when it finishes
+  its turn; a prompt it is stopped on still does.
 - The Linux install (systemd user service) is tried on Ubuntu 24.04 in a container.
 - Sending a message to a session that is stopped on a prompt is refused with a clear note.
 

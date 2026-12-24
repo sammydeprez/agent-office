@@ -198,6 +198,16 @@ class QuestionsTest(unittest.TestCase):
         self.assertTrue(self.q.push_answer(item["id"], item["pushSecret"], ["1"], 11.0)[0])
         self.assertFalse(self.q.push_answer(item["id"], item["pushSecret"], ["1"], 12.0)[0])   # used up
 
+    def test_a_finished_subagent_reports_to_its_parent_not_to_you(self):
+        lead = {"address": "t5", "agent": "claude-code", "status": "working", "turn": 3}
+        child = lambda status: {"address": "t9", "agent": "claude-code", "status": status, "turn": 1, "parent": "t5", "name": "bo-1"}
+        self.q.sync([lead, child("done")], 10.0)
+        self.assertEqual(self.q.listing()["open"], [])
+        self.q.sync([lead, child("blocked")], 20.0)                      # a prompt still needs a person
+        self.assertEqual([i["kind"] for i in self.q.listing()["open"]], ["blocked"])
+        self.q.sync([child("done")], 30.0)                               # its parent is gone: now it is yours
+        self.assertEqual([i["kind"] for i in self.q.listing()["open"]], ["reply"])
+
     def test_log_survives_restart(self):
         self.sync(self.term("done", msg="shall I push?"))
         again = server.Questions(Path(self.tmp.name) / "q.jsonl")
@@ -355,6 +365,33 @@ class StartTest(unittest.TestCase):
                 self.assertFalse(state.start(str(tmp / "shop"), "do it")[0])
             finally:
                 server.hc = real
+
+
+class RosterTest(unittest.TestCase):
+    def tearDown(self):
+        server.CONFIG["roster"] = None
+        server.load_config(Path("/nonexistent/config.json"))
+
+    def test_team_is_checked_and_saved_next_to_the_other_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({"port": 4477, "notify": {"detail": False}}))
+            good = [{"file": "Builder", "name": "Ada", "role": "", "room": "Workshop", "robot": False, "tool": "", "match": "x"},
+                    {"file": "rev", "name": "Zed", "role": "second look", "room": "Review room", "robot": True, "tool": "codex", "match": "Hard"}]
+            for bad in ([], [{**good[0], "file": "../x"}], [{**good[0], "name": "<b>"}], [good[0], {**good[1], "name": "ada"}],
+                        [{**good[0], "room": "Roof"}], [{**good[0], "tool": "bash"}], "nope"):
+                self.assertFalse(server.save_roster(bad, path)[0], bad)
+            self.assertNotIn("roster", json.loads(path.read_text()))
+            self.assertEqual(server.save_roster(good, path), (True, ""))
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["notify"], {"detail": False})
+            self.assertEqual(saved["roster"], [{"file": "builder", "name": "Ada", "role": "builder", "room": "Workshop"},
+                {"file": "rev", "name": "Zed", "role": "second look", "room": "Review room", "robot": True, "tool": "codex", "match": "hard"}])
+            self.assertEqual([r["name"] for r in server.roster_listing()], ["Ada", "Zed"])
+            self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+            self.assertTrue(server.save_roster(None, path)[0])
+            self.assertNotIn("roster", json.loads(path.read_text()))
+            self.assertEqual(server.roster_listing()[0]["name"], "Cora")
 
 
 class SendErrorTest(unittest.TestCase):
@@ -625,6 +662,18 @@ class HttpTest(unittest.TestCase):
         for bad in ("..", "../..", "T-1/..", "nope", ""):
             self.assertEqual(self.call("GET", f"/api/ticket?ws={ws}&id={urllib.parse.quote(bad, safe='')}", token=self.state.token)[0], 404)
         self.assertEqual(self.call("GET", "/api/ticket?ws=/etc&id=T-1", token=self.state.token)[0], 404)
+
+    def test_team_is_saved_through_the_page_only(self):
+        team = [{"file": "builder", "name": "Ada", "room": "Workshop"}]
+        try:
+            self.assertEqual(self.call("POST", "/api/roster", {"roster": team})[0], 403)
+            self.assertFalse(json.loads(self.call("POST", "/api/roster", {}, token=self.state.token)[1])["ok"])
+            self.assertEqual(self.call("POST", "/api/roster", {"roster": team}, token=self.state.token)[0], 200)
+            self.assertEqual(json.loads(self.state.config_path.read_text())["roster"][0]["name"], "Ada")
+            self.assertEqual(json.loads(self.call("GET", "/api/state")[1])["roster"][0]["name"], "Ada")
+        finally:
+            server.CONFIG["roster"] = None
+            server.load_config(Path("/nonexistent/config.json"))
 
     def test_unknown_file_is_not_served(self):
         self.assertEqual(self.call("GET", "/server.py")[0], 404)
