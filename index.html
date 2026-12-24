@@ -106,6 +106,11 @@
   .lines .li2 { display: grid; grid-template-columns: 14px minmax(0, 1.6fr) minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 5px 0; border-top: 1px solid var(--line); font-size: 13.5px; }
   .lines .li2:first-child { border-top: 0; } .lines .li2 span, .lines .li2 small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .lines .li2 small { color: var(--muted); } .lines .li2 .need { color: var(--blocked); font-weight: 700; }
+  .sq { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; vertical-align: baseline; }
+  .lines .li2.pickable { cursor: pointer; } .lines .li2.pickable:hover b { text-decoration: underline; } .lines .li2.on { background: var(--bg); border-radius: 6px; }
+  .fchips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 12px; }
+  .fchip { font: inherit; font-size: 12.5px; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; cursor: pointer; }
+  .fchip small { color: var(--muted); margin-left: 6px; } .fchip[aria-pressed="true"] { border-color: var(--ink); background: var(--card); font-weight: 700; }
   .kanban { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; align-items: start; }
   .kanban .col { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px; min-height: 80px; }
   .kanban h3 { margin: 0 0 8px; font-size: 13px; display: flex; justify-content: space-between; } .kanban h3 i { font-style: normal; color: var(--muted); }
@@ -594,28 +599,42 @@ function renderToday(d) {
 
 /* A ticket's brief and reports, to read. Shown as plain text: they come from files. */
 /* ---------- board: every session on one line, and the tickets in columns by where they stand ---------- */
-let boardSig = "";
+let boardSig = "", boardFilter = "";
+const REPO_COLORS = ["#4f9cf0", "#f2a03d", "#b67ae6", "#35c486", "#ef6f9b", "#e2c84a", "#4fc9d6", "#f0564a", "#9aa7ff", "#a6d15c"];
+// a filter is a folder: a repo's own, or a session's working folder (which may hold several repos)
+const inFilter = ws => !boardFilter || ws.path === boardFilter || ws.path.startsWith(boardFilter + "/") || boardFilter.startsWith(ws.path + "/");
+function setBoardFilter(path) { boardFilter = boardFilter === path ? "" : path; boardSig = ""; if (lastData) renderBoard(lastData); }
 function renderBoard(d) {
+  const color = new Map([...d.workspaces].sort((a, b) => a.path.localeCompare(b.path)).map((ws, i) => [ws.path, REPO_COLORS[i % REPO_COLORS.length]]));
+  const reposOf = cwd => (cwd ? d.workspaces.filter(ws => ws.path === cwd || ws.path.startsWith(cwd + "/") || cwd.startsWith(ws.path + "/")) : []);
   const open = new Map(d.questions.open.map(q => [q.address, q]));
   const rows = (d.terminals || []).filter(t => !["sh", "bash", "zsh", "fish"].includes(t.agent)).map(t => {
     const q = open.get(t.address), need = q && q.ask, state = t.status === "blocked" ? "blocked" : t.status === "working" ? "working" : need ? "blocked" : q ? "recent" : "away";
     const says = t.status === "blocked" ? "stopped on a prompt" : t.status === "working" ? "working" : need ? "waits for your reply" : q ? "finished, nothing asked" : (t.status || "idle");
     return { state, order: ["blocked", "working", "recent", "away"].indexOf(state),
-      el: h("div", { class: "li2" }, h("i", { class: "dot s-" + state }), h("span", {}, h("b", {}, t.name || t.where || t.address), t.parent ? "  (started by " + t.parent + ")" : ""),
-        h("small", {}, [t.agent, t.address].filter(Boolean).join(" · ")), h("span", { class: state === "blocked" ? "need" : "" }, says)) };
+      el: h("div", { class: "li2" + (reposOf(t.cwd).length ? " pickable" : "") + (boardFilter && boardFilter === t.cwd ? " on" : ""),
+          title: reposOf(t.cwd).length ? "Show only the tickets of this session's folder: " + reposOf(t.cwd).map(where).join(", ") : "This session's folder holds no watched repo.",
+          onclick: () => { if (reposOf(t.cwd).length) setBoardFilter(t.cwd); } },
+        h("i", { class: "dot s-" + state }), h("span", {}, h("b", {}, t.name || t.where || t.address), t.parent ? "  (started by " + t.parent + ")" : ""),
+        h("small", {}, ...reposOf(t.cwd).slice(0, 6).map(ws => h("i", { class: "sq", style: `background:${color.get(ws.path)}` })), [t.agent, t.address].filter(Boolean).join(" · ")), h("span", { class: state === "blocked" ? "need" : "" }, says)) };
   }).sort((a, b) => a.order - b.order);
   const cols = [["Briefed", "away", []], ["In progress", "working", []], ["Failed or blocked", "blocked", []], ["Passed", "present", []], ["Quiet, no status", "away", []]];
-  for (const ws of d.workspaces) for (const t of ws.tickets) {
+  if (boardFilter && !d.workspaces.some(inFilter)) boardFilter = "";
+  for (const ws of d.workspaces.filter(inFilter)) for (const t of ws.tickets) {
     const last = t.reports.length ? t.reports.reduce((a, b) => (b.mtime > a.mtime ? b : a)) : null;
     // a newest report without a Status line means work in progress only while the ticket still moves
     const moving = d.now - t.mtime < 86400;
     const k = !last ? (moving ? 0 : 4) : last.status === "pass" ? 3 : last.status === "fail" || last.status === "blocked" ? 2 : moving ? 1 : 4;
     cols[k][2].push({ ws, t, last });
   }
-  const sig = JSON.stringify([rows.map(r => r.el.textContent), cols.map(c => c[2].map(x => [x.t.id, x.t.mtime, x.last && x.last.status]))]);
+  const sig = JSON.stringify([boardFilter, rows.map(r => r.el.textContent), cols.map(c => c[2].map(x => [x.t.id, x.t.mtime, x.last && x.last.status]))]);
   if (sig === boardSig) return;      // nothing moved: keep the page still
   boardSig = sig;
-  const card = ({ ws, t, last }, color) => h("button", { class: "kcard", style: `--kc: var(--${color === "present" ? "working" : color})`, onclick: () => readTicket(ws, t) },
+  const chip = (label, path, n, c) => h("button", { class: "fchip", "aria-pressed": String(boardFilter === path), onclick: () => setBoardFilter(path) },
+    c ? h("i", { class: "sq", style: `background:${c}` }) : "", label, h("small", {}, String(n)));
+  const chips = h("div", { class: "fchips" }, chip("All", "", d.workspaces.reduce((n, ws) => n + ws.tickets.length, 0)),
+    ...d.workspaces.filter(ws => ws.tickets.length).map(ws => chip(where(ws), ws.path, ws.tickets.length, color.get(ws.path))));
+  const card = ({ ws, t, last }) => h("button", { class: "kcard", style: `--kc: ${color.get(ws.path)}`, onclick: () => readTicket(ws, t) },
     h("b", {}, t.id), h("span", {}, (t.title || "").replace(/^Brief · /, "")),
     h("small", {}, [where(ws), last ? `${last.agent}${last.round > 1 ? " r" + last.round : ""}: ${last.status || "writing"}` : "no report yet", ago(t.mtime, d.now), t.cost ? "~$" + Math.round(t.cost) : ""].filter(Boolean).join(" · ")));
   document.getElementById("board").replaceChildren(
@@ -624,8 +643,8 @@ function renderBoard(d) {
       rows.length ? h("div", { class: "lines" }, ...rows.map(r => r.el)) : h("div", { class: "empty" }, d.terminals && d.terminals.length ? "No agent sessions." : "No sessions known. With Herdr this lists its agent terminals.")),
     h("section", { class: "panel" }, h("h2", {}, "Tickets, last 7 days"),
       h("p", { class: "hint" }, "Sorted by each ticket's newest report. A ticket with no Status line in that report counts as in progress for a day, then as quiet. Click a card for its brief and reports."),
-      h("div", { class: "kanban" }, ...cols.map(([title, color, list]) => h("div", { class: "col" }, h("h3", {}, title, h("i", {}, String(list.length))),
-        ...list.sort((a, b) => b.t.mtime - a.t.mtime).slice(0, 30).map(x => card(x, color)))))));
+      chips, h("div", { class: "kanban" }, ...cols.map(([title, , list]) => h("div", { class: "col" }, h("h3", {}, title, h("i", {}, String(list.length))),
+        ...list.sort((a, b) => b.t.mtime - a.t.mtime).slice(0, 30).map(x => card(x)))))));
 }
 /* ---------- the raw hook events, for when something does not show up ---------- */
 async function loadHooks(host, filter) {
