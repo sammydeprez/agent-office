@@ -10,7 +10,10 @@
     "quiet": [],
     "stuck_minutes": 60,
     "digest_at": "",
-    "actions": false
+    "actions": false,
+    "spend_day": 0,
+    "spend_ticket": 0,
+    "limit_left": 0
   },
   "start": {
     "argv": [

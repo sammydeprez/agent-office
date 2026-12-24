@@ -172,6 +172,10 @@ on the phone with the same account and open `https://<computer>.<tailnet>.ts.net
 Tailscale user that owns the computer is let in. Do not use `tailscale funnel`: that would
 put a page that can type into your terminals on the public internet.
 
+Warnings are off until you set a line in `notify`: `spend_day` (dollars a day),
+`spend_ticket` (dollars per ticket) and `limit_left` (percent left of a Claude or Codex plan
+limit). Each crossed line gives one push and shows under "Worth a look".
+
 ## A second computer
 
 Sessions on another computer can show in the same office. The main computer runs the office

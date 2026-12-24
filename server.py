@@ -62,7 +62,9 @@ DEFAULT_ROSTER = [
 ROSTER, BY_STEM, BY_NAME = [], {}, {}
 CONFIG = {"root": "~/Work", "port": 4477, "tailscale": False,
           "notify": {"ntfy_url": "", "detail": False, "link": "", "group_seconds": 20, "quiet": [],
-                     "stuck_minutes": 60, "digest_at": "", "actions": False},
+                     "stuck_minutes": 60, "digest_at": "", "actions": False,
+                     # warnings, all off at 0: dollars a day, dollars per ticket, percent left of a plan limit
+                     "spend_day": 0, "spend_ticket": 0, "limit_left": 0},
           "start": {"argv": ["claude"]},      # what "Start a new session" runs; the task is added as the last argument
           "roster": None}
 
@@ -1062,7 +1064,7 @@ class State:
         self.questions, self.hooks, self.notifier = Questions((data_dir or HERE / "data") / "questions.jsonl"), Hooks(), Notifier()
         self.herdr = shutil.which("hc") is not None
         self.targets = set()
-        self.working, self.stuck_told = {}, set()
+        self.working, self.stuck_told, self.warned = {}, set(), set()
         self.timeline = Timeline((data_dir or HERE / "data") / "timeline.jsonl")
         self.usage_file, self.cost_sources = None, None      # the demo points these at made-up files
         self.codex_dir = CODEX_SESSIONS if state_dir is None else state_dir / "codex-sessions"
@@ -1163,6 +1165,35 @@ class State:
         self.stuck_told &= seen
         return out
 
+    def warn(self, cost, usage, codex, workspaces, now):
+        """One push each time a line you set is crossed: today's spend, a ticket's spend, or a
+        plan limit running low. Told once per day, ticket or limit window."""
+        n = CONFIG["notify"]
+        num = lambda key: float(n.get(key) or 0)
+        found = []
+        if num("spend_day") and (cost.get("today") or 0) >= num("spend_day"):
+            found.append((("day", time.strftime("%Y-%m-%d", time.localtime(now))), "Today's spend passed the amount you set.",
+                          f"Today's spend is ${cost['today']:.0f}, over your ${num('spend_day'):.0f} a day."))
+        if num("spend_ticket"):
+            for ws in workspaces:
+                for t in ws["tickets"]:
+                    if t["cost"] >= num("spend_ticket"):
+                        found.append((("ticket", ws["path"], t["id"]), "A ticket passed the spend you set.",
+                                      f"{t['id']} has cost about ${t['cost']:.0f}, over your ${num('spend_ticket'):.0f} per ticket."))
+        if num("limit_left"):
+            windows = [("Claude " + w["label"], w) for w in usage.get("windows", [])] + \
+                      [("Codex " + w["label"], w) for w in (codex or {}).get("windows", [])]
+            for label, w in windows:
+                left = 100 - w["usedPct"]
+                if left <= num("limit_left"):
+                    found.append((("limit", label, w.get("resetsAt")), "A plan limit is running low.",
+                                  f"{label} limit: {left:.0f}% left."))
+        for key, generic, detail in found:
+            if key not in self.warned:
+                self.warned.add(key)
+                self.notifier.queue(generic, detail, now)
+        return [detail for _, _, detail in found]
+
     def summary(self, workspaces, now):
         midnight = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
         failed = 0
@@ -1220,6 +1251,8 @@ class State:
             self.notifier.tick(now, lambda: self.summary(workspaces, now))
             cost = read_costs(self.root, now, self.cost_sources)
             cost["unassigned"] = ticket_costs(cost.pop("increments", []), workspaces)
+            usage, codex = read_usage(now, self.usage_file), read_codex(self.root, now, self.codex_dir)
+            warnings = self.warn(cost, usage, codex, workspaces, now)
             self.cache = {
                 "now": now, "root": str(self.root), "herdrError": herdr_error,
                 "recentSeconds": RECENT_SECONDS,
@@ -1232,9 +1265,9 @@ class State:
                                        if t["agent"] in OTHER_TOOLS and t["status"] == "working" and not t["machine"]]
                                        if self.herdr else []), now, self.hooks),
                 "workspaces": workspaces,
-                "usage": read_usage(now, self.usage_file),
+                "usage": usage, "warnings": warnings,
                 "cost": cost,
-                "codex": read_codex(self.root, now, self.codex_dir),
+                "codex": codex,
                 "notify": self.notifier.info(),
                 "stuck": stuck,
                 "today": self.timeline.today(now),

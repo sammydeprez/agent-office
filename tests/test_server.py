@@ -337,6 +337,8 @@ class PromptOptionsTest(unittest.TestCase):
         self.assertEqual(server.prompt_options(None), [])
 
     def test_push_buttons_use_the_choices(self):
+        keep = dict(server.CONFIG["notify"])
+        self.addCleanup(lambda: (server.CONFIG["notify"].clear(), server.CONFIG["notify"].update(keep)))
         server.CONFIG["notify"].update(ntfy_url="https://ntfy.example/topic", link="https://office.example")
         n = server.Notifier()
         item = {"id": "q1", "name": "shop", "pushSecret": "s", "screen": "Proceed?\n ❯ 1. Yes\n   2. No"}
@@ -393,6 +395,33 @@ class RosterTest(unittest.TestCase):
             self.assertTrue(server.save_roster(None, path)[0])
             self.assertNotIn("roster", json.loads(path.read_text()))
             self.assertEqual(server.roster_listing()[0]["name"], "Cora")
+
+
+class WarnTest(unittest.TestCase):
+    def test_each_crossed_line_is_pushed_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            state = server.State(tmp, data_dir=tmp / "data", state_dir=tmp / "state")
+            sent = []
+            state.notifier.queue = lambda generic, detail, now: sent.append(detail)
+            keep = dict(server.CONFIG["notify"])
+            server.CONFIG["notify"].update(spend_day=50, spend_ticket=20, limit_left=15)
+            try:
+                ws = [{"path": "/w/shop", "tickets": [{"id": "S-1", "cost": 25.0}, {"id": "S-2", "cost": 3.0}]}]
+                usage = {"windows": [{"label": "Week", "usedPct": 90, "resetsAt": 111}, {"label": "5-hour", "usedPct": 10, "resetsAt": 5}]}
+                codex = {"windows": [{"label": "week", "usedPct": 85.0, "resetsAt": 222}]}
+                shown = state.warn({"today": 61.0}, usage, codex, ws, 1000.0)
+                self.assertEqual(len(shown), 4)
+                self.assertEqual(sent, shown)
+                self.assertEqual(len(state.warn({"today": 70.0}, usage, codex, ws, 1060.0)), 4)       # still shown on the page
+                self.assertEqual(len(sent), 4)                                                        # but not pushed again
+                usage["windows"][0]["resetsAt"] = 999                                                 # a new week
+                state.warn({"today": 70.0}, usage, codex, ws, 1120.0)
+                self.assertEqual(len(sent), 5)
+                server.CONFIG["notify"].update(spend_day=0, spend_ticket=0, limit_left=0)
+                self.assertEqual(state.warn({"today": 70.0}, usage, codex, ws, 1180.0), [])
+            finally:
+                server.CONFIG["notify"].clear(); server.CONFIG["notify"].update(keep)
 
 
 class SendErrorTest(unittest.TestCase):

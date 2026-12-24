@@ -60,6 +60,7 @@
   /* themes: chosen in Settings, kept in this browser */
   html[data-theme="bricks"] { --bg: #10203f; --card: #18305c; --line: #2b4a88; --muted: #a9bbe0; --present: #ffd23f;
     --stage: radial-gradient(ellipse at 50% 55%, #4f9be8 0%, #2f72c4 55%, #1c4f96 100%); }
+  html[data-theme="bricks"] { --hud: rgba(13,32,68,.78); } html[data-theme="adventure"] { --hud: rgba(24,36,27,.8); }
   html[data-theme="bricks"] .tabs button[aria-selected="true"] { background: #e3262e; color: #fff; }
   html[data-theme="bricks"] h1 { color: #ffd23f; }
   html[data-theme="adventure"] { --bg: #141d16; --card: #1e2b21; --line: #34483a; --ink: #f3ead2; --muted: #a9b596; --present: #d9b64a;
@@ -82,7 +83,7 @@
   .tags { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
   .tag { position: absolute; left: 0; top: 0; white-space: nowrap; will-change: transform; }
   .tag.person { pointer-events: auto; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 2px; }
-  .tag.person b { font-size: 11px; font-weight: 700; color: #fff; background: rgba(18,18,42,.72); padding: 0 7px; border-radius: 8px; order: 2; }
+  .tag.person b { font-size: 11px; font-weight: 700; color: #fff; background: var(--hud, rgba(18,18,42,.72)); padding: 0 7px; border-radius: 8px; order: 2; }
   .tag.person span { order: 1; position: relative; font-size: 11.5px; font-weight: 700; color: #1b1c3c; background: #fff; padding: 3px 10px;
     border-radius: 10px; box-shadow: 0 4px 12px rgba(0,0,0,.35); border-bottom: 3px solid var(--sc, var(--away)); max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
   .tag.person.working { --sc: var(--working); } .tag.person.recent { --sc: var(--recent); }
@@ -90,7 +91,7 @@
   .tag.person.blocked span { background: var(--blocked); color: #fff; border-bottom-color: #fff; }
   .tag.person.away b { opacity: .75; font-weight: 600; }
   .tag.person.sel b { background: #fff; color: #1b1c3c; }
-  .hud { position: absolute; width: 250px; max-height: 42%; overflow: hidden; background: rgba(18,18,42,.72); border: 1px solid var(--line);
+  .hud { position: absolute; width: 250px; max-height: 42%; overflow: hidden; background: var(--hud, rgba(18,18,42,.72)); border: 1px solid var(--line);
     border-radius: 12px; padding: 10px 12px; font-size: 12px; backdrop-filter: blur(6px); }
   .hud.tl { left: 12px; top: 12px; } .hud.tr { right: 12px; top: 12px; } .hud.bl { left: 12px; bottom: 12px; }
   .hud h3 { margin: 0 0 6px; font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); display: flex; justify-content: space-between; }
@@ -101,7 +102,7 @@
   .hud .li .dot { flex: 0 0 8px; height: 8px; width: 8px; margin: 0; align-self: center; }
   .hud .none { color: var(--muted); } .hud button.link { all: unset; cursor: pointer; color: #9fc4ff; font-weight: 700; }
   .hud .pass { color: var(--pass); font-weight: 700; } .hud .fail, .hud .blocked { color: var(--fail); font-weight: 700; }
-  .stage .legend { position: absolute; right: 12px; bottom: 12px; display: flex; flex-direction: column; gap: 3px; background: rgba(18,18,42,.72);
+  .stage .legend { position: absolute; right: 12px; bottom: 12px; display: flex; flex-direction: column; gap: 3px; background: var(--hud, rgba(18,18,42,.72));
     border: 1px solid var(--line); padding: 8px 12px; border-radius: 12px; font-size: 11px; }
   @media (max-width: 1150px) { .hud, .stage .legend { display: none; } }
   .nogl { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); padding: 24px; text-align: center; }
@@ -525,6 +526,7 @@ function renderNeeds(d) {
   const board = [];
   for (const ws of d.workspaces) for (const n of ws.needs)
     board.push(item("board", n.text, `${where(ws)} · board section "${n.section}"`));
+  const warned = (d.warnings || []).map(w => item("fail", w, "over a line you set in config.json"));
   const look = (d.stuck || []).map(x => item("board", `${x.name} has been working for ${x.minutes} min on one turn`, `terminal ${x.address}`));
   for (const ws of d.workspaces) for (const t of ws.tickets) {
     const round = Math.max(0, ...t.reports.map(r => r.round || 0));
@@ -533,7 +535,7 @@ function renderNeeds(d) {
   renderCompose(d); renderSide(d);
   rest.replaceChildren(
     panel("Reports that failed or are blocked", "From the Status line in each agent's report, tickets of the last 7 days. The team normally fixes these itself, so they are not counted in the badge.", failed),
-    ...(look.length ? [panel("Worth a look", "Sessions that work unusually long on one turn, and tickets with four or more rounds in the last day.", look)] : []),
+    ...(look.length + warned.length ? [panel("Worth a look", "Spend or limits over a line you set, sessions that work unusually long on one turn, and tickets with four or more rounds in the last day.", [...warned, ...look])] : []),
     panel("Question log", "The last 40 questions and how each was answered. Green means answered from this page.", history),
     panel("From the boards", "Board lines that mention waiting on you, a hold or ready to merge. A text match, so check the board itself. Not counted in the badge.", board));
 

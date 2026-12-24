@@ -8,6 +8,9 @@
 - Team editor in Settings, saved to config.json.
 - An agent started by another agent no longer counts as a question for you when it finishes
   its turn; a prompt it is stopped on still does.
+- Warnings: a push when the day's spend, a ticket's spend or a plan limit crosses a line you set.
+- The timeline fills in today's reports at start.
+- A short demo GIF in the README.
 - The Linux install (systemd user service) is tried on Ubuntu 24.04 in a container.
 - Sending a message to a session that is stopped on a prompt is refused with a clear note.
 
