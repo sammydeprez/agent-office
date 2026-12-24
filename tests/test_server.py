@@ -334,6 +334,29 @@ class PromptOptionsTest(unittest.TestCase):
         self.assertEqual([a["label"] for a in n.prompt_payload(item)["actions"]], ["Press 1", "Press Esc"])
 
 
+class StartTest(unittest.TestCase):
+    def test_start_runs_the_configured_program_in_a_watched_repo_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            state = server.State(tmp, data_dir=tmp / "data", state_dir=tmp / "state")
+            state.dirs = [tmp / "shop" / ".agent-work"]
+            calls, real = [], server.hc
+            server.hc = lambda *a, **k: (calls.append(a), (0, "{}", ""))[1]
+            try:
+                state.herdr = True
+                self.assertFalse(state.start("/etc", "do it")[0])
+                self.assertFalse(state.start(str(tmp / "shop"), "--dangerous")[0])
+                self.assertFalse(state.start(str(tmp / "shop"), "  ")[0])
+                self.assertEqual(calls, [])
+                self.assertTrue(state.start(str(tmp / "shop"), "Fix the login; rm -rf /")[0])
+                self.assertEqual(calls[0][calls[0].index("--"):], ("--", "claude", "Fix the login; rm -rf /"))   # one argument, no shell
+                self.assertEqual(calls[0][calls[0].index("--cwd") + 1], str(tmp / "shop"))
+                state.herdr = False
+                self.assertFalse(state.start(str(tmp / "shop"), "do it")[0])
+            finally:
+                server.hc = real
+
+
 class SendErrorTest(unittest.TestCase):
     def test_blocked_session_is_explained(self):
         out = '{"error":{"hint":"...","kind":"blocked","message":"t5 is blocked (permission)"}}'

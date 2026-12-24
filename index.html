@@ -378,7 +378,7 @@ function panel(title, hint, items) {
   return h("section", { class: "panel" }, h("h2", {}, `${title} (${items.length})`),
     h("p", { class: "hint" }, hint), items.length ? items : h("div", { class: "empty" }, "Nothing."));
 }
-let qHost = null, composeHost = null, sideHost = null;
+let qHost = null, composeHost = null, sideHost = null, startHost = null;
 function renderCompose(d) {
   // built once, so a half-typed message survives the refresh; only the list of terminals is updated
   if (!composeHost) {
@@ -394,6 +394,26 @@ function renderCompose(d) {
       h("p", { class: "hint" }, "Start work or give an instruction from here: pick one of your agent sessions in Herdr."), sel, ta, h("div", { class: "row" }, send, note));
     composeHost.sel = sel;
     qHost.after(composeHost);
+    // start a new session: built once as well
+    const repo = h("select", { "aria-label": "Repo" }), task = h("textarea", { placeholder: "The task for a new session. It becomes its first prompt.", "aria-label": "Task" });
+    const go = h("button", { class: "btn primary" }, "Start session"), said = h("span", {}), how = h("p", { class: "hint" });
+    go.onclick = async () => {
+      go.disabled = true; said.className = ""; said.textContent = "";
+      const r = await post("/api/start", { ws: repo.value, task: task.value });
+      go.disabled = false; said.className = r.ok ? "ok" : "err"; said.textContent = r.ok ? "Started. It appears in the office in a moment." : (r.error || "Failed");
+      if (r.ok) task.value = "";
+    };
+    startHost = h("section", { class: "panel compose" }, h("h2", {}, "Start a new session"), how, repo, task, h("div", { class: "row" }, go, said));
+    Object.assign(startHost, { repo, how });
+    composeHost.after(startHost);
+  }
+  startHost.hidden = !d.canStart;
+  startHost.how.textContent = `Runs "${d.startWith}" in a new Herdr terminal in the repo you pick, with your task as its first prompt.`;
+  const repos = d.workspaces.map(ws => [ws.path, where(ws)]), rsig = repos.map(r => r[0]).join();
+  if (startHost.repo.dataset.sig !== rsig) {
+    const was = startHost.repo.value;
+    startHost.repo.replaceChildren(...repos.map(([path, label]) => h("option", { value: path }, label)));
+    startHost.repo.dataset.sig = rsig; if (repos.some(r => r[0] === was)) startHost.repo.value = was;
   }
   const sel = composeHost.sel, keep = sel.value, sig = d.targets.map(t => t.address + t.status).join();
   if (sel.dataset.sig !== sig) {

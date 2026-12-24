@@ -10,8 +10,9 @@ It has four views:
 
 - **Office**: every agent at a desk. You see who is working, who wrote a report, who is on a
   break and who needs you.
-- **Needs you**: the questions that wait on you, with an answer box; a box to send a new
-  message to a session; failed reports; sessions that work unusually long; spend per project
+- **Needs you**: the questions that wait on you, answered with the prompt's own choices or
+  a reply box; a box to send a new message to a session and one to start a new session in a
+  repo; a click on a ticket opens its brief and reports; failed reports; sessions that work unusually long; spend per project
   and per ticket; the tickets of the last 7 days. The badge counts only the open questions.
 
 - **Today**: a timeline of the day. Briefs and reports as the agents write them, each
@@ -126,6 +127,10 @@ Copy `config.example.json` to `config.json` and change what you need. Every key 
 | `notify.digest_at` | A time such as `"18:00"` for one daily summary push. Empty means none. |
 | `notify.actions` | `true` to answer a stopped prompt from the push itself. See below. Default off. |
 | `roster` | Your team. Leave it out for the default team of 16. |
+
+`start.argv` is the program that **Start a new session** on the page runs in a new Herdr
+terminal, with your task added as its last argument. The default is `["claude"]`; a team
+with a coordinator agent could use `["claude", "--agent", "coordinator"]`.
 
 A roster entry is `{ "file", "name", "role", "room", "robot", "tool", "match" }`:
 

@@ -63,6 +63,7 @@ ROSTER, BY_STEM, BY_NAME = [], {}, {}
 CONFIG = {"root": "~/Work", "port": 4477, "tailscale": False,
           "notify": {"ntfy_url": "", "detail": False, "link": "", "group_seconds": 20, "quiet": [],
                      "stuck_minutes": 60, "digest_at": "", "actions": False},
+          "start": {"argv": ["claude"]},      # what "Start a new session" runs; the task is added as the last argument
           "roster": None}
 
 
@@ -1021,6 +1022,32 @@ class State:
             self.cache = None
         self.touch()
 
+    def start(self, ws_path, task):
+        """Starts a new agent session in a watched repo, in a Herdr terminal, with the task as
+        its first prompt. The program is the fixed one from config ("start.argv"); the task is
+        passed as one argument, never through a shell."""
+        task = (task or "").strip()
+        argv = CONFIG["start"].get("argv") or []
+        with self.lock:
+            known = any(str(d.parent) == ws_path for d in self.dirs)
+        if not self.herdr:
+            return False, "Starting a session needs Herdr on this computer."
+        if not known:
+            return False, "That folder is not one of the watched repos."
+        if not argv or not all(isinstance(a, str) and a for a in argv):
+            return False, "start.argv in config.json is empty."
+        if not task or len(task) > 8000:
+            return False, "The task is empty or too long."
+        if task.startswith("-"):
+            return False, "A task cannot start with a dash: the program would read it as an option."
+        code, out, err = hc("run", "--bg", "--no-parent", "--no-notify", "--json", "--cwd", ws_path, "--", *argv, task)
+        if code != 0:
+            return False, send_error(out, err, code)
+        with self.lock:
+            self.cache = None
+        self.touch()
+        return True, ""
+
     def ticket(self, ws_path, tid):
         """The brief and reports of one ticket, for reading on the page. Only a ticket folder of
         a workspace the office already watches; file names and text, nothing else."""
@@ -1150,6 +1177,7 @@ class State:
                 "today": self.timeline.today(now),
                 "questions": self.questions.listing(),
                 "canFocus": shutil.which("herdr-app") is not None,
+                "canStart": bool(self.herdr and CONFIG["start"].get("argv")), "startWith": " ".join(CONFIG["start"].get("argv") or []),
             }
             self.cache_at = now
             return self.cache
@@ -1278,6 +1306,8 @@ def make_handler(state: State, tailnet: Tailnet):
                 return self._send(200, b'{"ok":true}', "application/json")
             if path == "/api/message":
                 ok, msg = state.message(str(body.get("address", "")), body.get("text"))
+            elif path == "/api/start":
+                ok, msg = state.start(str(body.get("ws", "")), body.get("task"))
             elif path == "/api/notify-test":
                 ok, msg = state.notifier.send("Agent office", "Test: notifications work.", force=True)
             elif path == "/api/answer":

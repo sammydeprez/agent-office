@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Start a new session from the page: pick a repo, type the task.
+- A stopped prompt shows its own choices as buttons, on the page and on the push.
+- A click on a ticket opens its brief and reports.
 - The Linux install (systemd user service) is tried on Ubuntu 24.04 in a container.
 - Sending a message to a session that is stopped on a prompt is refused with a clear note.
 
