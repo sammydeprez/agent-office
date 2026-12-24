@@ -18,7 +18,8 @@ It has four views:
   and per ticket; the tickets of the last 7 days. The badge counts only the open questions.
 
 - **Today**: a timeline of the day. Briefs and reports as the agents write them, each
-  question with how long it waited for your answer, and the totals.
+  question with how long it waited for your answer, the totals, what the last night
+  delivered, and the last 7 days.
 - **Settings**: the theme and the view the page opens on, kept in your browser.
 
 ![The needs-you view: an open question, failed reports, spend and tickets](docs/needs.png)
@@ -171,6 +172,10 @@ Tailscale: set `"tailscale": true`, run `tailscale serve --bg 4477` once, instal
 on the phone with the same account and open `https://<computer>.<tailnet>.ts.net`. Only the
 Tailscale user that owns the computer is let in. Do not use `tailscale funnel`: that would
 put a page that can type into your terminals on the public internet.
+
+The Today view also shows the last night (`night_from` to `morning_at`, 19:00 to 07:00 unless
+you set them) and the last 7 days. With `morning_at` set, for example `"07:30"`, you get one
+push at that time with the night's result.
 
 Warnings are off until you set a line in `notify`: `spend_day` (dollars a day),
 `spend_ticket` (dollars per ticket) and `limit_left` (percent left of a Claude or Codex plan

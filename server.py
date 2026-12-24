@@ -64,7 +64,9 @@ CONFIG = {"root": "~/Work", "port": 4477, "tailscale": False,
           "notify": {"ntfy_url": "", "detail": False, "link": "", "group_seconds": 20, "quiet": [],
                      "stuck_minutes": 60, "digest_at": "", "actions": False,
                      # warnings, all off at 0: dollars a day, dollars per ticket, percent left of a plan limit
-                     "spend_day": 0, "spend_ticket": 0, "limit_left": 0},
+                     "spend_day": 0, "spend_ticket": 0, "limit_left": 0,
+                     # the night runs from night_from to morning_at; a push at morning_at when it is set
+                     "night_from": "19:00", "morning_at": ""},
           "start": {"argv": ["claude"]},      # what "Start a new session" runs; the task is added as the last argument
           "roster": None}
 
@@ -615,7 +617,7 @@ class Notifier:
     By default a push says nothing about your work, because it leaves this machine."""
 
     def __init__(self):
-        self.pending, self.first, self.digest_day = [], 0.0, None
+        self.pending, self.first, self.digest_day, self.morning_day = [], 0.0, None, None
 
     def info(self):
         url = CONFIG["notify"].get("ntfy_url") or ""
@@ -689,7 +691,7 @@ class Notifier:
         what = "stopped on a prompt" if item["kind"] == "blocked" else "is waiting for your reply"
         self.queue("An agent is waiting for you.", f"{item['name']} {what}.")
 
-    def tick(self, now, summary):
+    def tick(self, now, summary, night=None):
         """Called every few seconds. `summary` returns the day's figures for the digest."""
         wait = float(CONFIG["notify"].get("group_seconds", 20))
         if self.pending and now - self.first >= wait and not self.quiet(now):
@@ -707,6 +709,12 @@ class Notifier:
             cost = f", ${d['cost']:.0f} at API prices" if d.get("cost") is not None else ""
             self.deliver(f"Today: {d['tickets']} tickets touched, {d['failed']} reports failed or blocked, "
                          f"{d['open']} open questions{cost}.")
+        at = clock_minutes(CONFIG["notify"].get("morning_at"))
+        if night and at is not None and at <= minute < at + 10 and self.morning_day != day and CONFIG["notify"].get("ntfy_url"):
+            self.morning_day = day
+            n = night()
+            self.deliver(f"Last night: {len(n['passed'])} tickets ended on a pass, {len(n['failed'])} on a fail or block, "
+                         f"{n['asked']} questions for you, ${n['spend']:.0f} at API prices.")
 
 
 def build_agents(workspaces, terminals, now, hooks=None):
@@ -1054,6 +1062,47 @@ class Timeline:
                 "waited": {"count": len(waits), "total": sum(waits), "longest": max(waits, default=0)}}
 
 
+def week_rows(events, increments, now):
+    """The last 7 days, oldest first: spend, reports, failed reports and time agents waited on you."""
+    midnight = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+    rows = []
+    for back in range(6, -1, -1):
+        a = time.mktime(time.localtime(midnight - back * 86400 + 43200)[:3] + (0, 0, 0, 0, 0, -1))     # that day's own midnight
+        b = time.mktime(time.localtime(a + 86400 + 43200)[:3] + (0, 0, 0, 0, 0, -1))
+        day = [e for e in events if a <= e["ts"] < b]
+        reports = [e for e in day if e["kind"] == "report"]
+        waits = [e["waited"] for e in day if e["kind"] == "answered"]
+        rows.append({"day": a, "spend": round(sum(i[1] for i in increments if a <= i[0] < b), 2), "reports": len(reports),
+                     "failed": sum(1 for e in reports if e.get("status") in ("fail", "blocked")),
+                     "waits": len(waits), "waited": sum(waits)})
+    return rows
+
+
+def night_summary(events, increments, now):
+    """What happened in the last night (notify.night_from to notify.morning_at, default 19:00
+    to 07:00; the running night when it is not over yet): tickets by their last report, spend."""
+    start_min = clock_minutes(CONFIG["notify"].get("night_from"))
+    end_min = clock_minutes(CONFIG["notify"].get("morning_at"))
+    start_min, end_min = (19 * 60 if start_min is None else start_min), (7 * 60 if end_min is None else end_min)
+    midnight = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+    minute = (now - midnight) / 60
+    if minute >= start_min > end_min:                 # this evening: the night has just begun
+        a, b = midnight + start_min * 60, now
+    else:
+        a = time.mktime(time.localtime(midnight - 43200)[:3] + (0, 0, 0, 0, 0, -1)) + start_min * 60 if start_min > end_min \
+            else midnight + start_min * 60
+        b = min(now, midnight + end_min * 60)
+    last = {}
+    for e in sorted((e for e in events if a <= e["ts"] <= b and e["kind"] == "report"), key=lambda e: e["ts"]):
+        last[(e.get("repo"), e["ticket"])] = e.get("status")
+    return {"from": a, "to": b, "over": b < now,
+            "passed": sorted(t for (_, t), st in last.items() if st == "pass"),
+            "failed": sorted(t for (_, t), st in last.items() if st in ("fail", "blocked")),
+            "other": sum(1 for st in last.values() if st not in ("pass", "fail", "blocked")),
+            "asked": sum(1 for e in events if a <= e["ts"] <= b and e["kind"] == "asked"),
+            "spend": round(sum(i[1] for i in increments if a <= i[0] <= b), 2)}
+
+
 class State:
     def __init__(self, root: Path, data_dir=None, state_dir=None):
         self.root = root
@@ -1248,9 +1297,10 @@ class State:
             self.targets = {t["address"] for t in agent_terms} if self.herdr else set()
             stuck = self.find_stuck(agent_terms, now)
             self.timeline.watch(workspaces, self.questions, now)
-            self.notifier.tick(now, lambda: self.summary(workspaces, now))
+            self.notifier.tick(now, lambda: self.summary(workspaces, now), lambda: night_summary(self.timeline.events, read_costs(self.root, now, self.cost_sources).get("increments", []), now))
             cost = read_costs(self.root, now, self.cost_sources)
-            cost["unassigned"] = ticket_costs(cost.pop("increments", []), workspaces)
+            increments = cost.pop("increments", [])
+            cost["unassigned"] = ticket_costs(increments, workspaces)
             usage, codex = read_usage(now, self.usage_file), read_codex(self.root, now, self.codex_dir)
             warnings = self.warn(cost, usage, codex, workspaces, now)
             self.cache = {
@@ -1271,6 +1321,8 @@ class State:
                 "notify": self.notifier.info(),
                 "stuck": stuck,
                 "today": self.timeline.today(now),
+                "week": week_rows(self.timeline.events, increments, now),
+                "night": night_summary(self.timeline.events, increments, now),
                 "questions": self.questions.listing(),
                 "canFocus": shutil.which("herdr-app") is not None,
                 "roster": roster_listing(), "rooms": list(ROOMS), "rosterIsDefault": not CONFIG["roster"],

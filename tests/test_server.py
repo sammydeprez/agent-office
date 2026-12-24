@@ -424,6 +424,32 @@ class WarnTest(unittest.TestCase):
                 server.CONFIG["notify"].clear(); server.CONFIG["notify"].update(keep)
 
 
+class WeekAndNightTest(unittest.TestCase):
+    def setUp(self):
+        self.noon = time.mktime(time.localtime()[:3] + (12, 0, 0, 0, 0, -1))
+        h = 3600
+        rep = lambda ago, ticket, status: {"ts": self.noon - ago * h, "kind": "report", "who": "Bo", "ticket": ticket, "repo": "shop", "status": status}
+        self.events = [rep(16, "S-1", "fail"), rep(9, "S-1", "pass"), rep(8, "S-2", "blocked"), rep(2, "S-3", "pass"),
+                       {"ts": self.noon - 10 * h, "kind": "asked", "who": "shop", "what": "reply"},
+                       {"ts": self.noon - 3 * h, "kind": "answered", "who": "shop", "waited": 600, "how": "x"},
+                       rep(40, "S-0", "fail")]
+        self.inc = [(self.noon - 9 * h, 4.0, None, None), (self.noon - 1 * h, 1.5, None, None), (self.noon - 40 * h, 9.0, None, None)]
+
+    def test_week_rows(self):
+        rows = server.week_rows(self.events, self.inc, self.noon)
+        self.assertEqual(len(rows), 7)
+        self.assertEqual({k: rows[-1][k] for k in ("spend", "reports", "failed", "waits", "waited")},
+                         {"spend": 5.5, "reports": 3, "failed": 1, "waits": 1, "waited": 600})      # today: since midnight
+        self.assertEqual((rows[-2]["reports"], rows[-2]["failed"], rows[-2]["spend"]), (1, 1, 0))       # yesterday evening
+        self.assertEqual((rows[-3]["reports"], rows[-3]["failed"], rows[-3]["spend"]), (1, 1, 9.0))
+
+    def test_night_counts_a_ticket_by_its_last_report(self):
+        n = server.night_summary(self.events, self.inc, self.noon)                # 19:00 yesterday to 07:00 today
+        self.assertEqual((n["passed"], n["failed"], n["asked"], n["spend"], n["over"]), (["S-1"], ["S-2"], 1, 4.0, True))
+        late = server.night_summary(self.events, self.inc, self.noon + 9 * 3600)  # 21:00: tonight has begun
+        self.assertEqual((late["passed"], late["over"]), ([], False))
+
+
 class SendErrorTest(unittest.TestCase):
     def test_blocked_session_is_explained(self):
         out = '{"error":{"hint":"...","kind":"blocked","message":"t5 is blocked (permission)"}}'

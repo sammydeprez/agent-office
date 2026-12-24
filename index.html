@@ -76,6 +76,9 @@
   .team td { padding: 3px 4px; } .team input[type="text"], .team select { width: 100%; min-width: 70px; font: inherit; background: var(--bg); color: var(--ink);
     border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
   .teamwrap { overflow-x: auto; }
+  .week { width: 100%; border-collapse: collapse; } .week th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 3px 6px 3px 0; }
+  .week td { padding: 4px 6px 4px 0; border-top: 1px solid var(--line); white-space: nowrap; } .week td.spendbar { width: 40%; }
+  .week td.spendbar i { display: block; height: 8px; border-radius: 4px; background: var(--present); min-width: 2px; }
   .setting { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   .setting select { font: inherit; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
   .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
@@ -481,6 +484,24 @@ function renderToday(d) {
       h("div", { class: "kv" }, h("b", {}, "Spend"), h("span", {}, d.cost && d.cost.today != null ? `$${d.cost.today.toFixed(2)} at API prices` : "no data")),
       h("p", { class: "hint" }, "Reports are complete for today. Questions and waiting times are only counted while the office runs.")),
     panel("Waiting on you, today", "Each question and how long it waited for an answer.", t.events.filter(e => e.kind === "asked" || e.kind === "answered").map(line)));
+  const n = d.night, wk = d.week || [], top = Math.max(1, ...wk.map(r => r.spend));
+  const hm = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const night = !n ? [] : [h("section", { class: "panel" }, h("h2", {}, n.over ? "Last night" : "Tonight so far"),
+    h("p", { class: "hint" }, `From ${hm(n.from)} to ${hm(n.to)}. A ticket counts by its last report in that time.`),
+    h("div", { class: "kv" }, h("b", {}, "Ended on a pass"), h("span", {}, n.passed.length ? n.passed.join(", ") : "none")),
+    h("div", { class: "kv" }, h("b", {}, "Ended on a fail or block"), h("span", {}, n.failed.length ? n.failed.join(", ") : "none")),
+    h("div", { class: "kv" }, h("b", {}, "Questions for you"), h("span", {}, String(n.asked))),
+    h("div", { class: "kv" }, h("b", {}, "Spend"), h("span", {}, `$${n.spend.toFixed(2)} at API prices`)))];
+  const week = h("section", { class: "panel" }, h("h2", {}, "Last 7 days"),
+    h("p", { class: "hint" }, "Reports and waiting times are counted from the day the office first ran."),
+    h("table", { class: "week" }, h("thead", {}, h("tr", {}, ...["Day", "Spend", "", "Reports", "Failed", "Waited on you"].map(x => h("th", {}, x)))),
+      h("tbody", {}, ...wk.map(r => h("tr", {},
+        h("td", {}, new Date(r.day * 1000).toLocaleDateString([], { weekday: "short", day: "numeric" })),
+        h("td", {}, "$" + r.spend.toFixed(0)),
+        h("td", { class: "spendbar" }, h("i", { style: `width:${Math.round(100 * r.spend / top)}%` })),
+        h("td", {}, String(r.reports)), h("td", {}, String(r.failed)),
+        h("td", {}, r.waits ? `${r.waits} times, ${span(r.waited)}` : "–"))))));
+  document.getElementById("today-left").append(...night, week);
   document.getElementById("today-right").replaceChildren(
     panel("Timeline", "Newest first: briefs and reports as the agents write them.", t.events.filter(e => e.kind === "report" || e.kind === "brief").map(line)));
 }

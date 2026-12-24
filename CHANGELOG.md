@@ -11,6 +11,7 @@
 - Warnings: a push when the day's spend, a ticket's spend or a plan limit crosses a line you set.
 - The timeline fills in today's reports at start.
 - A short demo GIF in the README.
+- Today view: the last night's result (with an optional morning push) and the last 7 days.
 - The Linux install (systemd user service) is tried on Ubuntu 24.04 in a container.
 - Sending a message to a session that is stopped on a prompt is refused with a clear note.
 

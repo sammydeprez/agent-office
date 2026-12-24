@@ -13,7 +13,9 @@
     "actions": false,
     "spend_day": 0,
     "spend_ticket": 0,
-    "limit_left": 0
+    "limit_left": 0,
+    "night_from": "19:00",
+    "morning_at": ""
   },
   "start": {
     "argv": [
