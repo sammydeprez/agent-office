@@ -25,6 +25,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 import threading
 import time
@@ -725,6 +726,7 @@ class State:
         self.herdr = shutil.which("hc") is not None
         self.targets = set()
         self.working, self.stuck_told = {}, set()
+        self.usage_file, self.cost_sources = None, None      # the demo points these at made-up files
         # One stable token: the page gets it embedded, hook.sh reads it from this file.
         token_file = (state_dir or STATE_DIR) / "agent-office-token"
         try:
@@ -771,7 +773,7 @@ class State:
                 latest = {r["file"]: r for r in t["reports"]}
                 failed += sum(1 for r in latest.values() if r["status"] in ("fail", "blocked"))
         return {"tickets": sum(1 for ws in workspaces for t in ws["tickets"] if t["mtime"] >= midnight), "failed": failed,
-                "open": len(self.questions.listing()["open"]), "cost": read_costs(self.root, now)["today"]}
+                "open": len(self.questions.listing()["open"]), "cost": read_costs(self.root, now, self.cost_sources)["today"]}
 
     def message(self, address, text):
         text = (text or "").strip()
@@ -813,7 +815,7 @@ class State:
             self.targets = {t["address"] for t in agent_terms} if self.herdr else set()
             stuck = self.find_stuck(agent_terms, now)
             self.notifier.tick(now, lambda: self.summary(workspaces, now))
-            cost = read_costs(self.root, now)
+            cost = read_costs(self.root, now, self.cost_sources)
             cost["unassigned"] = ticket_costs(cost.pop("increments", []), workspaces)
             self.cache = {
                 "now": now, "root": str(self.root), "herdrError": herdr_error,
@@ -824,7 +826,7 @@ class State:
                              "status": t.get("status") or "idle"} for t in agent_terms] if self.herdr else [],
                 "agents": build_agents(workspaces, terminals, now, self.hooks),
                 "workspaces": workspaces,
-                "usage": read_usage(now),
+                "usage": read_usage(now, self.usage_file),
                 "cost": cost,
                 "notify": self.notifier.info(),
                 "stuck": stuck,
@@ -1071,9 +1073,66 @@ def uninstall():
           "If you used it: tailscale serve --https=443 off")
 
 
+DEMO_TICKETS = [
+    ("acme/webshop", "SHOP-142", "Faster checkout: one page instead of three",
+     {"builder": "pass · 4c1d9e2", "reviewer": "pass · 4c1d9e2", "verifier": "pass · 4c1d9e2", "ui-expert": "pass · 4c1d9e2"}),
+    ("acme/webshop", "SHOP-139", "Gift cards at checkout",
+     {"builder": "pass · 81aa03f", "reviewer": "fail: rounding error on partial refunds · 81aa03f", "codex-reviewer": "pass · 81aa03f"}),
+    ("acme/api", "API-77", "Rate limit per customer key",
+     {"builder": "pass · e09b771", "cost-checker": "pass · e09b771", "infra-checker": "blocked: staging cluster is down"}),
+    ("globex/portal", "PORT-12", "Dark mode for the dashboard", {"ux-expert": "pass · 77f0c1a", "qa-tester": "pass · 77f0c1a"}),
+]
+
+
+def demo_state():
+    """A State over made-up projects, tickets and sessions in a temporary folder: no Herdr,
+    no notifications, none of your own data. Returns the state and a function that keeps it fresh."""
+    tmp = Path(tempfile.mkdtemp(prefix="agent-office-demo-"))
+    root = tmp / "Work"
+    CONFIG["notify"]["ntfy_url"] = ""
+    for repo, ticket, title, reports in DEMO_TICKETS:
+        folder = root / repo / ".agent-work" / "tickets" / ticket
+        folder.mkdir(parents=True)
+        (folder / "brief.md").write_text(f"# Brief · {title}\n")
+        for stem, status in reports.items():
+            (folder / f"{stem}.md").write_text(f"## Round 1\n\nStatus: {status}\n")
+    (root / "acme" / "api" / ".agent-work" / "board.md").write_text(
+        "# Board\n\n## Blocked\n\n- API-77 waits for the user: approve the new staging cluster\n")
+    state = State(root, data_dir=tmp / "data", state_dir=tmp / "state")
+    state.herdr = False
+    state.usage_file, state.cost_sources = tmp / "usage.json", [tmp / "cost.jsonl"]
+    now = time.time()
+    state.usage_file.write_text(json.dumps({"asOf": now, "rate_limits": {
+        "five_hour": {"used_percentage": 38, "resets_at": now + 3 * 3600},
+        "seven_day": {"used_percentage": 53, "resets_at": now + 3 * 86400}}}))
+    state.cost_sources[0].write_text("".join(
+        json.dumps({"timestamp": now, "session_id": sid, "cwd": str(root / repo), "estimated_cost_usd": usd}) + "\n"
+        for sid, repo, usd in (("d1", "acme/webshop", 9.4), ("d2", "acme/api", 4.15), ("d3", "globex/portal", 2.3))))
+
+    def refresh():
+        shop, api = str(root / "acme" / "webshop"), str(root / "acme" / "api")
+        events = [("demo-shop", "UserPromptSubmit", shop, {})] if "demo-shop" not in state.hooks.sessions else []
+        events += [("demo-shop", "SubagentStart", shop, {"agent_id": a, "agent_type": a}) for a in ("builder", "reviewer", "ui-expert")]
+        if "demo-api" not in state.hooks.sessions:
+            events += [("demo-api", "UserPromptSubmit", api, {}),
+                       ("demo-api", "Notification", api, {"notification_type": "permission_prompt",
+                        "message": "Claude needs your permission to use Bash: kubectl rollout restart deploy/api"})]
+        events.append(("demo-api", "SubagentStart", api, {"agent_id": "verifier", "agent_type": "verifier"}))
+        for sid, name, cwd, more in events:
+            state.hook({"session_id": sid, "hook_event_name": name, "cwd": cwd, **more})
+        for f in (root / "acme").glob("*/.agent-work/tickets/*/*.md"):      # keep these reports "just written"
+            os.utime(f)
+        usage = json.loads(state.usage_file.read_text())
+        usage["asOf"] = time.time()
+        state.usage_file.write_text(json.dumps(usage))
+    refresh()
+    return state, refresh
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("command", nargs="?", choices=("run", "install", "uninstall"), default="run")
+    ap.add_argument("command", nargs="?", choices=("run", "install", "uninstall", "demo"), default="run",
+                    help="demo serves made-up data on port 4478, so you can look around first")
     ap.add_argument("--port", type=int, help="default 4477, or `port` in config.json")
     ap.add_argument("--root", help="folder to scan for .agent-work, default ~/Work or `root` in config.json")
     ap.add_argument("--tailscale", action="store_true",
@@ -1086,13 +1145,22 @@ def main():
         return install(port)
     if args.command == "uninstall":
         return uninstall()
-    state = State(Path(args.root or CONFIG["root"]).expanduser().resolve())
+    refresh = None
+    if args.command == "demo":
+        port, CONFIG["tailscale"] = args.port or 4478, False
+        state, refresh = demo_state()
+    else:
+        state = State(Path(args.root or CONFIG["root"]).expanduser().resolve())
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(state, Tailnet(CONFIG["tailscale"])))
     print(f"Agent office on http://127.0.0.1:{port}  (reading {state.root})", flush=True)
 
     def keep_watching():               # so questions and pushes do not depend on a page being open
+        beats = 0
         while True:
             try:
+                beats += 1
+                if refresh and beats % 12 == 0:
+                    refresh()
                 state.get()
             except Exception as e:     # a bad scan must not end the watch
                 print(f"watch: {e}", file=sys.stderr, flush=True)

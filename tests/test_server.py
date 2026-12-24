@@ -271,6 +271,23 @@ class InstallTest(unittest.TestCase):
         self.assertIn("WantedBy=default.target", unit)
 
 
+class DemoTest(unittest.TestCase):
+    def test_demo_has_everything_to_look_at(self):
+        old = dict(server.CONFIG["notify"])
+        self.addCleanup(lambda: server.CONFIG["notify"].update(old))
+        state, refresh = server.demo_state()
+        refresh()
+        d = state.get()
+        self.assertFalse(d["mode"]["herdr"])
+        self.assertEqual(sum(len(ws["tickets"]) for ws in d["workspaces"]), 4)
+        self.assertEqual([q["kind"] for q in d["questions"]["open"]], ["blocked"])
+        self.assertEqual({w["key"] for w in d["usage"]["windows"]}, {"five", "week"})
+        self.assertAlmostEqual(d["cost"]["today"], 15.85)
+        states = {a["name"]: a["state"] for a in d["agents"]}
+        self.assertEqual((states["Bo"], states["Remy"], states["Vera"], states["Cora"]), ("working", "working", "working", "blocked"))
+        self.assertFalse(d["notify"]["enabled"])
+
+
 class UsageTest(unittest.TestCase):
     def test_only_reported_and_current_windows(self):
         with tempfile.TemporaryDirectory() as tmp:

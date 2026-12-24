@@ -22,6 +22,7 @@ There is no build step and no dependency to install: Python 3.9 or newer, plus `
 ## Start
 
 ```sh
+python3 server.py demo       # look around first: made-up data on http://127.0.0.1:4478
 python3 server.py            # then open http://127.0.0.1:4477
 python3 server.py install    # start at login, add the status line and the hooks
 python3 server.py uninstall  # undo that
