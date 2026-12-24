@@ -66,7 +66,7 @@
   @media (max-width: 1000px) {
     #office-side { display: none; } .ptabs { display: flex; }
     #needs-cols[data-part="0"] #needs-right, #needs-cols[data-part="1"] #needs-left { display: none; }
-    .kanban { grid-template-columns: 1fr; }
+    #board .kanban { grid-template-columns: minmax(0, 1fr); }      /* the id outranks the five-column rule further down */
     .kanban[data-part="0"] .col:not(:nth-child(1)), .kanban[data-part="1"] .col:not(:nth-child(2)), .kanban[data-part="2"] .col:not(:nth-child(3)),
     .kanban[data-part="3"] .col:not(:nth-child(4)), .kanban[data-part="4"] .col:not(:nth-child(5)) { display: none; }
     .kanban .col h3 { display: none; }
