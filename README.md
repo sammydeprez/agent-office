@@ -1,7 +1,8 @@
 # Agent office
 
-A local page that shows what your Claude Code agents are doing, as a small 3D office, and
-lets you answer the ones that wait on you, also from your phone.
+A local page that shows what your coding agents are doing, as a small 3D office, and lets
+you answer the ones that wait on you, also from your phone. It follows Claude Code, Codex
+and Antigravity sessions.
 
 ![The office view: agents at their desks, with who needs you and the latest reports](docs/office.png)
 
@@ -9,8 +10,9 @@ It has two views:
 
 - **Office**: every agent at a desk. You see who is working, who wrote a report, who is on a
   break and who needs you.
-- **Needs you**: the questions that wait on you, with an answer box; failed reports; a box
-  to send a new message to a session; spend per project; the tickets of the last 7 days.
+- **Needs you**: the questions that wait on you, with an answer box; a box to send a new
+  message to a session; failed reports; sessions that work unusually long; spend per project
+  and per ticket; the tickets of the last 7 days. The badge counts only the open questions.
 
 ![The needs-you view: an open question, failed reports, spend and tickets](docs/needs.png)
 
@@ -28,11 +30,16 @@ python3 server.py install    # start at login, add the status line and the hooks
 python3 server.py uninstall  # undo that
 ```
 
-`install` changes three things, and `uninstall` reverts them:
+`install` changes these things, and `uninstall` reverts them:
 
 - `~/.claude/settings.json`: it adds hook entries that run `hook.sh`, and a status line
   that runs `usage-statusline.sh` if you have none. A copy of the file from before the
   first change is kept as `settings.json.before-agent-office`.
+- If Codex is installed, `~/.codex/hooks.json`: hook entries that run the same `hook.sh`.
+  Codex skips them until you start `codex`, type `/hooks` and trust them, and asks again
+  whenever the entries change.
+- If Antigravity (`agy`) is installed, `~/.gemini/config/hooks.json`: one group named
+  `agent-office`.
 - On macOS, a login item `~/Library/LaunchAgents/local.agent-office.plist`. The log is
   `~/Library/Logs/agent-office.log`. On Linux, a systemd user service
   `~/.config/systemd/user/agent-office.service` (log: `journalctl --user -u agent-office`).
@@ -53,8 +60,20 @@ Without Herdr the page still shows sessions, subagents and questions, but it can
 an answer into a terminal: you answer there yourself. Without `.agent-work/` folders the
 ticket panels stay empty.
 
+The three tools do not report the same things:
+
+| | Claude Code | Codex | Antigravity |
+|---|---|---|---|
+| Working and finished | yes | yes | yes |
+| Waiting on a permission | yes | yes | no |
+| Running subagents | yes | yes | no |
+| Session ended | yes | yes | no (an idle session leaves after 30 minutes) |
+
 The plan limits appear only on a Claude subscription, after the first reply of a session.
-The spend figures are what the sessions would cost at API list prices.
+The spend figures cover Claude Code only and are what the sessions would cost at API list
+prices. Spend per ticket is an estimate: a rise in a session's cost goes to the tickets that
+were active in that session's folder at that moment, and the page says how much could not be
+assigned.
 
 ### The `.agent-work/` convention
 
@@ -89,22 +108,27 @@ Copy `config.example.json` to `config.json` and change what you need. Every key 
 | `notify.actions` | `true` to answer a stopped prompt from the push itself. See below. Default off. |
 | `roster` | Your team. Leave it out for the default team of 16. |
 
-A roster entry is `{ "file", "name", "role", "room", "robot", "tool" }`. `file` is both the
-name of the agent's report file and its Claude Code agent type, so a subagent of type
-`reviewer` lights up the entry with `"file": "reviewer"`. An entry with `"tool": "codex"` or
-`"tool": "antigravity"` stands for every session of that tool (by default the second
-reviewer stands for Codex); without one, Codex sessions count for the lead and Antigravity
-visits as a guest. Antigravity reports less than the others: no permission prompts and no
-session end, so its sessions only show working or finished. `room` is one of `Lead`, `Workshop`,
-`Review room`, `Checks`, `Studio`, `Back office`. The office has 18 desks; anyone beyond
-that stays in the break area. A subagent whose type is not on the roster visits as a guest.
+A roster entry is `{ "file", "name", "role", "room", "robot", "tool" }`:
+
+- `file` is both the name of the agent's report file and its Claude Code agent type, so a
+  subagent of type `reviewer` lights up the entry with `"file": "reviewer"`.
+- `room` is one of `Lead`, `Workshop`, `Review room`, `Checks`, `Studio`, `Back office`. The
+  office has 18 desks; anyone beyond that stays in the break area.
+- `robot` draws the agent as a robot.
+- `tool` set to `"codex"` or `"antigravity"` makes the entry stand for every session of that
+  tool. In the default team the second reviewer stands for Codex. Without such an entry,
+  Codex sessions count for the lead and Antigravity visits as a guest.
+
+A subagent whose type is not on the roster visits as a guest.
 
 ## Phone
 
 **Notifications.** Pick a long random topic name, set `notify.ntfy_url` to
 `https://ntfy.sh/<that name>`, install the ntfy app and subscribe to the same topic. A push
-is sent when a new question opens. Anyone who knows the topic name can read the pushes,
-which is why the default text says nothing about your work.
+is sent when a new question opens and when a session works longer than
+`notify.stuck_minutes` on one turn; `notify.digest_at` adds one summary a day. The server
+watches on its own, so no page has to be open. Anyone who knows the topic name can read
+the pushes, which is why the default text says nothing about your work.
 
 **Answering from the push.** With `notify.actions` and `notify.link` set, the push for a
 stopped prompt shows the last lines of that prompt and two buttons, "Press 1" and "Press
@@ -124,15 +148,14 @@ put a page that can type into your terminals on the public internet.
 - The server binds to `127.0.0.1`. Every request must come from the computer itself or,
   in Tailscale mode, from the owner through `tailscale serve`.
 - Anything that acts (answer, message, hook event) also needs a token that only the page
-  and `hook.sh` have (`~/.claude/state/agent-office-token`).
+  and `hook.sh` have (`~/.claude/state/agent-office-token`). The one exception, and only
+  with `notify.actions` on, is a notification button: it carries a secret for its own
+  question and can only press a key from the fixed list there.
+- `hook.sh` only forwards events. It never blocks a session or changes what a tool does.
 - An answer goes to the terminal that asked. A message goes only to one of your own agent
   sessions. For a permission prompt the page sends single keys from a fixed list.
 - `data/questions.jsonl` keeps the last 500 questions with the text that was on screen.
   It can hold anything your terminal showed; it is not in git.
-
-## Licence
-
-MIT, see `LICENSE`. `vendor/three.module.min.js` is three.js, also MIT, copyright the three.js authors.
 
 ## Tests
 
@@ -141,3 +164,7 @@ python3 -m unittest discover tests
 ```
 
 They run in temporary folders and never touch Herdr, your settings or your data.
+
+## Licence
+
+MIT, see `LICENSE`. `vendor/three.module.min.js` is three.js, also MIT, copyright the three.js authors.
