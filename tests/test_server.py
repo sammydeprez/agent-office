@@ -1,3 +1,4 @@
+import os
 """Run with: python3 -m unittest discover tests
 
 Nothing here touches real data: every test works in a temporary folder, with Herdr and
@@ -285,6 +286,30 @@ class TimelineTest(unittest.TestCase):
                              [("report", "pass", None), ("asked", None, None), ("answered", None, 120)])
             today = server.Timeline(Path(tmp) / "t.jsonl").today(now + 121)      # read back from disk
             self.assertEqual(today["waited"], {"count": 1, "total": 120, "longest": 120})
+
+
+class CodexTest(unittest.TestCase):
+    def test_tokens_per_project_and_plan_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base, now = Path(tmp), time.time()
+
+            def log(name, cwd, total, used):
+                lines = [{"type": "session_meta", "payload": {"cwd": cwd, "base_instructions": {"text": "secret"}}},
+                         {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": 5}}}},
+                         {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": total}},
+                          "rate_limits": {"primary": {"used_percent": used, "window_minutes": 300, "resets_at": now + 600},
+                                          "secondary": {"used_percent": 40.0, "window_minutes": 10080, "resets_at": now - 5}}}}]
+                (base / "2026").mkdir(exist_ok=True)
+                (base / "2026" / name).write_text("".join(json.dumps(l) + "\n" for l in lines))
+
+            log("a.jsonl", "/w/acme/shop/src", 1000, 10.0)
+            log("b.jsonl", "/w/acme/shop", 500, 25.0)
+            os.utime(base / "2026" / "a.jsonl", (now - 3 * 86400, now - 3 * 86400))
+            out = server.read_codex(Path("/w"), now, base)
+            self.assertEqual(out["byProject"], [{"project": "acme/shop", "today": 500, "week": 1500, "sessions": 2}])
+            self.assertEqual([(w["label"], w["usedPct"]) for w in out["windows"]], [("5 hours", 25.0)])   # newest; past reset dropped
+            self.assertNotIn("secret", json.dumps(out))
+            self.assertIsNone(server.read_codex(Path("/w"), now, base / "none"))
 
 
 class StuckTest(unittest.TestCase):

@@ -357,6 +357,79 @@ def read_costs(root: Path, now, sources=None):
             "note": "What the sessions would cost at API list prices; on a subscription you do not pay this."}
 
 
+CODEX_SESSIONS = Path.home() / ".codex" / "sessions"
+_codex_cache = {}
+
+
+def codex_session(path):
+    """Folder, total tokens and plan limits of one Codex session log. Reads the first line and
+    the end of the file only; nothing of the conversation is kept."""
+    st = path.stat()
+    key = (str(path), st.st_mtime, st.st_size)
+    if key not in _codex_cache:
+        cwd, tokens, limits = None, 0, None
+        with path.open("rb") as fh:
+            try:
+                cwd = (json.loads(fh.readline()).get("payload") or {}).get("cwd")
+            except ValueError:
+                pass
+            fh.seek(max(0, st.st_size - 400_000))
+            for line in reversed(fh.read().decode(errors="replace").splitlines()):
+                if '"token_count"' not in line:
+                    continue
+                try:
+                    payload = json.loads(line).get("payload") or {}
+                except ValueError:
+                    continue
+                tokens = ((payload.get("info") or {}).get("total_token_usage") or {}).get("total_tokens") or 0
+                limits = payload.get("rate_limits")
+                break
+        if len(_codex_cache) > 2000:
+            _codex_cache.clear()
+        _codex_cache[key] = {"cwd": cwd, "tokens": tokens, "limits": limits, "mtime": st.st_mtime}
+    return _codex_cache[key]
+
+
+def read_codex(root: Path, now, sessions_dir=None):
+    """Codex's own figures: plan limits from its newest session, and tokens per project over
+    the sessions of the last 7 days. A session counts for the day it last wrote."""
+    base = sessions_dir or CODEX_SESSIONS
+    midnight = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+    found = []
+    try:
+        for path in base.rglob("*.jsonl"):
+            try:
+                if path.stat().st_mtime >= now - 7 * 86400:
+                    found.append(codex_session(path))
+            except OSError:
+                continue
+    except OSError:
+        pass
+    if not found:
+        return None
+    projects = {}
+    for s in found:
+        where = s["cwd"] or ""
+        where = where[len(str(root)) + 1:] if where.startswith(str(root) + "/") else Path(where).name
+        row = projects.setdefault("/".join(where.split("/")[:2]) or "(other)", {"today": 0, "week": 0, "sessions": 0})
+        row["week"] += s["tokens"]
+        row["sessions"] += 1
+        if s["mtime"] >= midnight:
+            row["today"] += s["tokens"]
+    newest = max((s for s in found if s["limits"]), key=lambda s: s["mtime"], default=None)
+    windows = []
+    for key in ("primary", "secondary"):
+        w = ((newest or {}).get("limits") or {}).get(key) or {}
+        if w.get("used_percent") is None or (w.get("resets_at") and w["resets_at"] < now):
+            continue
+        minutes = w.get("window_minutes") or 0
+        label = "week" if minutes >= 7 * 1440 else f"{round(minutes / 1440)} days" if minutes >= 2880 else f"{round(minutes / 60)} hours"
+        windows.append({"label": label, "usedPct": w["used_percent"], "resetsAt": w.get("resets_at")})
+    return {"windows": windows, "asOf": newest["mtime"] if newest else None,
+            "today": sum(r["today"] for r in projects.values()), "week": sum(r["week"] for r in projects.values()),
+            "byProject": sorted(({"project": k, **v} for k, v in projects.items()), key=lambda r: -r["week"])[:8]}
+
+
 def slug(text):
     return re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-")
 
@@ -888,6 +961,7 @@ class State:
         self.working, self.stuck_told = {}, set()
         self.timeline = Timeline((data_dir or HERE / "data") / "timeline.jsonl")
         self.usage_file, self.cost_sources = None, None      # the demo points these at made-up files
+        self.codex_dir = CODEX_SESSIONS if state_dir is None else state_dir / "codex-sessions"
         # One stable token: the page gets it embedded, hook.sh reads it from this file.
         token_file = (state_dir or STATE_DIR) / "agent-office-token"
         try:
@@ -1010,6 +1084,7 @@ class State:
                 "workspaces": workspaces,
                 "usage": read_usage(now, self.usage_file),
                 "cost": cost,
+                "codex": read_codex(self.root, now, self.codex_dir),
                 "notify": self.notifier.info(),
                 "stuck": stuck,
                 "today": self.timeline.today(now),
