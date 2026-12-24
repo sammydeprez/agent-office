@@ -57,7 +57,9 @@ DEFAULT_ROSTER = [
 ]
 ROSTER, BY_STEM, BY_NAME = [], {}, {}
 CONFIG = {"root": "~/Work", "port": 4477, "tailscale": False,
-          "notify": {"ntfy_url": "", "detail": False, "link": ""}, "roster": None}
+          "notify": {"ntfy_url": "", "detail": False, "link": "", "group_seconds": 20, "quiet": [],
+                     "stuck_minutes": 60, "digest_at": ""},
+          "roster": None}
 
 
 def load_config(path=None):
@@ -382,11 +384,21 @@ class Hooks:
                  "agentType": s["agent"]} for sid, s in self.sessions.items()]
 
 
+def clock_minutes(text):
+    """'18:30' -> 1110, or None when it is not a time."""
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(text or "").strip())
+    return int(m.group(1)) * 60 + int(m.group(2)) if m and int(m.group(1)) < 24 and int(m.group(2)) < 60 else None
+
+
 class Notifier:
-    """Push to a phone through ntfy when a question opens. Off unless notify.ntfy_url is set."""
+    """Pushes to a phone through ntfy. Off unless notify.ntfy_url is set.
+
+    Messages are queued and sent together: several that arrive within notify.group_seconds
+    become one push, and nothing is sent during the notify.quiet hours (it goes out after).
+    By default a push says nothing about your work, because it leaves this machine."""
 
     def __init__(self):
-        self.last = 0.0
+        self.pending, self.first, self.digest_day = [], 0.0, None
 
     def info(self):
         url = CONFIG["notify"].get("ntfy_url") or ""
@@ -394,9 +406,8 @@ class Notifier:
 
     def send(self, title, body, force=False):
         url = CONFIG["notify"].get("ntfy_url")
-        if not url or (not force and time.time() - self.last < 20):
-            return False, "Notifications are off." if not url else "Too soon after the last one."
-        self.last = time.time()
+        if not url:
+            return False, "Notifications are off."
         headers = {"Title": title, "Tags": "bell"}
         if CONFIG["notify"].get("link"):
             headers["Click"] = CONFIG["notify"]["link"].rstrip("/") + "/#needs"
@@ -407,16 +418,47 @@ class Notifier:
         except (OSError, ValueError) as e:
             return False, f"ntfy did not accept it: {e}"
 
-    def question(self, item, open_count):
-        # By default the push says nothing about your work: it leaves this machine.
-        if CONFIG["notify"].get("detail"):
-            what = "stopped on a prompt" if item["kind"] == "blocked" else "is waiting for your reply"
-            body = f"{item['name']} {what}."
-        else:
-            body = "An agent is waiting for you."
-        if open_count > 1:
-            body += f" {open_count} open questions."
+    def deliver(self, body):
         threading.Thread(target=self.send, args=("Agent office", body), daemon=True).start()
+
+    def quiet(self, now):
+        hours = CONFIG["notify"].get("quiet") or []
+        start, end = (clock_minutes(hours[0]), clock_minutes(hours[1])) if len(hours) == 2 else (None, None)
+        if start is None or end is None or start == end:
+            return False
+        t = time.localtime(now)
+        minute = t.tm_hour * 60 + t.tm_min
+        return start <= minute < end if start < end else (minute >= start or minute < end)
+
+    def queue(self, generic, detailed, now=None):
+        if not CONFIG["notify"].get("ntfy_url"):
+            return
+        if not self.pending:
+            self.first = now or time.time()
+        self.pending.append(detailed if CONFIG["notify"].get("detail") else generic)
+
+    def question(self, item, open_count):
+        what = "stopped on a prompt" if item["kind"] == "blocked" else "is waiting for your reply"
+        self.queue("An agent is waiting for you.", f"{item['name']} {what}.")
+
+    def tick(self, now, summary):
+        """Called every few seconds. `summary` returns the day's figures for the digest."""
+        wait = float(CONFIG["notify"].get("group_seconds", 20))
+        if self.pending and now - self.first >= wait and not self.quiet(now):
+            items, self.pending = self.pending, []
+            counts = {}
+            for text in items:
+                counts[text] = counts.get(text, 0) + 1
+            self.deliver(" ".join(t if n == 1 else f"{t} (x{n})" for t, n in counts.items()))
+        at = clock_minutes(CONFIG["notify"].get("digest_at"))
+        t = time.localtime(now)
+        day, minute = time.strftime("%Y-%m-%d", t), t.tm_hour * 60 + t.tm_min
+        if at is not None and at <= minute < at + 10 and self.digest_day != day and CONFIG["notify"].get("ntfy_url"):
+            self.digest_day = day
+            d = summary()
+            cost = f", ${d['cost']:.0f} at API prices" if d.get("cost") is not None else ""
+            self.deliver(f"Today: {d['tickets']} tickets touched, {d['failed']} reports failed or blocked, "
+                         f"{d['open']} open questions{cost}.")
 
 
 def build_agents(workspaces, terminals, now, hooks=None):
@@ -623,6 +665,7 @@ class State:
         self.questions, self.hooks, self.notifier = Questions((data_dir or HERE / "data") / "questions.jsonl"), Hooks(), Notifier()
         self.herdr = shutil.which("hc") is not None
         self.targets = set()
+        self.working, self.stuck_told = {}, set()
         # One stable token: the page gets it embedded, hook.sh reads it from this file.
         token_file = (state_dir or STATE_DIR) / "agent-office-token"
         try:
@@ -639,6 +682,37 @@ class State:
         with self.lock:
             self.hooks.event(event, time.time())
             self.cache = None
+
+    def find_stuck(self, terms, now):
+        """Sessions that have been working on one turn for longer than notify.stuck_minutes."""
+        limit = float(CONFIG["notify"].get("stuck_minutes") or 0) * 60
+        out, seen = [], set()
+        for t in terms:
+            if t.get("status") != "working":
+                continue
+            key = (t["address"], t.get("turn"))
+            seen.add(key)
+            since = self.working.setdefault(key, now)
+            if limit and now - since >= limit:
+                name, minutes = t.get("name") or t.get("where") or t["address"], int((now - since) / 60)
+                out.append({"name": name, "address": t["address"], "minutes": minutes})
+                if key not in self.stuck_told:
+                    self.stuck_told.add(key)
+                    self.notifier.queue(f"An agent has been working for {minutes} minutes without finishing.",
+                                        f"{name} has been working for {minutes} minutes without finishing.", now)
+        self.working = {k: v for k, v in self.working.items() if k in seen}
+        self.stuck_told &= seen
+        return out
+
+    def summary(self, workspaces, now):
+        midnight = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+        failed = 0
+        for ws in workspaces:
+            for t in ws["tickets"]:
+                latest = {r["file"]: r for r in t["reports"]}
+                failed += sum(1 for r in latest.values() if r["status"] in ("fail", "blocked"))
+        return {"tickets": sum(1 for ws in workspaces for t in ws["tickets"] if t["mtime"] >= midnight), "failed": failed,
+                "open": len(self.questions.listing()["open"]), "cost": read_costs(self.root, now)["today"]}
 
     def message(self, address, text):
         text = (text or "").strip()
@@ -672,6 +746,8 @@ class State:
                 self.questions.sync(terminals, now, self.notifier.question)
             agent_terms = [t for t in terminals or [] if t.get("agent") not in SHELLS]
             self.targets = {t["address"] for t in agent_terms} if self.herdr else set()
+            stuck = self.find_stuck(agent_terms, now)
+            self.notifier.tick(now, lambda: self.summary(workspaces, now))
             self.cache = {
                 "now": now, "root": str(self.root), "herdrError": herdr_error,
                 "recentSeconds": RECENT_SECONDS,
@@ -684,6 +760,7 @@ class State:
                 "usage": read_usage(now),
                 "cost": read_costs(self.root, now),
                 "notify": self.notifier.info(),
+                "stuck": stuck,
                 "questions": self.questions.listing(),
                 "canFocus": shutil.which("herdr-app") is not None,
             }
@@ -909,6 +986,15 @@ def main():
     state = State(Path(args.root or CONFIG["root"]).expanduser().resolve())
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(state, Tailnet(CONFIG["tailscale"])))
     print(f"Agent office on http://127.0.0.1:{port}  (reading {state.root})", flush=True)
+
+    def keep_watching():               # so questions and pushes do not depend on a page being open
+        while True:
+            try:
+                state.get()
+            except Exception as e:     # a bad scan must not end the watch
+                print(f"watch: {e}", file=sys.stderr, flush=True)
+            time.sleep(5)
+    threading.Thread(target=keep_watching, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -128,6 +128,75 @@ class QuestionsTest(unittest.TestCase):
         self.assertEqual(again.listing()["open"][0]["screen"], "shall I push?")
 
 
+class NotifierTest(unittest.TestCase):
+    def setUp(self):
+        self.old = dict(server.CONFIG["notify"])
+        server.CONFIG["notify"].update(ntfy_url="https://ntfy.invalid/x", group_seconds=20, quiet=[], digest_at="", detail=False)
+        self.n = server.Notifier()
+        self.sent = []
+        self.n.deliver = self.sent.append
+        self.addCleanup(lambda: (server.CONFIG["notify"].clear(), server.CONFIG["notify"].update(self.old)))
+
+    def at(self, hhmm):
+        h, m = map(int, hhmm.split(":"))
+        return time.mktime(time.localtime()[:3] + (h, m, 0, 0, 0, -1))
+
+    def test_groups_what_arrives_close_together(self):
+        t = self.at("12:00")
+        self.n.queue("An agent is waiting for you.", "x", t)
+        self.n.queue("An agent is waiting for you.", "y", t + 5)
+        self.n.tick(t + 10, dict)
+        self.assertEqual(self.sent, [])
+        self.n.tick(t + 21, dict)
+        self.assertEqual(self.sent, ["An agent is waiting for you. (x2)"])
+        self.n.tick(t + 60, dict)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_quiet_hours_hold_the_push_over_midnight(self):
+        server.CONFIG["notify"]["quiet"] = ["22:00", "07:00"]
+        self.assertTrue(self.n.quiet(self.at("23:30")))
+        self.assertTrue(self.n.quiet(self.at("06:59")))
+        self.assertFalse(self.n.quiet(self.at("07:00")))
+        self.n.queue("g", "d", self.at("05:00"))
+        self.n.tick(self.at("06:00"), dict)
+        self.assertEqual(self.sent, [])
+        self.n.tick(self.at("07:01"), dict)
+        self.assertEqual(self.sent, ["g"])
+
+    def test_detail_and_off(self):
+        server.CONFIG["notify"]["detail"] = True
+        self.n.question({"name": "shop", "kind": "blocked"}, 1)
+        self.assertEqual(self.n.pending, ["shop stopped on a prompt."])
+        server.CONFIG["notify"]["ntfy_url"] = ""
+        self.n.queue("g", "d")
+        self.assertEqual(len(self.n.pending), 1)
+
+    def test_digest_once_a_day(self):
+        server.CONFIG["notify"]["digest_at"] = "18:00"
+        figures = lambda: {"tickets": 3, "failed": 1, "open": 2, "cost": 12.4}
+        self.n.tick(self.at("17:59"), figures)
+        self.assertEqual(self.sent, [])
+        self.n.tick(self.at("18:00"), figures)
+        self.n.tick(self.at("18:05"), figures)
+        self.assertEqual(self.sent, ["Today: 3 tickets touched, 1 reports failed or blocked, 2 open questions, $12 at API prices."])
+
+
+class StuckTest(unittest.TestCase):
+    def test_long_turn_is_reported_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = server.State(Path(tmp), data_dir=Path(tmp) / "d", state_dir=Path(tmp) / "s")
+            told = []
+            state.notifier.queue = lambda g, d, now=None: told.append(d)
+            term = [{"address": "t1", "status": "working", "turn": 3, "where": "shop"}]
+            self.assertEqual(state.find_stuck(term, 0), [])
+            self.assertEqual(state.find_stuck(term, 59 * 60), [])
+            self.assertEqual(state.find_stuck(term, 61 * 60)[0]["minutes"], 61)
+            state.find_stuck(term, 70 * 60)
+            self.assertEqual(told, ["shop has been working for 61 minutes without finishing."])
+            term[0]["turn"] = 4                                  # a new turn starts the clock again
+            self.assertEqual(state.find_stuck(term, 71 * 60), [])
+
+
 class CostTest(unittest.TestCase):
     def test_sums_per_project_today_and_week(self):
         with tempfile.TemporaryDirectory() as tmp:

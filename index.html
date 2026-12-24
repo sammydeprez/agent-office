@@ -398,9 +398,15 @@ function renderNeeds(d) {
   const board = [];
   for (const ws of d.workspaces) for (const n of ws.needs)
     board.push(item("board", n.text, `${where(ws)} · board section "${n.section}"`));
+  const look = (d.stuck || []).map(x => item("board", `${x.name} has been working for ${x.minutes} min on one turn`, `terminal ${x.address}`));
+  for (const ws of d.workspaces) for (const t of ws.tickets) {
+    const round = Math.max(0, ...t.reports.map(r => r.round || 0));
+    if (round >= 4 && d.now - t.mtime < 86400) look.push(item("board", `${t.id} is on round ${round}`, `${where(ws)} · ${ago(t.mtime, d.now)}`));
+  }
   renderCompose(d); renderSide(d);
   rest.replaceChildren(
     panel("Reports that failed or are blocked", "From the Status line in each agent's report, tickets of the last 7 days.", failed),
+    ...(look.length ? [panel("Worth a look", "Sessions that work unusually long on one turn, and tickets with four or more rounds in the last day.", look)] : []),
     panel("Question log", "The last 40 questions and how each was answered. Green means answered from this page.", history),
     panel("From the boards", "Board lines that mention waiting on you, a hold or ready to merge. A text match, so check the board itself. Not counted in the badge.", board));
 

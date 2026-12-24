@@ -78,6 +78,10 @@ Copy `config.example.json` to `config.json` and change what you need. Every key 
 | `notify.ntfy_url` | An [ntfy](https://ntfy.sh) topic address. Empty means no notifications. |
 | `notify.detail` | `true` to name the session in the push. Default: a generic text. |
 | `notify.link` | Address of the page, so a tap on the push opens it. |
+| `notify.group_seconds` | Pushes that arrive within this time become one. Default 20. |
+| `notify.quiet` | Hours without pushes, for example `["22:00", "07:00"]`. Held pushes go out after. |
+| `notify.stuck_minutes` | Push when a session works this long on one turn. Default 60, 0 turns it off. |
+| `notify.digest_at` | A time such as `"18:00"` for one daily summary push. Empty means none. |
 | `roster` | Your team. Leave it out for the default team of 16. |
 
 A roster entry is `{ "file", "name", "role", "room", "robot" }`. `file` is both the name of
