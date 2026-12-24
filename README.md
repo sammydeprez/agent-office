@@ -84,10 +84,14 @@ The three tools do not report the same things:
 | Session ended | yes | yes | no (an idle session leaves after 30 minutes) |
 
 The plan limits appear only on a Claude subscription, after the first reply of a session.
-The spend figures cover Claude Code only and are what the sessions would cost at API list
-prices. Spend per ticket is an estimate: a rise in a session's cost goes to the tickets that
-were active in that session's folder at that moment, and the page says how much could not be
-assigned.
+The spend figures in money cover Claude Code only and are what the sessions would cost at
+API list prices. A session in a folder named after a ticket (a worktree such as
+`shop-SHOP-142`) counts for that ticket. For the rest, spend per ticket is an estimate: a
+rise in a session's cost goes to the tickets that were active in that session's folder at
+that moment, and the page says how much belongs to no ticket.
+
+For Codex the page shows what Codex itself records in `~/.codex/sessions`: its plan limits
+and the tokens per project. Only the folder and the counters are read, not the conversation.
 
 ### The `.agent-work/` convention
 
@@ -190,6 +194,9 @@ from the main computer only.
   It can hold anything your terminal showed; it is not in git.
 
 ## Tests
+
+They run on every push (see `.github/workflows/tests.yml`). Changes per version are in
+[CHANGELOG.md](CHANGELOG.md).
 
 ```sh
 python3 -m unittest discover tests

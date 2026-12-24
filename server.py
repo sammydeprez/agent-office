@@ -1435,6 +1435,7 @@ def install(port):
 
 def uninstall():
     hook, status = str(HERE / "hook.sh"), str(HERE / "usage-statusline.sh")
+    REMOTE_FILE.unlink(missing_ok=True)
 
     def change(data):
         if (data.get("statusLine") or {}).get("command") == status:
