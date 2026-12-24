@@ -3,12 +3,18 @@
 A local page that shows what your Claude Code agents are doing, as a small 3D office, and
 lets you answer the ones that wait on you, also from your phone.
 
+![The office view: agents at their desks, with who needs you and the latest reports](docs/office.png)
+
 It has two views:
 
 - **Office**: every agent at a desk. You see who is working, who wrote a report, who is on a
   break and who needs you.
 - **Needs you**: the questions that wait on you, with an answer box; failed reports; a box
   to send a new message to a session; spend per project; the tickets of the last 7 days.
+
+![The needs-you view: an open question, failed reports, spend and tickets](docs/needs.png)
+
+The screenshots show made-up projects.
 
 There is no build step and no dependency to install: Python 3.9 or newer, plus `jq` and
 `curl` for the two small shell scripts. Three.js is included in `vendor/`.

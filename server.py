@@ -294,8 +294,9 @@ def read_costs(root: Path, now):
     sessions = {}
     try:
         with path.open("rb") as fh:
-            fh.seek(max(0, path.stat().st_size - 6_000_000))
-            lines = fh.read().decode(errors="replace").splitlines()[1:]
+            start = max(0, path.stat().st_size - 6_000_000)
+            fh.seek(start)
+            lines = fh.read().decode(errors="replace").splitlines()[1 if start else 0:]   # a cut-off first line is dropped
     except OSError:
         lines = []
     for line in lines:
