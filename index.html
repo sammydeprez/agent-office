@@ -59,7 +59,20 @@
   .officerow { display: flex; gap: 12px; align-items: stretch; } .officerow .stage { flex: 1; min-width: 0; }
   #office-side { width: 420px; flex: none; height: calc(100vh - 92px); min-height: 460px; overflow: auto; }
   #office-side .panel:first-child { margin-top: 0; }
-  @media (max-width: 900px) { .officerow { flex-direction: column; } #office-side { width: auto; height: auto; min-height: 0; } }
+  /* on a phone nothing is stacked: the parts of a page become tabs, and questions stay in their own tab */
+  .ptabs { display: none; gap: 6px; margin: 0 0 12px; overflow-x: auto; }
+  .ptabs button { font: inherit; font-size: 14px; white-space: nowrap; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 7px 14px; cursor: pointer; }
+  .ptabs button[aria-selected="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); font-weight: 700; } .ptabs button small { opacity: .7; margin-left: 5px; }
+  @media (max-width: 1000px) {
+    #office-side { display: none; } .ptabs { display: flex; }
+    #needs-cols[data-part="0"] #needs-right, #needs-cols[data-part="1"] #needs-left { display: none; }
+    .kanban { grid-template-columns: 1fr; }
+    .kanban[data-part="0"] .col:not(:nth-child(1)), .kanban[data-part="1"] .col:not(:nth-child(2)), .kanban[data-part="2"] .col:not(:nth-child(3)),
+    .kanban[data-part="3"] .col:not(:nth-child(4)), .kanban[data-part="4"] .col:not(:nth-child(5)) { display: none; }
+    .kanban .col h3 { display: none; }
+    .ptabs button, .fchip { flex: none; } #board .fchips { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; } #board .fchip { white-space: nowrap; flex: none; }
+    .tabs { overflow-x: auto; max-width: 100%; } .tabs button { white-space: nowrap; flex: none; }
+  }
   .stage { position: relative; height: calc(100vh - 92px); min-height: 460px; border-radius: 18px; overflow: hidden;
     background: var(--stage, radial-gradient(ellipse at 50% 55%, #33307a 0%, #26245c 55%, #1d1c48 100%)); border: 1px solid var(--line); }
   /* themes: chosen in Settings, kept in this browser */
@@ -125,7 +138,6 @@
   .kcard small { display: block; color: var(--muted); font-size: 11.5px; margin-top: 2px; }
   .hooklog { max-height: 420px; overflow: auto; } .hooklog table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   .hooklog td, .hooklog th { text-align: left; padding: 3px 8px 3px 0; border-top: 1px solid var(--line); white-space: nowrap; } .hooklog th { color: var(--muted); font-weight: 600; border-top: 0; }
-  @media (max-width: 900px) { .kanban { grid-template-columns: 1fr; } }
   .hud, .stage .legend { z-index: 3; }      /* above the room, also where a theme draws scenery behind them */
   .hud { position: absolute; width: 250px; max-height: 42%; overflow: hidden; background: var(--hud, rgba(18,18,42,.72)); border: 1px solid var(--line);
     border-radius: 12px; padding: 10px 12px; font-size: 12px; backdrop-filter: blur(6px); }
@@ -264,7 +276,8 @@
     <details class="panel" id="board-list"><summary><b>Every report per ticket</b> <span class="hint">one chip per report, per repo</span></summary><div id="board-tickets"></div></details></div>
   <div id="view-today" role="tabpanel" aria-labelledby="tab-today" hidden><div class="cols"><div id="today-left"></div><div id="today-right"></div></div><div id="today-spend"></div></div>
   <div id="view-needs" role="tabpanel" aria-labelledby="tab-needs" hidden>
-    <div class="cols"><div id="needs-left"></div><div id="needs-right"></div></div>
+    <div class="ptabs" id="needs-parts" role="tablist" aria-label="Part of this page"></div>
+    <div class="cols" id="needs-cols" data-part="0"><div id="needs-left"></div><div id="needs-right"></div></div>
   </div>
 </main>
 <script type="module">
@@ -460,8 +473,14 @@ let qHost = null, composeHost = null, sideHost = null, startHost = null;
 // The question cards exist once. They sit in the Needs you tab, or beside the room when the
 // answer panel is switched on and the Office tab is showing.
 const qWrap = h("div", {});
+const narrow = matchMedia("(max-width: 1000px)");
+narrow.addEventListener("change", () => placeQuestions());
+// a row of tabs for the parts of a page; only shown on a narrow screen
+function partTabs(bar, labels, current, pick) {
+  bar.replaceChildren(...labels.map((label, i) => { const b = h("button", { role: "tab", "aria-selected": String(i === current) }, ...[].concat(label)); b.onclick = () => pick(i); return b; }));
+}
 function placeQuestions() {
-  const side = document.getElementById("office-side"), on = prefs.get("side", "off") === "on", inOffice = !document.getElementById("view-office").hidden;
+  const side = document.getElementById("office-side"), on = prefs.get("side", "off") === "on" && !narrow.matches, inOffice = !document.getElementById("view-office").hidden;
   side.hidden = !on;
   if (on && inOffice) { if (qWrap.parentNode !== side) side.append(qWrap); }
   else { const left = document.getElementById("needs-left"); if (qWrap.parentNode !== left) left.prepend(qWrap); }
@@ -620,7 +639,7 @@ function renderToday(d) {
 
 /* A ticket's brief and reports, to read. Shown as plain text: they come from files. */
 /* ---------- board: every session on one line, and the tickets in columns by where they stand ---------- */
-let boardSig = "", boardFilter = "";
+let boardSig = "", boardFilter = "", boardPart = -1;
 const REPO_COLORS = ["#4f9cf0", "#f2a03d", "#b67ae6", "#35c486", "#ef6f9b", "#e2c84a", "#4fc9d6", "#f0564a", "#9aa7ff", "#a6d15c"];
 // a filter is a folder: a repo's own, or a session's working folder (which may hold several repos)
 const inFilter = ws => !boardFilter || ws.path === boardFilter || ws.path.startsWith(boardFilter + "/") || boardFilter.startsWith(ws.path + "/");
@@ -648,7 +667,8 @@ function renderBoard(d) {
     const k = !last ? (moving ? 0 : 4) : last.status === "pass" ? 3 : last.status === "fail" || last.status === "blocked" ? 2 : moving ? 1 : 4;
     cols[k][2].push({ ws, t, last });
   }
-  const sig = JSON.stringify([boardFilter, rows.map(r => r.el.textContent), cols.map(c => c[2].map(x => [x.t.id, x.t.mtime, x.last && x.last.status]))]);
+  if (boardPart < 0) boardPart = cols[2][2].length ? 2 : 1;      // a phone opens on what failed, else on what is in progress
+  const sig = JSON.stringify([boardFilter, boardPart, rows.map(r => r.el.textContent), cols.map(c => c[2].map(x => [x.t.id, x.t.mtime, x.last && x.last.status]))]);
   if (sig === boardSig) return;      // nothing moved: keep the page still
   boardSig = sig;
   const chip = (label, path, n, c) => h("button", { class: "fchip", "aria-pressed": String(boardFilter === path), onclick: () => setBoardFilter(path) },
@@ -664,7 +684,10 @@ function renderBoard(d) {
       rows.length ? h("div", { class: "lines" }, ...rows.map(r => r.el)) : h("div", { class: "empty" }, d.terminals && d.terminals.length ? "No agent sessions." : "No sessions known. With Herdr this lists its agent terminals.")),
     h("section", { class: "panel" }, h("h2", {}, "Tickets, last 7 days"),
       h("p", { class: "hint" }, "Sorted by each ticket's newest report. A ticket with no Status line in that report counts as in progress for a day, then as quiet. Click a card for its brief and reports."),
-      chips, h("div", { class: "kanban" }, ...cols.map(([title, , list]) => h("div", { class: "col" }, h("h3", {}, title, h("i", {}, String(list.length))),
+      (() => { const bar = h("div", { class: "ptabs", role: "tablist", "aria-label": "Column" });
+        partTabs(bar, cols.map(([title, , list]) => [title, h("small", {}, String(list.length))]), boardPart, i => { boardPart = i; boardSig = ""; renderBoard(lastData);
+      const on = document.querySelector('#board .ptabs [aria-selected="true"]'); if (on) on.scrollIntoView({ block: "nearest", inline: "center" }); }); return bar; })(),
+      chips, h("div", { class: "kanban", "data-part": String(boardPart) }, ...cols.map(([title, , list]) => h("div", { class: "col" }, h("h3", {}, title, h("i", {}, String(list.length))),
         ...list.sort((a, b) => b.t.mtime - a.t.mtime).slice(0, 30).map(x => card(x)))))));
 }
 /* ---------- the raw hook events, for when something does not show up ---------- */
@@ -745,6 +768,10 @@ function renderNeeds(d) {
     panel("Question log", "The last 40 questions and how each was answered. Green means answered from this page.", history),
     panel("From the boards", "Board lines that mention waiting on you, a hold or ready to merge. A text match, so check the board itself. Not counted in the badge.", board));
 
+  const cols = document.getElementById("needs-cols"), nOpen = d.questions.open.length;
+  const drawParts = () => partTabs(document.getElementById("needs-parts"), [["To answer", h("small", {}, String(nOpen))], ["To review", h("small", {}, String(failed.length + look.length + warned.length + board.length))]],
+    +cols.dataset.part, i => { cols.dataset.part = i; drawParts(); });
+  drawParts();
   const total = d.questions.open.filter(q => q.ask).length;   // only what truly waits on you: not a failed report, not a session that only told you something
   const count = document.getElementById("needs-count");
   count.textContent = total; count.classList.toggle("zero", total === 0);

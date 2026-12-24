@@ -10,6 +10,8 @@
 - Answer panel in the Office view: "answer here" puts the question cards beside the room.
 - A slimmer Needs you tab: spend moved to Today, the ticket list to Board, the phone setup
   to Settings.
+- On a phone the parts of a page are tabs instead of one long page: "To answer" and "To
+  review" in Needs you, and one tab per column on the Board.
 - Hook events in Settings: the last 300 events as they arrived, with a filter.
 
 ## 0.2.0 (2026-12-24)
