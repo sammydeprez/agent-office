@@ -42,15 +42,17 @@ but cannot type into a terminal.
   Under **Your sessions** you read a session's recent output, send it a message, press Esc
   in it or end it. **Start a new session** runs your agent in a repo, with saved tasks as
   templates. A click on a ticket opens its brief and reports, and can send a message about
-  it to a session. Further down: failed reports, sessions that work unusually long, spend
-  per project and per ticket, and the tickets of the last 7 days.
+  it to a session. Beside it: failed reports, sessions that work unusually long, board
+  lines that wait on you, and the question log. With **answer here** in the Office view the
+  question cards sit beside the room, so you answer without leaving it.
 
 - **Board**: every agent session on one line, the ones that need you first, and the tickets
   of the last 7 days in columns by their newest report: briefed, in progress, failed or
-  blocked, passed, and quiet (no Status line and untouched for a day).
+  blocked, passed, and quiet (no Status line and untouched for a day). Each repo has a
+  colour and a filter chip; below the columns, every report per ticket.
 - **Today**: a timeline of the day. Briefs and reports as the agents write them, each
   question with how long it waited for your answer, the totals, what the last night
-  delivered, and the last 7 days.
+  delivered, the last 7 days, and the spend per project and per ticket.
 - **Settings**: the theme and the view the page opens on, kept in your browser; the team;
   and the last 300 hook events as the tools sent them (tool, event, session, folder, never a
   prompt or a reply), for when a session does not show up.

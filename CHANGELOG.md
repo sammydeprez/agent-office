@@ -7,6 +7,9 @@
 - Board tab: one line per session, and the tickets in columns by their newest report.
   Each repo has its own colour, with filter chips on top; a click on a session line shows
   only the tickets of that session's folder.
+- Answer panel in the Office view: "answer here" puts the question cards beside the room.
+- A slimmer Needs you tab: spend moved to Today, the ticket list to Board, the phone setup
+  to Settings.
 - Hook events in Settings: the last 300 events as they arrived, with a filter.
 
 ## 0.2.0 (2026-12-24)

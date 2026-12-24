@@ -55,6 +55,11 @@
   .s-blocked { background: var(--blocked); } .s-present { background: var(--present); } .s-away { background: var(--away); }
 
   /* ---------- the 3D office ---------- */
+  #board-list { margin-top: 14px; } #board-list summary { cursor: pointer; } #board-list[open] summary { margin-bottom: 8px; }
+  .officerow { display: flex; gap: 12px; align-items: stretch; } .officerow .stage { flex: 1; min-width: 0; }
+  #office-side { width: 420px; flex: none; height: calc(100vh - 92px); min-height: 460px; overflow: auto; }
+  #office-side .panel:first-child { margin-top: 0; }
+  @media (max-width: 900px) { .officerow { flex-direction: column; } #office-side { width: auto; height: auto; min-height: 0; } }
   .stage { position: relative; height: calc(100vh - 92px); min-height: 460px; border-radius: 18px; overflow: hidden;
     background: var(--stage, radial-gradient(ellipse at 50% 55%, #33307a 0%, #26245c 55%, #1d1c48 100%)); border: 1px solid var(--line); }
   /* themes: chosen in Settings, kept in this browser */
@@ -241,6 +246,7 @@
 </header>
 <main>
   <div id="view-office" role="tabpanel" aria-labelledby="tab-office">
+    <div class="officerow">
     <div class="stage" id="stage">
       <div class="hud tl" id="hud-needs"></div><div class="hud tr" id="hud-now"></div><div class="hud bl" id="hud-feed"></div>
       <div class="legend">
@@ -249,11 +255,14 @@
         <span><i class="dot s-away"></i>on a break</span><span>drag to turn · Cmd-scroll to zoom · click someone</span>
       </div>
     </div>
+    <aside id="office-side" aria-label="Questions for you" hidden></aside>
+    </div>
     <div class="detail" id="detail" hidden></div>
   </div>
   <div id="view-settings" role="tabpanel" aria-labelledby="tab-settings" hidden><div id="settings" style="max-width:860px"></div></div>
-  <div id="view-board" role="tabpanel" aria-labelledby="tab-board" hidden><div id="board"></div></div>
-  <div id="view-today" role="tabpanel" aria-labelledby="tab-today" hidden><div class="cols"><div id="today-left"></div><div id="today-right"></div></div></div>
+  <div id="view-board" role="tabpanel" aria-labelledby="tab-board" hidden><div id="board"></div>
+    <details class="panel" id="board-list"><summary><b>Every report per ticket</b> <span class="hint">one chip per report, per repo</span></summary><div id="board-tickets"></div></details></div>
+  <div id="view-today" role="tabpanel" aria-labelledby="tab-today" hidden><div class="cols"><div id="today-left"></div><div id="today-right"></div></div><div id="today-spend"></div></div>
   <div id="view-needs" role="tabpanel" aria-labelledby="tab-needs" hidden>
     <div class="cols"><div id="needs-left"></div><div id="needs-right"></div></div>
   </div>
@@ -319,9 +328,11 @@ function hudList(id, title, right, rows, empty) {
   document.getElementById(id).replaceChildren(h("h3", {}, title, right), ...(rows.length ? rows : [h("div", { class: "none" }, empty)]));
 }
 function renderHud(d) {
-  const open = d.questions.open.filter(q => q.ask), more = h("button", { class: "link" }, "answer");
-  more.onclick = () => show("needs");
-  hudList("hud-needs", `Needs you (${open.length})`, open.length ? more : null, open.slice(0, 6).map(q => h("div", { class: "li" },
+  const sideOn = prefs.get("side", "off") === "on";
+  const open = d.questions.open.filter(q => q.ask), more = h("button", { class: "link", "aria-pressed": String(sideOn),
+    title: "Shows the questions beside the room, so you answer without leaving it." }, sideOn ? "hide panel" : "answer here");
+  more.onclick = toggleSide;
+  hudList("hud-needs", `Needs you (${open.length})`, more, open.slice(0, 6).map(q => h("div", { class: "li" },
     h("i", { class: "dot s-" + (q.kind === "blocked" ? "blocked" : "present") }), h("b", {}, q.name),
     h("span", {}, q.kind === "blocked" ? "stopped on a prompt" : "waits for your reply"), h("i", {}, ago(q.askedAt, d.now)))), "Nothing is waiting on you.");
   const busy = d.agents.filter(a => a.state === "working" || a.state === "blocked");
@@ -446,6 +457,16 @@ function panel(title, hint, items) {
     h("p", { class: "hint" }, hint), items.length ? items : h("div", { class: "empty" }, "Nothing."));
 }
 let qHost = null, composeHost = null, sideHost = null, startHost = null;
+// The question cards exist once. They sit in the Needs you tab, or beside the room when the
+// answer panel is switched on and the Office tab is showing.
+const qWrap = h("div", {});
+function placeQuestions() {
+  const side = document.getElementById("office-side"), on = prefs.get("side", "off") === "on", inOffice = !document.getElementById("view-office").hidden;
+  side.hidden = !on;
+  if (on && inOffice) { if (qWrap.parentNode !== side) side.append(qWrap); }
+  else { const left = document.getElementById("needs-left"); if (qWrap.parentNode !== left) left.prepend(qWrap); }
+}
+function toggleSide() { prefs.set("side", prefs.get("side", "off") === "on" ? "off" : "on"); placeQuestions(); if (lastData) renderHud(lastData); }
 function renderCompose(d) {
   // built once, so a half-typed message survives the refresh; only the list of terminals is updated
   if (!composeHost) {
@@ -473,7 +494,7 @@ function renderCompose(d) {
       h("p", { class: "hint" }, "Pick one of your agent sessions in Herdr: read its output, send it a message, interrupt it or end it."), sel, out, ta,
       h("div", { class: "row", style: "flex-wrap:wrap" }, send, look, esc, end, note));
     composeHost.sel = sel;
-    qHost.after(composeHost);
+    qWrap.after(composeHost);
     // start a new session: built once as well
     const repo = h("select", { "aria-label": "Repo" }), task = h("textarea", { placeholder: "The task for a new session. It becomes its first prompt.", "aria-label": "Task" });
     const go = h("button", { class: "btn primary" }, "Start session"), said = h("span", {}), how = h("p", { class: "hint" });
@@ -689,12 +710,13 @@ async function readTicket(ws, t) {
 }
 
 function renderNeeds(d) {
-  const left = document.getElementById("needs-left"), rest = left.querySelector("#needs-rest") || h("div", { id: "needs-rest" });
+  // this tab holds what you act on; spend lives under Today, the ticket list under Board, the phone setup under Settings
+  const left = document.getElementById("needs-left"), rest = document.getElementById("needs-right");
   if (!qHost) {
     qHost = h("section", { class: "panel" }, h("h2", {}, "Questions for you"),
       h("p", { class: "hint" }, "Agent sessions that wait on you. The box shows the terminal's screen. Your answer goes straight to that terminal and is logged below."),
       h("div", { class: "empty" }, "Nothing is waiting on you."));
-    left.append(qHost, rest);
+    qWrap.append(qHost); placeQuestions();
   }
   renderQuestions(d, qHost);
   const failed = [];
@@ -739,10 +761,11 @@ function renderNeeds(d) {
         h("span", { class: "chip " + (r.status || ""), title: r.why || "no Status line in this report" },
           `${r.agent}${r.round > 1 ? " r" + r.round : ""}${r.status ? ": " + r.status : ""}`)))));
   }
-  document.getElementById("needs-right").replaceChildren(
-    sideHost.spend, sideHost.notify, h("section", { class: "panel" }, h("h2", {}, "Tickets touched in the last 7 days"),
-      h("p", { class: "hint" }, "One chip per report. Grey means the report has no Status line yet."),
-      right.length ? right : h("div", { class: "empty" }, "Nothing.")));
+  const spendHost = document.getElementById("today-spend");
+  if (sideHost.spend.parentNode !== spendHost) spendHost.append(sideHost.spend);
+  if (!sideHost.notify.parentNode) document.getElementById("settings").append(sideHost.notify);
+  document.getElementById("board-tickets").replaceChildren(h("p", { class: "hint" }, "Grey means the report has no Status line yet. Click a ticket for its brief and reports."),
+    ...(right.length ? right : [h("div", { class: "empty" }, "Nothing.")]));
 }
 
 const VIEWS = ["office", "needs", "board", "today", "settings"];
@@ -752,6 +775,7 @@ function show(view) {
     document.getElementById("tab-" + v).setAttribute("aria-selected", String(v === view));
   }
   history.replaceState(null, "", "#" + view);
+  placeQuestions();
   if (office) office.setVisible(view === "office");
 }
 for (const v of VIEWS) document.getElementById("tab-" + v).onclick = () => show(v);      // every tab, also one added later
