@@ -395,7 +395,8 @@ function renderNeeds(d) {
     const latest = {};
     for (const r of t.reports) latest[r.file] = r;
     for (const r of Object.values(latest)) if (r.status === "fail" || r.status === "blocked")
-      failed.push(item("fail", `${t.id}: ${r.agent} says ${r.status}${r.why ? ": " + r.why : ""}`, `${where(ws)} · ${ago(r.mtime, d.now)}`));
+      failed.push(item("fail", `${t.id}: ${r.agent} says ${r.status}${r.why ? ": " + r.why : ""}`,
+        `${where(ws)} · ${ago(r.mtime, d.now)}${t.reports.some(o => o.mtime > r.mtime) ? " · the team has worked on it since" : " · nothing has happened since"}`));
   }
   const history = d.questions.history.map(q => item(q.status === "answered" ? "answered" : "", `${q.name}: ${q.answer || ""}`,
     `terminal ${q.address} · asked ${ago(q.askedAt, d.now)}${q.answeredAt ? " · closed " + ago(q.answeredAt, d.now) : ""}`));
@@ -409,12 +410,12 @@ function renderNeeds(d) {
   }
   renderCompose(d); renderSide(d);
   rest.replaceChildren(
-    panel("Reports that failed or are blocked", "From the Status line in each agent's report, tickets of the last 7 days.", failed),
+    panel("Reports that failed or are blocked", "From the Status line in each agent's report, tickets of the last 7 days. The team normally fixes these itself, so they are not counted in the badge.", failed),
     ...(look.length ? [panel("Worth a look", "Sessions that work unusually long on one turn, and tickets with four or more rounds in the last day.", look)] : []),
     panel("Question log", "The last 40 questions and how each was answered. Green means answered from this page.", history),
     panel("From the boards", "Board lines that mention waiting on you, a hold or ready to merge. A text match, so check the board itself. Not counted in the badge.", board));
 
-  const total = d.questions.open.length + failed.length;
+  const total = d.questions.open.length;   // only what truly waits on you; the team handles a failed report itself
   const count = document.getElementById("needs-count");
   count.textContent = total; count.classList.toggle("zero", total === 0);
 
