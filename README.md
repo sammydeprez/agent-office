@@ -57,7 +57,8 @@ python3 server.py uninstall  # undo that
 - On macOS, a login item `~/Library/LaunchAgents/local.agent-office.plist`. The log is
   `~/Library/Logs/agent-office.log`. On Linux, a systemd user service
   `~/.config/systemd/user/agent-office.service` (log: `journalctl --user -u agent-office`).
-  The Linux part has not been run on a real machine yet.
+  Tried on Ubuntu 24.04 in a container: install, start after a reboot and uninstall. For a
+  start at boot before you log in, run `loginctl enable-linger $USER` once.
 
 ## Where the data comes from
 

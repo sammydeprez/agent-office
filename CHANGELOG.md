@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The Linux install (systemd user service) is tried on Ubuntu 24.04 in a container.
+- Sending a message to a session that is stopped on a prompt is refused with a clear note.
+
 ## 0.1.0 (2026-12-24)
 
 The first tagged version.

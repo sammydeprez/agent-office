@@ -1437,7 +1437,8 @@ def install(port):
         UNIT.write_text(systemd_unit())
         subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
         out = subprocess.run(["systemctl", "--user", "enable", "--now", "agent-office.service"], capture_output=True, text=True)
-        notes.append("starts at login (systemd user service) and is running now" if out.returncode == 0
+        notes.append("starts at login (systemd user service) and is running now; "
+                     "for a start at boot without logging in: loginctl enable-linger $USER" if out.returncode == 0
                      else f"systemctl refused: {out.stderr.strip()}")
     else:
         notes.append("no launchd or systemd found; start `python3 server.py` from your own service manager")
