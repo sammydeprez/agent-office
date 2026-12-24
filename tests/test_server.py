@@ -468,6 +468,91 @@ class WeekAndNightTest(unittest.TestCase):
         self.assertEqual((late["passed"], late["over"]), ([], False))
 
 
+class AsksTest(unittest.TestCase):
+    def test_question_or_message(self):
+        for text in ("I fixed it.\nShould I also update the docs", "Which one do you prefer?", "Pick:\n 1. A\n 2. B",
+                     "Done. Let me know if you want the other one too.", 'Is this what you meant by "fast"?**'):
+            self.assertTrue(server.asks(text), text)
+        for text in ("All 63 tests pass and the change is pushed.", "", None, "Why it failed? Because the port was taken.\nFixed and pushed."):
+            self.assertFalse(server.asks(text), text)
+
+    def test_a_message_gives_no_push_and_no_ask_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            state = server.State(tmp, data_dir=tmp / "data", state_dir=tmp / "state")
+            pushed = []
+            state.notifier.question = lambda item, n: pushed.append(item["address"])
+            item = lambda addr, kind, screen: {"address": addr, "kind": kind, "screen": screen}
+            state.on_question(item("t1", "reply", "Done and pushed."), 1)
+            state.on_question(item("t2", "reply", "Shall I push it?"), 1)
+            state.on_question(item("t3", "blocked", ""), 1)
+            state.on_question(item("t5", "reply", ""), 1)          # nothing to judge by: as before, a push
+            state.targets = {"t4"}
+            self.assertTrue(state.mute("t4", True)[0])
+            state.on_question(item("t4", "blocked", ""), 1)
+            self.assertEqual(pushed, ["t2", "t3", "t5"])
+            self.assertFalse(state.mute("t9", True)[0])
+            self.assertEqual(server.State(tmp, data_dir=tmp / "data", state_dir=tmp / "state").muted, {"t4"})     # kept over a restart
+
+
+class ControlTest(unittest.TestCase):
+    def test_interrupt_and_end_only_for_your_sessions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            state = server.State(tmp, data_dir=tmp / "data", state_dir=tmp / "state")
+            state.targets = {"t1"}
+            calls, real = [], server.hc
+            server.hc = lambda *a, **k: (calls.append(a), (0, "", ""))[1]
+            try:
+                self.assertFalse(state.control("t2", "end")[0])
+                self.assertFalse(state.control("t1", "format-disk")[0])
+                self.assertTrue(state.control("t1", "interrupt")[0])
+                self.assertTrue(state.control("t1", "end")[0])
+                self.assertEqual(calls, [("keys", "t1", "esc"), ("kill", "t1")])
+                self.assertIsNone(state.screen("t2"))
+            finally:
+                server.hc = real
+
+
+class HookSilenceTest(unittest.TestCase):
+    def test_warns_only_for_a_tool_whose_hooks_worked_before(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            state = server.State(tmp, data_dir=tmp / "data", state_dir=tmp / "state")
+            term = lambda tool, turn: [{"address": "t1", "agent": tool, "turn": turn, "status": "working"}]
+            state.hook_silence(term("codex", 1), 1000.0)
+            self.assertEqual(state.hook_silence(term("codex", 2), 2000.0), [])            # never had hooks: says nothing
+            state.hooks.seen["codex"] = [5, 2100.0]
+            self.assertEqual(state.hook_silence(term("codex", 3), 2200.0), [])            # events arrive
+            out = state.hook_silence(term("codex", 4), 9000.0)                            # a new turn, no event for it
+            self.assertEqual(len(out), 1)
+            self.assertIn("codex", out[0])
+
+
+class TemplatesAndThemesTest(unittest.TestCase):
+    def tearDown(self):
+        server.CONFIG["start"]["templates"] = []
+        server.CONFIG["themes"] = []
+
+    def test_templates_are_checked_and_saved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({"port": 4477, "start": {"argv": ["claude", "--agent", "coordinator"]}}))
+            for bad in ("x", [{"name": "", "task": "t"}], [{"name": "a", "task": "-rf"}], [{"name": "a", "task": "t"}, {"name": "A", "task": "u"}]):
+                self.assertFalse(server.save_templates(bad, path)[0])
+            self.assertTrue(server.save_templates([{"name": "Tonight", "task": "Plan tonight's run"}], path)[0])
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["start"], {"argv": ["claude", "--agent", "coordinator"], "templates": [{"name": "Tonight", "task": "Plan tonight's run"}]})
+
+    def test_only_well_formed_themes_are_offered(self):
+        server.CONFIG["themes"] = [
+            {"id": "night", "name": "Night shift", "base": "bricks", "room": {"wall": "#101830", "floor": "#000000", "desk": "red"},
+             "page": {"bg": "#05060f", "accent": "#7df", "evil": "url(x)"}},
+            {"id": "office"}, {"id": "Bad Id"}, "nope"]
+        self.assertEqual(server.custom_themes(), [{"id": "night", "name": "Night shift", "base": "bricks",
+                         "room": {"wall": "#101830"}, "page": {"bg": "#05060f"}}])
+
+
 class SendErrorTest(unittest.TestCase):
     def test_blocked_session_is_explained(self):
         out = '{"error":{"hint":"...","kind":"blocked","message":"t5 is blocked (permission)"}}'

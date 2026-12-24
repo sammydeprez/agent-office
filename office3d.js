@@ -104,9 +104,17 @@ function floorCanvas(theme, base = "#43a553", knob = "#52b862") {
   return c;
 }
 
-export function createOffice(container, { onSelect, theme = "office" } = {}) {
-  const T = THEMES[theme] || THEMES.office;
+/* The parts a theme of your own (config.json, "themes") may recolour, by the office colour they replace. */
+const PARTS = { wall: 0xf3ead8, trim: 0x2fb5a0, desk: 0xe7c08c, deskLegs: 0xb98a55, chair: 0x3d4a8a, sofa: 0x3d4fb8, sofaBack: 0x3345a3, rug: 0x39408f, shelf: 0x9a6a3c };
+
+export function createOffice(container, { onSelect, theme = "office", colors = null } = {}) {
   if (!THEMES[theme]) theme = "office";
+  let T = THEMES[theme];
+  if (colors) {
+    const own = Object.fromEntries(Object.entries(colors).filter(([part]) => PARTS[part]).map(([part, hex]) => [PARTS[part], parseInt(hex.slice(1), 16)]));
+    const ownSet = new Set(Object.values(own));
+    T = { ...T, map: { ...T.map, ...own }, tint: c => (ownSet.has(c) ? c : THEMES[theme].tint(c)) };
+  }
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.shadowMap.enabled = true;

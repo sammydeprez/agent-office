@@ -163,7 +163,8 @@
   .q.blocked { border-left-color: var(--blocked); }
   .q .qh { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
   .q .qh b { font-size: 14px; } .q .qh span { color: var(--muted); font-size: 12px; }
-  .q pre { margin: 8px 0; padding: 8px 10px; background: var(--bg); border-radius: 8px; font: 11.5px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+  .compose pre { max-height: 260px; overflow: auto; white-space: pre-wrap; }
+  .q pre, .compose pre { margin: 8px 0; padding: 8px 10px; background: var(--bg); border-radius: 8px; font: 11.5px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
     max-height: 230px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
   .q textarea { width: 100%; min-height: 58px; resize: vertical; font: inherit; padding: 7px 9px; border-radius: 8px;
     border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
@@ -235,8 +236,16 @@
 import { createOffice, THEMES } from "/office3d.js";
 const prefs = { get: (k, d) => { try { return localStorage.getItem("office." + k) || d; } catch (e) { return d; } },
                 set: (k, v) => { try { localStorage.setItem("office." + k, v); } catch (e) {} } };
-const theme = [new URLSearchParams(location.search).get("theme"), prefs.get("theme", "office"), "office"].find(t => THEMES[t]);
-document.documentElement.dataset.theme = theme;
+// the wanted theme may be one of your own from config.json, which is only known once the state arrives
+const theme = new URLSearchParams(location.search).get("theme") || prefs.get("theme", "office");
+let ownTheme = null;
+function applyTheme(d) {
+  ownTheme = (d.themes || []).find(t => t.id === theme) || null;
+  const root = document.documentElement;
+  root.dataset.theme = ownTheme ? ownTheme.base : THEMES[theme] ? theme : "office";
+  for (const [key, prop] of [["bg", "--bg"], ["card", "--card"], ["line", "--line"], ["ink", "--ink"], ["muted", "--muted"], ["accent", "--present"]])
+    if (ownTheme && ownTheme.page[key]) root.style.setProperty(prop, ownTheme.page[key]);
+}
 const TOKEN = "__OFFICE_TOKEN__";
 const ROOMS = [["Lead", "r-Lead"], ["Workshop", "r-Workshop"], ["Review room", "r-Review"],
                ["Checks", "r-Checks"], ["Studio", "r-Studio"], ["Back office", "r-Back"]];
@@ -284,7 +293,7 @@ function hudList(id, title, right, rows, empty) {
   document.getElementById(id).replaceChildren(h("h3", {}, title, right), ...(rows.length ? rows : [h("div", { class: "none" }, empty)]));
 }
 function renderHud(d) {
-  const open = d.questions.open, more = h("button", { class: "link" }, "answer");
+  const open = d.questions.open.filter(q => q.ask), more = h("button", { class: "link" }, "answer");
   more.onclick = () => show("needs");
   hudList("hud-needs", `Needs you (${open.length})`, open.length ? more : null, open.slice(0, 6).map(q => h("div", { class: "li" },
     h("i", { class: "dot s-" + (q.kind === "blocked" ? "blocked" : "present") }), h("b", {}, q.name),
@@ -303,7 +312,7 @@ let office = null, officeFailed = false, selected = null, lastData = null;
 function select(name) { selected = selected === name ? null : name; if (office) office.setSelected(selected); if (lastData) renderOffice(lastData); }
 function renderOffice(d) {
   if (!office && !officeFailed) {
-    try { office = createOffice(document.getElementById("stage"), { theme, onSelect: name => { if (name || selected) select(name || selected); } }); }
+    try { office = createOffice(document.getElementById("stage"), { theme: ownTheme ? ownTheme.base : theme, colors: ownTheme && ownTheme.room, onSelect: name => { if (name || selected) select(name || selected); } }); }
     catch (e) { officeFailed = true; document.getElementById("stage").append(h("div", { class: "nogl" }, "This browser could not start 3D graphics (WebGL), so the office cannot be drawn. The Needs you view still works.")); }
   }
   if (office) office.update(d);
@@ -370,20 +379,37 @@ function questionCard(q, d) {
   // not every stop is a question: close it here without sending anything to the terminal
   const done = h("button", { class: "btn", title: "Closes this card. Nothing is sent to the terminal." }, q.kind === "blocked" ? "Dismiss" : "Just a message, close");
   done.onclick = async () => { done.disabled = true; const r = await post("/api/dismiss", { id: q.id }); if (r.ok) tick(); else { err.textContent = r.error || "Failed"; done.disabled = false; } };
-  row.append(focus, done, err); card.append(row);
-  return { card, pre, agoEl };
+  const mute = h("button", { class: "btn", title: "No pushes for this session until you unmute it or it ends." });
+  mute.onclick = async () => { const r = await post("/api/mute", { address: q.address, on: mute.dataset.on === "1" }); if (r.ok) tick(); else err.textContent = r.error || "Failed"; };
+  row.append(focus, done, mute, err); card.append(row);
+  return { card, pre, agoEl, mute };
 }
+let toldHost = null;
 function renderQuestions(d, host) {
-  const open = d.questions.open;
+  if (!toldHost) {      // sessions that ended their turn without asking anything: quiet, below the real questions
+    const all = h("button", { class: "btn" }, "Close all");
+    all.onclick = async () => { all.disabled = true; for (const q of lastData.questions.open.filter(q => !q.ask)) await post("/api/dismiss", { id: q.id }); all.disabled = false; tick(); };
+    toldHost = h("section", { class: "panel" }, h("h2", {}, "Finished, nothing asked"),
+      h("p", { class: "hint" }, "These sessions ended their turn without a question, as far as their last lines tell. No push, not in the badge. Reply if you like, or close them."), all);
+    host.after(toldHost);
+  }
+  const open = d.questions.open, muted = new Set(d.targets.filter(t => t.muted).map(t => t.address));
   for (const [id, c] of qCards) if (!open.some(q => q.id === id)) { c.card.remove(); qCards.delete(id); }
   for (const q of open) {
     let c = qCards.get(q.id);
-    if (!c) { c = questionCard(q, d); qCards.set(q.id, c); host.append(c.card); }
+    if (!c) { c = questionCard(q, d); qCards.set(q.id, c); }
+    const home = q.ask ? host : toldHost;
+    if (c.card.parentNode !== home) home.append(c.card);
     if (c.pre.textContent !== q.screen) { c.pre.textContent = q.screen || "(screen is empty)"; c.pre.scrollTop = c.pre.scrollHeight; }
-    c.agoEl.textContent = "asked " + ago(q.askedAt, d.now);
+    c.agoEl.textContent = (q.ask ? "asked " : "finished ") + ago(q.askedAt, d.now);
+    c.mute.hidden = !d.targets.some(t => t.address === q.address);
+    c.mute.textContent = muted.has(q.address) ? "Unmute pushes" : "Mute pushes"; c.mute.dataset.on = muted.has(q.address) ? "" : "1";
   }
-  host.querySelector(".empty").hidden = open.length > 0;
-  host.querySelector("h2").textContent = `Questions for you (${open.length})`;
+  const asked = open.filter(q => q.ask).length;
+  host.querySelector(".empty").hidden = asked > 0;
+  host.querySelector("h2").textContent = `Questions for you (${asked})`;
+  toldHost.hidden = open.length === asked;
+  toldHost.querySelector("h2").textContent = `Finished, nothing asked (${open.length - asked})`;
 }
 function item(kind, text, src) {
   return h("div", { class: "item" }, h("div", { class: "bar " + kind }),
@@ -405,8 +431,21 @@ function renderCompose(d) {
       send.disabled = false; note.className = r.ok ? "ok" : "err"; note.textContent = r.ok ? "Sent." : (r.error || "Failed");
       if (r.ok) ta.value = "";
     };
-    composeHost = h("section", { class: "panel compose" }, h("h2", {}, "Send a message"),
-      h("p", { class: "hint" }, "Start work or give an instruction from here: pick one of your agent sessions in Herdr."), sel, ta, h("div", { class: "row" }, send, note));
+    const out = h("pre", { hidden: "" }), act = (label, title, fn) => { const b = h("button", { class: "btn", title }, label); b.onclick = fn; return b; };
+    const say = r => { note.className = r.ok ? "ok" : "err"; note.textContent = r.ok ? "Done." : (r.error || "Failed"); };
+    const look = act("Show output", "The last lines of this session's terminal.", async () => {
+      let text = null;
+      try { const r = await fetch("/api/screen?address=" + encodeURIComponent(sel.value), { headers: { "X-Office-Token": TOKEN } }); text = r.ok ? (await r.json()).text : null; } catch (e) {}
+      out.hidden = false; out.textContent = text == null ? "Could not read this terminal." : (text || "(screen is empty)"); out.scrollTop = out.scrollHeight;
+    });
+    const esc = act("Interrupt (Esc)", "Presses Esc in this session, which stops what it is doing.", async () => say(await post("/api/control", { address: sel.value, action: "interrupt" })));
+    const end = act("End session", "Ends this session's program. Its terminal closes.", async () => {
+      if (confirm("End this session? What it has not saved or committed is lost.")) say(await post("/api/control", { address: sel.value, action: "end" }));
+    });
+    sel.onchange = () => { out.hidden = true; note.textContent = ""; };
+    composeHost = h("section", { class: "panel compose" }, h("h2", {}, "Your sessions"),
+      h("p", { class: "hint" }, "Pick one of your agent sessions in Herdr: read its output, send it a message, interrupt it or end it."), sel, out, ta,
+      h("div", { class: "row", style: "flex-wrap:wrap" }, send, look, esc, end, note));
     composeHost.sel = sel;
     qHost.after(composeHost);
     // start a new session: built once as well
@@ -418,11 +457,30 @@ function renderCompose(d) {
       go.disabled = false; said.className = r.ok ? "ok" : "err"; said.textContent = r.ok ? "Started. It appears in the office in a moment." : (r.error || "Failed");
       if (r.ok) task.value = "";
     };
-    startHost = h("section", { class: "panel compose" }, h("h2", {}, "Start a new session"), how, repo, task, h("div", { class: "row" }, go, said));
-    Object.assign(startHost, { repo, how });
+    const chips = h("div", { class: "row", style: "flex-wrap:wrap;margin-bottom:8px" });
+    const keep = h("button", { class: "btn", title: "Keeps this task under a name, for one-tap reuse. Saved to config.json." }, "Save as template");
+    keep.onclick = async () => {
+      const name = task.value.trim() && prompt("A short name for this template:");
+      if (!name) return;
+      const r = await post("/api/templates", { templates: [...(lastData.templates || []).filter(t => t.name !== name), { name, task: task.value }] });
+      said.className = r.ok ? "ok" : "err"; said.textContent = r.ok ? "Template saved." : (r.error || "Failed"); if (r.ok) tick();
+    };
+    startHost = h("section", { class: "panel compose" }, h("h2", {}, "Start a new session"), how, chips, repo, task, h("div", { class: "row", style: "flex-wrap:wrap" }, go, keep, said));
+    Object.assign(startHost, { repo, how, chips, task });
     composeHost.after(startHost);
   }
   startHost.hidden = !d.canStart;
+  const tsig = JSON.stringify(d.templates || []);
+  if (startHost.chips.dataset.sig !== tsig) {
+    startHost.chips.dataset.sig = tsig;
+    startHost.chips.replaceChildren(...(d.templates || []).flatMap(t => {
+      const use = h("button", { class: "btn", title: t.task }, t.name), drop = h("button", { class: "btn", title: `Remove the template "${t.name}"`, "aria-label": `Remove ${t.name}` }, "×");
+      use.onclick = () => { startHost.task.value = t.task; startHost.task.focus(); };
+      drop.onclick = async () => { if (confirm(`Remove the template "${t.name}"?`)) { await post("/api/templates", { templates: d.templates.filter(x => x.name !== t.name) }); tick(); } };
+      return [h("span", { style: "display:inline-flex;gap:2px" }, use, drop)];
+    }));
+    startHost.chips.hidden = !(d.templates || []).length;
+  }
   startHost.how.textContent = `Runs "${d.startWith}" in a new Herdr terminal in the repo you pick, with your task as its first prompt.`;
   const repos = d.workspaces.map(ws => [ws.path, where(ws)]), rsig = repos.map(r => r[0]).join();
   if (startHost.repo.dataset.sig !== rsig) {
@@ -526,7 +584,18 @@ async function readTicket(ws, t) {
     data = r.ok ? await r.json() : null;
   } catch (e) {}
   if (!data) return body.replaceChildren("Could not read this ticket.");
-  body.replaceChildren(...data.files.flatMap(f => [
+  // a message about this ticket, to a session of yours: the ones in this repo come first
+  const mine = ((lastData && lastData.targets) || []).filter(x => x.status !== "blocked")
+    .sort((a, b) => ((b.cwd || "").startsWith(ws.path) - (a.cwd || "").startsWith(ws.path)) || (a.child - b.child));
+  const failed = t.reports.filter(r => r.status === "fail" || r.status === "blocked").pop();
+  const to = h("select", { "aria-label": "Session" }, ...mine.map(x => h("option", { value: x.address }, `${x.label} (${x.address})${(x.cwd || "").startsWith(ws.path) ? ", in this repo" : ""}`)));
+  const words = h("textarea", { "aria-label": "Message about this ticket", style: "width:100%;min-height:60px" });
+  words.value = failed ? `Please pick up ${t.id} again: ${failed.agent} reported ${failed.status}${failed.why ? " (" + failed.why + ")" : ""}.` : `Please give me a short status on ${t.id}.`;
+  const sent = h("span", {}), tell = h("button", { class: "btn primary" }, "Send to this session");
+  tell.onclick = async () => { tell.disabled = true; const r = await post("/api/message", { address: to.value, text: words.value }); tell.disabled = false;
+    sent.className = r.ok ? "ok" : "err"; sent.textContent = r.ok ? "Sent." : (r.error || "Failed"); };
+  const ask = mine.length ? [h("h3", {}, "Tell a session about this ticket"), h("div", { class: "compose" }, to, words, h("div", { class: "row" }, tell, sent))] : [];
+  body.replaceChildren(...ask, ...data.files.flatMap(f => [
     h("h3", {}, f.file, h("span", {}, new Date(f.mtime * 1000).toLocaleString())),
     h("pre", {}, f.text + (f.cut ? "\n… (cut here; the file is longer)" : ""))]),
     ...(data.files.length ? [] : ["This ticket has no files yet."]));
@@ -567,7 +636,7 @@ function renderNeeds(d) {
     panel("Question log", "The last 40 questions and how each was answered. Green means answered from this page.", history),
     panel("From the boards", "Board lines that mention waiting on you, a hold or ready to merge. A text match, so check the board itself. Not counted in the badge.", board));
 
-  const total = d.questions.open.length;   // only what truly waits on you; the team handles a failed report itself
+  const total = d.questions.open.filter(q => q.ask).length;   // only what truly waits on you: not a failed report, not a session that only told you something
   const count = document.getElementById("needs-count");
   count.textContent = total; count.classList.toggle("zero", total === 0);
 
@@ -609,22 +678,28 @@ const THEME_INFO = {
   bricks: ["Everything is built from glossy toy bricks, on a green baseplate.", ["#43a553", "#e3262e", "#ffd23f", "#1f6fd1", "#f2f4f7"]],
   adventure: ["A village hall on the grass: stone walls, torches, capes and pointed hats.", ["#6c9648", "#9b9a8c", "#8a5a34", "#b8343a", "#d9b64a"]],
 };
-function renderSettings() {
+function renderSettings(own = []) {
+  const all = [...Object.keys(THEMES).map(id => ({ id, name: THEMES[id].name, about: THEME_INFO[id][0], sw: THEME_INFO[id][1] })),
+    ...own.map(t => ({ id: t.id, name: t.name, about: `Your own theme from config.json, based on ${THEMES[t.base].name}.`,
+      sw: [...Object.values(t.room), ...Object.values(t.page)].slice(0, 5) }))];
+  const current = all.some(t => t.id === theme) ? theme : "office";
   const start = prefs.get("start", "auto");
-  document.getElementById("settings").replaceChildren(
-    h("section", { class: "panel" }, h("h2", {}, "Theme"),
+  document.getElementById("settings").querySelectorAll(".builtin").forEach(el => el.remove());
+  document.getElementById("settings").prepend(...[
+    h("section", { class: "panel builtin" }, h("h2", {}, "Theme"),
       h("p", { class: "hint" }, "Changes the look of the room and the page, not what they show. Kept in this browser only."),
-      h("div", { class: "themes" }, ...Object.keys(THEMES).map(id => h("button", { class: "theme", "aria-pressed": String(id === theme),
-        onclick: () => { if (id !== theme) { prefs.set("theme", id); location.reload(); } } },
-        h("b", {}, THEMES[id].name), h("small", {}, THEME_INFO[id][0]),
-        h("div", { class: "sw" }, ...THEME_INFO[id][1].map(c => h("i", { style: `background:${c}` }))))))),
-    h("section", { class: "panel" }, h("h2", {}, "Opening view"),
+      h("div", { class: "themes" }, ...all.map(t => h("button", { class: "theme", "aria-pressed": String(t.id === current),
+        onclick: () => { if (t.id !== current) { prefs.set("theme", t.id); location.reload(); } } },
+        h("b", {}, t.name), h("small", {}, t.about),
+        h("div", { class: "sw" }, ...t.sw.map(c => h("i", { style: `background:${c}` }))))))),
+    h("section", { class: "panel builtin" }, h("h2", {}, "Opening view"),
       h("div", { class: "setting" }, h("span", {}, "What the page shows when you open it without a view in the address."),
         h("select", { "aria-label": "Opening view", onchange: e => prefs.set("start", e.target.value) },
           ...[["auto", "Automatic: Needs you on a phone, Office otherwise"], ["office", "Office"], ["needs", "Needs you"], ["today", "Today"]]
-            .map(([v, label]) => h("option", { value: v, ...(v === start ? { selected: "" } : {}) }, label))))));
+            .map(([v, label]) => h("option", { value: v, ...(v === start ? { selected: "" } : {}) }, label)))))]);
 }
 renderSettings();
+let themeSig = "";
 
 /* The team, edited here and saved to config.json on the computer that runs the office. */
 let teamHost = null;
@@ -670,6 +745,8 @@ const updated = document.getElementById("updated");
 let lastUpdate = 0, stream = null;
 function apply(d) {
   lastData = d; lastUpdate = Date.now();
+  const sig = JSON.stringify(d.themes || []);
+  if (sig !== themeSig) { themeSig = sig; applyTheme(d); renderSettings(d.themes || []); }
   renderOffice(d); renderUsage(d); renderNeeds(d); renderToday(d); renderTeam(d);
   updated.textContent = "Updated " + new Date(d.now * 1000).toLocaleTimeString();
   updated.classList.remove("warn");

@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-24)
+
+- A session that ends its turn without asking anything goes to a quiet list, "Finished,
+  nothing asked": no push, not in the badge. Judged from its last lines.
+- Mute pushes for one session.
+- Your sessions: read a session's recent output, press Esc in it or end it, from the page.
+- Templates: saved tasks for "Start a new session".
+- A ticket's dialog can send a message about that ticket to one of your sessions.
+- A warning when a tool's hook events stop arriving while Herdr shows its sessions working.
+- Spend and limit warnings are remembered over a restart, so they do not push twice.
+- Your own themes in config.json: colours for the room and the page, on top of a built-in theme.
+- A quick start at the top of the README.
 
 - Start a new session from the page: pick a repo, type the task.
 - A stopped prompt shows its own choices as buttons, on the page and on the push.

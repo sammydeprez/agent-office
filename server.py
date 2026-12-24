@@ -67,7 +67,9 @@ CONFIG = {"root": "~/Work", "port": 4477, "tailscale": False,
                      "spend_day": 0, "spend_ticket": 0, "limit_left": 0,
                      # the night runs from night_from to morning_at; a push at morning_at when it is set
                      "night_from": "19:00", "morning_at": ""},
-          "start": {"argv": ["claude"]},      # what "Start a new session" runs; the task is added as the last argument
+          # what "Start a new session" runs (the task is added as the last argument), and saved tasks for it
+          "start": {"argv": ["claude"], "templates": []},
+          "themes": [],                       # your own themes: see the README
           "roster": None}
 
 
@@ -97,6 +99,57 @@ OTHER_TOOLS = ("codex", "antigravity")
 
 def roster_listing():
     return [{"file": r[0], "name": r[1], "role": r[2], "room": r[3], "robot": r[4], "tool": r[5], "match": r[6]} for r in ROSTER]
+
+
+def write_config(path, change):
+    """Applies `change` to the content of config.json and saves it, keeping every other key."""
+    try:
+        data = json.loads(path.read_text()) if path.is_file() else {}
+    except ValueError:
+        return False, "config.json is not valid JSON; fix it by hand first."
+    change(data)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    tmp.chmod(0o600)
+    tmp.replace(path)
+    return True, ""
+
+
+def save_templates(entries, path=None):
+    """Saved tasks for "Start a new session": [{"name", "task"}], written to start.templates."""
+    if not isinstance(entries, list) or len(entries) > 20:
+        return False, "At most 20 templates."
+    out, names = [], set()
+    for e in entries:
+        name, task = (str(e.get("name") or "").strip(), str(e.get("task") or "").strip()) if isinstance(e, dict) else ("", "")
+        if not 1 <= len(name) <= 40 or not 1 <= len(task) <= 8000 or task.startswith("-") or name.lower() in names:
+            return False, "A template needs a name of its own (1 to 40 characters) and a task that does not start with a dash."
+        names.add(name.lower())
+        out.append({"name": name, "task": task})
+    ok, msg = write_config(path or HERE / "config.json", lambda data: data.setdefault("start", {}).update(templates=out))
+    if ok:
+        CONFIG["start"]["templates"] = out
+    return ok, msg
+
+
+HEX_RE = re.compile(r"#[0-9a-fA-F]{6}")
+THEME_BASES = ("office", "bricks", "adventure")
+THEME_PARTS = ("wall", "trim", "desk", "deskLegs", "chair", "sofa", "sofaBack", "rug", "shelf")
+THEME_PAGE = ("bg", "card", "line", "ink", "muted", "accent")
+
+
+def custom_themes():
+    """The "themes" of config.json that are well-formed: colours only, on top of a built-in theme."""
+    out = []
+    for t in CONFIG.get("themes") or []:
+        if not isinstance(t, dict) or not re.fullmatch(r"[a-z0-9-]{1,24}", str(t.get("id") or "")) or t["id"] in THEME_BASES:
+            continue
+        pick = lambda src, keys: {k: v for k, v in (src if isinstance(src, dict) else {}).items()
+                                  if k in keys and isinstance(v, str) and HEX_RE.fullmatch(v)}
+        out.append({"id": t["id"], "name": str(t.get("name") or t["id"])[:30],
+                    "base": t.get("base") if t.get("base") in THEME_BASES else "office",
+                    "room": pick(t.get("room"), THEME_PARTS), "page": pick(t.get("page"), THEME_PAGE)})
+    return out[:12]
 
 
 def save_roster(entries, path=None):
@@ -130,18 +183,9 @@ def save_roster(entries, path=None):
                 if str(e.get("match") or "").strip():
                     entry["match"] = str(e["match"]).strip().lower()[:30]
             clean_entries.append(entry)
-    try:
-        data = json.loads(path.read_text()) if path.is_file() else {}
-    except ValueError:
-        return False, "config.json is not valid JSON; fix it by hand first."
-    if clean_entries is None:
-        data.pop("roster", None)
-    else:
-        data["roster"] = clean_entries
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    tmp.chmod(0o600)
-    tmp.replace(path)
+    ok, msg = write_config(path, lambda data: data.pop("roster", None) if clean_entries is None else data.update(roster=clean_entries))
+    if not ok:
+        return ok, msg
     CONFIG["roster"] = clean_entries
     load_config(path)
     return True, ""
@@ -837,6 +881,24 @@ def prompt_options(screen):
     return [{"key": k, "label": label[:60]} for k, label in found]
 
 
+ASK_RE = re.compile(r"\?\s*[\"')*_`]*$|\b(should i|shall i|do you want|would you like|want me to|let me know|which (one|option)|"
+                    r"can you confirm|please confirm|your call|waiting (for|on) (you|your)|need(s)? your)\b", re.I)
+
+
+def asks(screen):
+    """Does a session that finished its turn ask you something? Yes when its last lines hold a
+    question mark at a line's end, numbered choices, or words such as "should I" or "let me
+    know". Otherwise it only told you something."""
+    lines = [l.strip() for l in (screen or "").splitlines() if l.strip()][-8:]
+    return bool(prompt_options(screen)) or any(ASK_RE.search(l) for l in lines)
+
+
+def wants_answer(item):
+    """A stopped prompt always does. A finished turn does when its last lines ask something, and
+    also when there is no screen text to judge by (a session known only from its hooks)."""
+    return item["kind"] == "blocked" or not (item.get("screen") or "").strip() or asks(item["screen"])
+
+
 def tidy_reply(lines, tool=None):
     """For a session that finished its turn, keep what the agent said and drop the terminal's
     own furniture below it: the input box between two rules, the status lines under it and
@@ -983,7 +1045,7 @@ class Questions:
         opened = [i for i in self.items if i["status"] == "open"]
         done = [i for i in self.items if i["status"] != "open"][-40:]
         public = lambda i, drop: {k: v for k, v in i.items() if k not in drop}
-        return {"open": [{**public(i, ("pushSecret",)),
+        return {"open": [{**public(i, ("pushSecret",)), "ask": wants_answer(i),
                           "options": prompt_options(i["screen"]) if i["kind"] == "blocked" and not i.get("viewOnly") else []}
                          for i in opened],
                 "history": [public(i, ("pushSecret", "screen")) for i in reversed(done)]}
@@ -1123,7 +1185,12 @@ class State:
         self.questions, self.hooks, self.notifier = Questions((data_dir or HERE / "data") / "questions.jsonl"), Hooks(), Notifier()
         self.herdr = shutil.which("hc") is not None
         self.targets = set()
-        self.working, self.stuck_told, self.warned = {}, set(), set()
+        self.working, self.stuck_told = {}, set()
+        self.data_dir = data_dir or HERE / "data"
+        self.warned = set(tuple(k) for k in self.load_json("warned.json", []))      # so a restart does not push them again
+        self.muted = set(self.load_json("muted.json", []))                          # terminals you do not want pushes for
+        self.hook_seen = dict(self.load_json("hooks-seen.json", {}))                # tool -> time of its last hook event, ever
+        self.turns, self.herdr_active = {}, {}
         self.timeline = Timeline((data_dir or HERE / "data") / "timeline.jsonl")
         self.usage_file, self.cost_sources = None, None      # the demo points these at made-up files
         self.codex_dir = CODEX_SESSIONS if state_dir is None else state_dir / "codex-sessions"
@@ -1218,6 +1285,8 @@ class State:
                 out.append({"name": name, "address": t["address"], "minutes": minutes})
                 if key not in self.stuck_told:
                     self.stuck_told.add(key)
+                    if t["address"] in self.muted:
+                        continue
                     self.notifier.queue(f"An agent has been working for {minutes} minutes without finishing.",
                                         f"{name} has been working for {minutes} minutes without finishing.", now)
         self.working = {k: v for k, v in self.working.items() if k in seen}
@@ -1250,6 +1319,7 @@ class State:
         for key, generic, detail in found:
             if key not in self.warned:
                 self.warned.add(key)
+                self.save_json("warned.json", [list(k) for k in list(self.warned)[-300:]])
                 self.notifier.queue(generic, detail, now)
         return [detail for _, _, detail in found]
 
@@ -1278,6 +1348,74 @@ class State:
             self.cache = None
         self.touch()
         return ok, msg
+
+    def load_json(self, name, default):
+        try:
+            return json.loads((self.data_dir / name).read_text())
+        except (OSError, ValueError):
+            return default
+
+    def save_json(self, name, value):
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            (self.data_dir / name).write_text(json.dumps(value))
+        except OSError:
+            pass
+
+    def on_question(self, item, open_count):
+        """A push for a new question, unless its session is muted or it only told you something."""
+        if item["address"] in self.muted or not wants_answer(item):
+            return
+        self.notifier.question(item, open_count)
+
+    def mute(self, address, on):
+        with self.lock:
+            if address not in self.targets and address not in self.muted:
+                return False, "That terminal is not one of your agent sessions."
+            (self.muted.add if on else self.muted.discard)(address)
+            self.save_json("muted.json", sorted(self.muted))
+            self.cache = None
+        self.touch()
+        return True, ""
+
+    def control(self, address, action):
+        """Esc in a session, or its end. Only for your agent sessions in Herdr."""
+        if address not in self.targets:
+            return False, "That terminal is not one of your agent sessions."
+        if action == "interrupt":
+            code, out, err = hc("keys", address, "esc")
+        elif action == "end":
+            code, out, err = hc("kill", address)
+        else:
+            return False, "Unknown action."
+        with self.lock:
+            self.cache = None
+        self.touch()
+        return (True, "") if code == 0 else (False, send_error(out, err, code))
+
+    def screen(self, address):
+        return read_screen(address) if address in self.targets else None
+
+    def hook_silence(self, agent_terms, now):
+        """Herdr sees a tool's sessions take turns, but that tool's hook events stopped arriving:
+        its hooks were removed, lost their trust, or changed format."""
+        for tool, (_, at) in self.hooks.seen.items():
+            if at > self.hook_seen.get(tool, 0) + 60:
+                self.hook_seen[tool] = at
+                self.save_json("hooks-seen.json", self.hook_seen)
+        for t in agent_terms:
+            tool, sig = t.get("agent"), (t.get("turn"), t.get("status"))
+            if t["address"] in self.turns and self.turns[t["address"]] != sig and t.get("status") == "working":
+                self.herdr_active[tool] = now
+            self.turns[t["address"]] = sig
+        self.turns = {k: v for k, v in self.turns.items() if any(t["address"] == k for t in agent_terms)}
+        out = []
+        for tool, active in self.herdr_active.items():
+            last = max(self.hook_seen.get(tool, 0), self.hooks.seen.get(tool, [0, 0])[1])
+            if last and active - last > 600:      # only for a tool whose hooks have worked before
+                out.append(f"No hook events from {tool} since {time.strftime('%a %H:%M', time.localtime(last))}, while Herdr shows its "
+                           f"sessions working. Run `python3 server.py install` again" + (" and trust the hooks with /hooks in Codex." if tool == "codex" else "."))
+        return out
 
     def dismiss(self, qid):
         with self.lock:
@@ -1309,7 +1447,7 @@ class State:
             # sessions that Herdr here cannot see: other machines, and other tools' headless runs
             extra = [t for t in self.hooks.as_terminals() if t["machine"]] if self.herdr else []
             if terminals is not None:
-                self.questions.sync(terminals + extra, now, self.notifier.question)
+                self.questions.sync(terminals + extra, now, self.on_question)
             agent_terms = [t for t in terminals or [] if t.get("agent") not in SHELLS]
             self.targets = {t["address"] for t in agent_terms} if self.herdr else set()
             stuck = self.find_stuck(agent_terms, now)
@@ -1319,14 +1457,18 @@ class State:
             increments = cost.pop("increments", [])
             cost["unassigned"] = ticket_costs(increments, workspaces)
             usage, codex = read_usage(now, self.usage_file), read_codex(self.root, now, self.codex_dir)
-            warnings = self.warn(cost, usage, codex, workspaces, now)
+            warnings = self.warn(cost, usage, codex, workspaces, now) + (self.hook_silence(agent_terms, now) if self.herdr else [])
+            if terminals is not None:          # a mute ends with its terminal
+                self.muted &= {t["address"] for t in agent_terms} | {t["address"] for t in extra}
             self.cache = {
                 "now": now, "root": str(self.root), "herdrError": herdr_error,
                 "recentSeconds": RECENT_SECONDS,
                 "mode": {"herdr": self.herdr, "hooks": bool(self.hooks.sessions), "hookEvents": self.hooks.seen},
                 "terminals": terminals or [],
                 "targets": [{"address": t["address"], "label": t.get("name") or t.get("where") or t["address"],
-                             "status": t.get("status") or "idle"} for t in agent_terms] if self.herdr else [],
+                             "status": t.get("status") or "idle", "cwd": t.get("cwd"), "child": bool(t.get("parent")),
+                             "muted": t["address"] in self.muted} for t in agent_terms] if self.herdr else [],
+                "templates": CONFIG["start"].get("templates") or [], "themes": custom_themes(),
                 # with Herdr, Codex runs outside its terminals (codex exec) are still worth showing
                 "agents": build_agents(workspaces, (terminals or []) + extra + ([t for t in self.hooks.as_terminals()
                                        if t["agent"] in OTHER_TOOLS and t["status"] == "working" and not t["machine"]]
@@ -1420,6 +1562,11 @@ def make_handler(state: State, tailnet: Tailnet):
                 self._send(200, json.dumps(state.get()).encode(), "application/json")
             elif path == "/api/events":
                 self.stream()
+            elif path == "/api/screen":
+                if not secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token):
+                    return self._send(403, b'{"ok":false,"error":"forbidden"}', "application/json")
+                text = state.screen((urllib.parse.parse_qs(self.path.partition("?")[2]).get("address") or [""])[0])
+                self._send(200 if text is not None else 404, json.dumps({"text": text} if text is not None else {"ok": False}).encode(), "application/json")
             elif path == "/api/ticket":
                 # reports hold more than the overview does, so this takes the page's token too
                 if not secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token):
@@ -1472,6 +1619,16 @@ def make_handler(state: State, tailnet: Tailnet):
                 return self._send(200, b'{"ok":true}', "application/json")
             if path == "/api/message":
                 ok, msg = state.message(str(body.get("address", "")), body.get("text"))
+            elif path == "/api/mute":
+                ok, msg = state.mute(str(body.get("address", "")), bool(body.get("on")))
+            elif path == "/api/control":
+                ok, msg = state.control(str(body.get("address", "")), body.get("action"))
+            elif path == "/api/templates":
+                ok, msg = save_templates(body.get("templates"), state.config_path)
+                if ok:
+                    with state.lock:
+                        state.cache = None
+                    state.touch()
             elif path == "/api/dismiss":
                 ok, msg = state.dismiss(str(body.get("id", "")))
             elif path == "/api/roster":

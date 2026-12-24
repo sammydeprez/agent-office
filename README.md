@@ -8,14 +8,42 @@ and Antigravity sessions.
 
 ![The office view: agents at their desks, with who needs you and the latest reports](docs/office.png)
 
-It has four views:
+## Quick start
+
+You need Python 3.9 or newer and nothing else.
+
+```sh
+git clone https://github.com/sammydeprez/agent-office && cd agent-office
+python3 server.py demo       # made-up data on http://127.0.0.1:4478, changes nothing
+```
+
+Like it? Then, in your first five minutes:
+
+1. `python3 server.py install` starts it at login and adds the hooks. Open
+   http://127.0.0.1:4477.
+2. Start or continue a Claude Code session. It walks into the office within seconds.
+3. If your repos are not under `~/Work`, copy `config.example.json` to `config.json` and set
+   `root`.
+4. For pushes on your phone, set `notify.ntfy_url` (see [Phone](#phone)).
+
+Answering questions, sending messages and starting sessions from the page need
+Herdr's `hc` on the same computer; without it the page shows everything
+but cannot type into a terminal.
+
+## The views
 
 - **Office**: every agent at a desk. You see who is working, who wrote a report, who is on a
   break and who needs you.
 - **Needs you**: the questions that wait on you, answered with the prompt's own choices or
-  a reply box; a box to send a new message to a session and one to start a new session in a
-  repo; a click on a ticket opens its brief and reports; failed reports; sessions that work unusually long; spend per project
-  and per ticket; the tickets of the last 7 days. The badge counts only the open questions.
+  a reply box. A session that ended its turn without asking anything sits in a quiet list
+  below, with no push and not in the badge; the office judges that from its last lines (a
+  question mark, numbered choices, words such as "should I"). Any card can be closed without
+  an answer, and a session's pushes can be muted.
+  Under **Your sessions** you read a session's recent output, send it a message, press Esc
+  in it or end it. **Start a new session** runs your agent in a repo, with saved tasks as
+  templates. A click on a ticket opens its brief and reports, and can send a message about
+  it to a session. Further down: failed reports, sessions that work unusually long, spend
+  per project and per ticket, and the tickets of the last 7 days.
 
 - **Today**: a timeline of the day. Briefs and reports as the agents write them, each
   question with how long it waited for your answer, the totals, what the last night
@@ -150,6 +178,24 @@ The team can be edited on the Settings page, which writes `roster` for you. A ro
   visits as a guest.
 
 A subagent whose type is not on the roster visits as a guest.
+
+`start.templates` holds the saved tasks for **Start a new session**, as
+`[{ "name", "task" }]`. The page writes them for you with **Save as template**.
+
+`themes` adds looks of your own to the Settings page, without touching the code. A theme is
+colours on top of a built-in one:
+
+```json
+{ "id": "night", "name": "Night shift", "base": "office",
+  "room": { "wall": "#27314f", "trim": "#f2b94b", "desk": "#3b4a78", "chair": "#f2b94b" },
+  "page": { "bg": "#070a14", "card": "#101627", "line": "#222c48", "accent": "#f2b94b" } }
+```
+
+- `id`: lower-case letters, digits and dashes. `base`: `office`, `bricks` or `adventure`,
+  which gives the floor, the props and the characters.
+- `room` colours: `wall`, `trim`, `desk`, `deskLegs`, `chair`, `sofa`, `sofaBack`, `rug`,
+  `shelf`. `page` colours: `bg`, `card`, `line`, `ink`, `muted`, `accent`.
+- Every colour is `#rrggbb`; anything else is ignored. Restart the office after a change.
 
 ## Phone
 

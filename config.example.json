@@ -20,8 +20,35 @@
   "start": {
     "argv": [
       "claude"
+    ],
+    "templates": [
+      {
+        "name": "Open PRs",
+        "task": "Review the open pull requests and tell me which are ready to merge."
+      }
     ]
   },
+  "themes": [
+    {
+      "id": "night",
+      "name": "Night shift",
+      "base": "office",
+      "room": {
+        "wall": "#27314f",
+        "trim": "#f2b94b",
+        "desk": "#3b4a78",
+        "chair": "#f2b94b",
+        "sofa": "#b8433e",
+        "rug": "#1b2238"
+      },
+      "page": {
+        "bg": "#070a14",
+        "card": "#101627",
+        "line": "#222c48",
+        "accent": "#f2b94b"
+      }
+    }
+  ],
   "roster": [
     {
       "file": "coordinator",
