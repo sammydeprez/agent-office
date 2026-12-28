@@ -43,6 +43,18 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 
+def storable(value):
+    """The same value with a "?" for every half character, such as an emoji that was cut in two: JSON can
+    hold those and SQLite cannot."""
+    if isinstance(value, str):
+        return value.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, dict):
+        return {storable(k): storable(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [storable(v) for v in value]
+    return value
+
+
 def digest(record):
     """Changes when the text or the data of a record changes. It outlives the text."""
     return hashlib.sha256(json.dumps([record["text"], record["data"]], sort_keys=True).encode()).hexdigest()
@@ -117,6 +129,9 @@ class Store:
     # --- records
 
     def put(self, record: dict) -> str:
+        """Save a record: "new", "changed" or "same". The record itself becomes what is saved (see
+        `storable`), because the rules go on with it."""
+        record.update(storable(record))
         new = digest(record)
         values = [record[k] for k in RECORD]
         values[RECORD.index("mine")] = int(bool(record["mine"]))

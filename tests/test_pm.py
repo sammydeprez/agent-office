@@ -159,6 +159,20 @@ class StoreTest(CustomerTest):
         self.assertEqual(self.s.unjudged(), [edited])
         self.assertEqual(self.s.put(dict(edited, data={"a": 2})), "changed")
 
+    def test_half_an_emoji_is_saved(self):
+        s, half = self.open(), "cut \ud83d"
+        r = rec(text=half, author=half, link=half, data={half: [half, {"n": 1}]})
+        self.assertEqual(s.put(r), "new")
+        saved, = s.unjudged()
+        self.assertEqual((saved["text"], saved["author"], saved["link"], saved["data"]),
+                         ("cut ?", "cut ?", "cut ?", {"cut ?": ["cut ?", {"n": 1}]}))
+        self.assertEqual(r, saved)                  # the rules go on with what was saved
+        self.assertEqual(s.put(rec(text=half, author=half, link=half, data={half: [half, {"n": 1}]})), "same")
+        s.mark_judged([saved])
+        self.assertEqual(s.unjudged(), [])
+        rules.tickets(s, [ticket(title=half)], False, 1000.0, "me-1")
+        self.assertEqual([i["summary"] for i in s.items(1000.0)], ["SHOP-142: cut ?"])
+
     def test_edit_during_the_judging_stays_unjudged(self):
         self.s.put(rec())
         batch = self.s.unjudged()
@@ -1719,6 +1733,33 @@ class RunTest(CustomerTest):
         self.assertEqual((source["position"], source["ok_at"], source["failed_since"]), (str(self.now), self.now, self.now + 60))
         self.assertEqual([i["thread"] for i in self.live()], ["SHOP-142"])
 
+    def test_one_bad_record_stops_only_its_source(self):
+        bad = rec("shop!7/note/1", "shop!7", source="gitlab", data={"x": {1, 2}})      # a set is not JSON
+        self.found.update(jira=[ticket(), rec("SHOP-142/comment/1", "SHOP-142", source="jira")], gitlab=[mr(), bad],
+                          boards=[board_row(status="Done")])
+        for later in (0, 60):
+            result = self.run_once(later)
+            self.assertEqual((result["error"], result["failed"], result["no_source"], result["left"]),
+                             ("", ["gitlab"], False, 0))
+        self.assertEqual(result["waiting"], 1)      # the judge went on
+        sources = self.store().sources()
+        self.assertEqual(sources["gitlab"], {"ok_at": None, "position": "", "failed_since": self.now,
+                                             "error": "gitlab could not be saved (TypeError)"})
+        self.assertEqual(sources["jira"]["ok_at"], self.now + 60)
+        self.assertEqual(self.seen["gitlab"][0], "")
+        # not saved is failed, also for the comparison with the boards and for no_source
+        self.store().db.execute("UPDATE items SET state = 'closed' WHERE thread LIKE '%board.md%'")
+        self.found.update(jira=[ticket(), dict(bad, source="jira")], boards=[board_row(status="Closed")])
+        result = self.run_once(120)
+        self.assertEqual((result["failed"], result["no_source"]), (["jira", "gitlab"], True))
+        self.assertEqual([i for i in self.live() if i["source"] == "boards"], [])
+
+    def test_locked_folder_is_an_error_not_a_crash(self):
+        folder = self.base / "acme"
+        folder.chmod(0o500)
+        self.addCleanup(folder.chmod, 0o700)
+        self.assertIn("PermissionError", self.run_once()["error"])
+
     def test_run_says_when_no_configured_source_worked(self):
         self.found["jira"] = self.found["gitlab"] = http.SourceError("could not be reached")
         for later in (0, 900):                      # the boards are on this computer, so they do not count
@@ -1828,11 +1869,11 @@ class RunTest(CustomerTest):
 
     def test_crash_is_a_result_without_message_text(self):
         self.found["jira"] = [ticket()]
-        with mock.patch.object(rules, "tickets", side_effect=KeyError("secret plan")):
+        with mock.patch.object(rules, "own_replies", side_effect=KeyError("secret plan")):
             result = self.run_once()
         self.assertTrue(result["error"].startswith("the run failed (KeyError"), result)
         self.assertNotIn("secret plan", json.dumps(result))
-        self.assertEqual(self.store().sources(), {})             # the position waits for the next run
+        self.assertEqual([i["thread"] for i in self.live()], ["SHOP-142"])      # what was saved stays
         self.assertEqual(self.run_once()["error"], "")
         self.assertIn("name is missing", run.run("acme", self.customer(name="").parent)["error"])
 
@@ -1848,7 +1889,7 @@ class RunTest(CustomerTest):
         cmd.write_text("#!/bin/sh\n" + claude)
         cmd.chmod(0o755)
         done = subprocess.run([sys.executable, *(start or ("-m", "pm.run")), "acme", "--base", str(self.base)], capture_output=True,
-                              text=True, timeout=60, cwd=str(Path(run.__file__).parent.parent),
+                              text=True, timeout=60, start_new_session=True, cwd=str(Path(run.__file__).parent.parent),
                               env={"PATH": "/usr/bin:/bin", "HOME": str(home)})
         self.assertNotIn("secret plan", done.stdout + done.stderr)
         return done.returncode, done.stdout
@@ -1859,10 +1900,17 @@ class RunTest(CustomerTest):
         result = json.loads(out)
         self.assertEqual((code, result["error"], result["judge_error"], result["judged"]), (0, "", "", 1))
 
-    def test_run_ends_itself_when_the_office_is_gone(self):
+    def test_backup_alarm_stops_claude_too(self):
+        """The run ends itself when the office is gone."""
         started = time.monotonic()
-        code, out = self.command("exec sleep 20", "-c", "import sys; from pm import run; run.LIMIT = -58; run.main(sys.argv[1:])")
-        self.assertEqual((code, out), (-signal.SIGALRM, ""))
+        code, out = self.command('echo $$ > "%s/pid"; exec sleep 20' % self.base, "-c",
+                                 "import sys; from pm import run; run.LIMIT = -57; run.main(sys.argv[1:])")
+        self.assertEqual((code, out), (-signal.SIGKILL, ""))
+        claude = int((self.base / "pid").read_text())
+        with self.assertRaises(ProcessLookupError):
+            while time.monotonic() - started < 15:
+                os.kill(claude, 0)
+                time.sleep(0.05)
         self.assertLess(time.monotonic() - started, 15)
         self.assertEqual(self.run_once()["error"], "")      # the lock is free, and the message is still there
         self.assertEqual(len(self.asked), 1)

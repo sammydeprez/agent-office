@@ -39,8 +39,9 @@ def run(customer_id: str, base: Path = config.BASE, now: float = None, sources: 
         customer = config.load(customer_id, base)
     except config.ConfigError as e:
         return {**result, "error": str(e)}
-    lock = os.open(str(customer["dir"] / "run.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    lock = None
     try:
+        lock = os.open(str(customer["dir"] / "run.lock"), os.O_CREAT | os.O_RDWR, 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)      # gone when this process ends, however it ends
         store = Store(customer)
         try:
@@ -56,7 +57,8 @@ def run(customer_id: str, base: Path = config.BASE, now: float = None, sources: 
     except Exception as e:
         result["error"] = _failure(e)
     finally:
-        os.close(lock)
+        if lock is not None:
+            os.close(lock)
     return result
 
 
@@ -73,23 +75,17 @@ def _ask(customer, payload, budget):
 
 
 def _run(customer, store, now, sources, ask, result):
-    collected = _collect(customer, store, now, sources, result)
-    records = [(name, r) for name, (found, _, _) in collected.items() for r in found if r["kind"] != "board"]
-    result["new"] = sum(store.record(r["source"], r["key"]) is None for _, r in records)
-    for _, r in records:
-        if r["kind"] in ("message", "reply"):
-            store.put(r)
-    earlier = store.sources()
-    for name in collected:
-        me = customer["me"].get(name)
-        seen_before = earlier.get(name, {}).get("ok_at") is not None
-        rules.tickets(store, [r for n, r in records if n == name and r["kind"] == "ticket"], seen_before, now,
-                      str(me) if me else None)
-    rules.merge_requests(store, [r for _, r in records if r["kind"] == "mr"], now)
-    for name, (_, position, meta) in collected.items():     # only now: what it returned is saved
-        for key, value in meta.items():
-            store.set_meta(key, value)
-        store.source_ok(name, position, now)
+    names = _names(customer, sources)
+    collected = _collect(customer, store, now, sources, names, result)
+    for name in list(collected):
+        try:
+            result["new"] += _save(customer, store, now, name, *collected[name])
+        except Exception as e:              # its position stays, so what it returned comes back in the next run
+            del collected[name]
+            _failed(store, now, name, "%s could not be saved (%s)" % (name, type(e).__name__), result)
+    # the boards are on this computer, so they say nothing about the others
+    configured = [n for n in names if n != "boards"] or names
+    result["no_source"] = all(n in result["failed"] for n in configured)
     rules.own_replies(store, now)
     # without the tickets of today a board that is right could look wrong
     if "boards" in collected and "jira" in collected:
@@ -102,10 +98,35 @@ def _run(customer, store, now, sources, ask, result):
     result.update(waiting=listed.count("waiting_on_you"), news=listed.count("news"))
 
 
-def _collect(customer, store, now, sources, result):
-    """{name: (records, position, meta)} of the sources that worked. The boards need no settings of
-    their own, only the folders of the customer. They come first: they say which tickets to look up."""
-    names = [n for n in sources if n == "boards"] + [n for n in customer["sources"] if n != "boards"]
+def _names(customer, sources):
+    """The sources of this customer. The boards need no settings of their own, only his folders. They come
+    first: they say which tickets to look up."""
+    return [n for n in sources if n == "boards"] + [n for n in customer["sources"] if n != "boards"]
+
+
+def _failed(store, now, name, wrong, result):
+    store.source_failed(name, wrong, now)
+    result["failed"].append(name)
+
+
+def _save(customer, store, now, name, records, position, meta):
+    """Everything one source returned, and only then its position. Returns how many records are new.
+    Board rows are not saved, see _board_items."""
+    kinds = {kind: [r for r in records if r["kind"] == kind] for kind in ("message", "reply", "ticket", "mr")}
+    new = sum(store.record(r["source"], r["key"]) is None for found in kinds.values() for r in found)
+    for r in kinds["message"] + kinds["reply"]:
+        store.put(r)
+    me, earlier = customer["me"].get(name), store.sources().get(name, {})
+    rules.tickets(store, kinds["ticket"], earlier.get("ok_at") is not None, now, str(me) if me else None)
+    rules.merge_requests(store, kinds["mr"], now)
+    for key, value in meta.items():
+        store.set_meta(key, value)
+    store.source_ok(name, position, now)
+    return new
+
+
+def _collect(customer, store, now, sources, names, result):
+    """{name: (records, position, meta)} of the sources that worked."""
     before, collected = store.sources(), {}
     for name in names:
         known = [i["thread"] for i in store.items(math.inf) if i["source"] == name]
@@ -121,11 +142,7 @@ def _collect(customer, store, now, sources, result):
             wrong = str(e)
         except Exception as e:              # only its type: the text could quote a message
             wrong = "%s failed (%s)" % (name, type(e).__name__)
-        store.source_failed(name, wrong, now)
-        result["failed"].append(name)
-    # the boards are on this computer, so they say nothing about the others
-    configured = [n for n in names if n != "boards"] or names
-    result["no_source"] = all(n in result["failed"] for n in configured)
+        _failed(store, now, name, wrong, result)
     return collected
 
 
@@ -166,12 +183,20 @@ def _board_items(store, now, records, meta):
                         store.update_item(i["id"], "rule", state="closed")
 
 
+def _stop(*_):
+    """The time is over: end this process, and the calls to Claude when the process group is ours."""
+    if os.getpgrp() == os.getpid():
+        os.killpg(os.getpid(), signal.SIGKILL)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python3 -m pm.run", description=__doc__.split("\n")[0])
     ap.add_argument("customer")
     ap.add_argument("--base", type=Path, default=config.BASE, help="the folder with the customers")
     args = ap.parse_args(argv)
     # The office kills a run after LIMIT. This is for when the office itself stopped meanwhile.
+    signal.signal(signal.SIGALRM, _stop)
     signal.alarm(LIMIT + 60)
     os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", os.defpath), *PROGRAMS])
     result = run(args.customer, args.base)

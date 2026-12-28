@@ -715,9 +715,13 @@ class CustomerRunTest(unittest.TestCase):
         old = dict(server.CONFIG["notify"])
         self.addCleanup(lambda: (server.CONFIG["notify"].clear(), server.CONFIG["notify"].update(old)))
         server.CONFIG["notify"]["ntfy_url"] = "https://ntfy.invalid/x"
+        self.log = io.StringIO()                    # what the office writes about broken runs
+        quiet = contextlib.redirect_stderr(self.log)
+        quiet.__enter__()
+        self.addCleanup(quiet.__exit__, None, None, None)
         self.state = self.office()
         self.customer("acme")
-        self.started, self.result = [], {"error": "", "no_source": False, "waiting": 2, "news": 1}
+        self.started, self.result = [], {"error": "", "no_source": False, "waiting": 2, "news": 1, "left": 0}
 
     def office(self):
         state = server.State(self.tmp, data_dir=self.tmp / "data", state_dir=self.tmp / "state")
@@ -725,10 +729,10 @@ class CustomerRunTest(unittest.TestCase):
         state.pm_process = self.process
         return state
 
-    def customer(self, cid):
+    def customer(self, cid, **more):
         folder = self.tmp / "state" / "customers" / cid
-        folder.mkdir(parents=True)
-        (folder / "customer.json").write_text(json.dumps({"name": cid.title(), "folders": [str(self.tmp / "work")]}))
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "customer.json").write_text(json.dumps({"name": cid.title(), "folders": [str(self.tmp / "work")], **more}))
 
     def process(self, customer):
         self.started.append(customer)
@@ -771,12 +775,11 @@ class CustomerRunTest(unittest.TestCase):
     def test_broken_run_is_tried_once_more_then_waits(self):
         for broken in ({"error": "the run failed (KeyError)"}, OSError("no process")):
             self.state.pm_runs, self.result, self.started = {}, broken, []
-            with contextlib.redirect_stderr(io.StringIO()) as log:
-                self.tick(self.at(0, "07:30"))
-                self.assertEqual(self.state.pm_due(self.at(0, "07:44")), [])
-                self.assertEqual(self.state.pm_due(self.at(0, "07:45")), ["acme"])
-                self.tick(self.at(0, "07:45"))
-            self.assertNotIn("no process", log.getvalue())
+            self.tick(self.at(0, "07:30"))
+            self.assertEqual(self.state.pm_due(self.at(0, "07:44")), [])
+            self.assertEqual(self.state.pm_due(self.at(0, "07:45")), ["acme"])
+            self.tick(self.at(0, "07:45"))
+            self.assertNotIn("no process", self.log.getvalue())
             self.assertEqual(len(self.started), 2)
             self.assertEqual(self.state.pm_due(self.at(0, "12:00")), [])
             self.assertEqual(self.state.pm_due(self.at(1, "07:30")), ["acme"])
@@ -784,23 +787,21 @@ class CustomerRunTest(unittest.TestCase):
 
     def test_run_without_any_working_source_is_tried_again(self):
         worked, self.result = self.result, {**self.result, "no_source": True}
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertTrue(self.state.pm_refresh("acme")[0])       # a Refresh is not tried again by itself
-            self.settle()
-            self.assertEqual(self.state.pm_runs, {})
-            self.tick(self.at(0, "07:30"))
-            for restarted in (False, True):
-                self.state = self.office() if restarted else self.state
-                self.assertEqual(self.state.pm_due(self.at(0, "07:44")), [])
-                self.assertEqual(self.state.pm_due(self.at(0, "07:45")), ["acme"])
-            self.tick(self.at(0, "07:45"))
+        self.assertTrue(self.state.pm_refresh("acme")[0])       # a Refresh is not tried again by itself
+        self.settle()
+        self.assertEqual(set(self.state.pm_runs["acme"]), {"error"})
+        self.tick(self.at(0, "07:30"))
+        for restarted in (False, True):
+            self.state = self.office() if restarted else self.state
+            self.assertEqual(self.state.pm_due(self.at(0, "07:44")), [])
+            self.assertEqual(self.state.pm_due(self.at(0, "07:45")), ["acme"])
+        self.tick(self.at(0, "07:45"))
         for restarted in (False, True):
             self.state = self.office() if restarted else self.state
             self.assertEqual(self.state.notifier.pending, [])
             self.assertEqual(self.state.pm_due(self.at(0, "12:00")), [])
             self.assertEqual(self.state.pm_due(self.at(1, "07:30")), ["acme"])
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.tick(self.at(1, "07:30"))
+        self.tick(self.at(1, "07:30"))
         self.result = worked
         self.tick(self.at(1, "07:45"))                              # the second try works
         self.assertEqual(len(self.state.notifier.pending), 1)
@@ -815,6 +816,83 @@ class CustomerRunTest(unittest.TestCase):
             self.assertEqual(self.state.notifier.pending, [])
             self.tick(self.at(1, "07:30"))
             self.assertEqual(self.state.notifier.pending, ["Follow-ups: 2 waiting on you, 1 new"])
+
+    def test_push_says_what_was_not_judged(self):
+        self.result = {**self.result, "waiting": 0, "news": 0, "left": 3}
+        self.tick(self.at(0, "07:30"))
+        self.assertEqual(self.state.notifier.pending, ["Follow-ups: 0 waiting on you, 0 new, 3 not judged yet"])
+
+    def test_schedule_counts_local_dates(self):
+        worked, broken = self.result, {"error": "the run failed (KeyError)"}
+        for result in (worked, broken):             # the clock was six weeks ahead for a moment
+            self.state.pm_runs, self.result = {}, result
+            self.tick(self.at(42, "07:30"))
+            for self.state in (self.state, self.office()):
+                self.assertEqual(self.state.pm_due(self.at(0, "07:30")), ["acme"])
+        self.tick(self.at(0, "07:45"))
+        self.assertEqual(self.state.pm_due(self.at(0, "07:59")), [])
+        self.assertEqual(self.state.pm_due(self.at(0, "07:40")), ["acme"])      # the clock went back
+        self.tick(self.at(0, "08:00"))
+        self.customer("acme", run_at="17:00")       # both tries of today are used
+        self.assertEqual(self.state.pm_due(self.at(0, "17:00")), [])
+        self.assertEqual(self.state.pm_due(self.at(1, "17:00")), ["acme"])
+        self.customer("acme")
+        self.result = worked
+        self.tick(self.at(1, "07:30"))
+        self.customer("acme", run_at="17:00")
+        self.assertEqual(self.state.pm_due(self.at(1, "17:00")), [])
+        self.assertEqual(self.state.pm_due(self.at(2, "17:00")), ["acme"])
+
+    def test_another_time_zone_gives_no_second_run_on_the_same_date(self):
+        def zone(name):
+            os.environ["TZ"] = name
+            time.tzset()
+        with mock.patch.dict(os.environ):
+            self.addCleanup(time.tzset)             # after the variable is back
+            zone("Europe/Brussels")
+            self.tick(self.at(0, "07:30"))
+            zone("America/New_York")
+            self.assertEqual(self.state.pm_due(self.at(0, "07:30")), [])
+            self.assertEqual(self.state.pm_due(self.at(1, "07:30")), ["acme"])
+
+    def test_refresh_counts_as_the_morning_run_only_after_run_at(self):
+        for clock, due in (("07:00", ["acme"]), ("07:31", [])):
+            self.state.pm_runs = {}
+            with mock.patch.object(server.time, "time", return_value=self.at(0, clock)):
+                self.state.pm_refresh("acme")
+            deadline = time.monotonic() + 30
+            while self.state.pm_running and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(self.state.pm_due(self.at(0, "07:40")), due, clock)
+
+    def test_old_or_damaged_schedule_file_blocks_nothing(self):
+        later = self.at(42, "07:30")
+        good = [["2026-12-28", 1.0]]
+        for content in ("{", "[1]", "null", *(json.dumps({"acme": entry}) for entry in (
+                {"tries": [later, later], "done": later}, 5, {"tries": 5}, {"tries": [["2026-12-28", None]]},
+                {"tries": [["2026-12-28"]]}, {"tries": good * 2, "error": 5}, {"tries": good * 2, "error": {"at": 1}}))):
+            (self.tmp / "data").mkdir(exist_ok=True)
+            (self.tmp / "data" / "pm-runs.json").write_text(content)
+            self.state = self.office()
+            self.assertEqual(self.state.pm_due(self.at(0, "07:30")), ["acme"], content)
+            self.tick(self.at(0, "07:30"))
+            self.assertEqual(self.state.pm_due(self.at(0, "12:00")), [], content)
+
+    def test_killed_run_leaves_its_reason(self):
+        killed = "the run took longer than 30 minutes and was stopped"
+        worked, self.result = self.result, {"error": killed}
+        now = self.at(0, "07:30")
+        self.tick(now)
+        for self.state in (self.state, self.office()):
+            self.assertEqual(self.state.pm_runs["acme"]["error"], {"at": now, "text": killed})
+        self.result = {"error": "already running"}      # says nothing about how that other run ends
+        self.state.pm_refresh("acme")
+        self.settle()
+        self.assertEqual(self.state.pm_runs["acme"]["error"]["text"], killed)
+        self.result = worked
+        self.tick(self.at(0, "07:45"))
+        for self.state in (self.state, self.office()):
+            self.assertNotIn("error", self.state.pm_runs["acme"])
 
     def test_refresh_starts_one_run_at_a_time_and_wakes_the_pages(self):
         going = threading.Event()
@@ -838,6 +916,8 @@ class CustomerRunTest(unittest.TestCase):
         self.assertTrue((self.tmp / "state" / "customers" / "acme" / "pm.db").is_file())
         with mock.patch.object(server.pm_run, "LIMIT", 0.01):
             self.assertIn("took longer", self.state.pm_process("acme")["error"])
+        with mock.patch.object(server.sys, "executable", "/usr/bin/false"):
+            self.assertEqual(self.state.pm_process("acme")["error"], "the run ended without a result (exit code 1)")
 
     def test_without_customers_nothing_runs(self):
         state = server.State(self.tmp, data_dir=self.tmp / "data2", state_dir=self.tmp / "state2")

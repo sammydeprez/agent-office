@@ -1184,6 +1184,22 @@ def night_summary(events, increments, now):
             "spend": round(sum(i[1] for i in increments if a <= i[0] <= b), 2)}
 
 
+def pm_usable(known):
+    """Whether this is an entry of pm-runs.json as it is written today. Any other one is forgotten."""
+    number = lambda value: isinstance(value, (int, float))
+    if not isinstance(known, dict) or not isinstance(known.get("tries", []), list):
+        return False
+    error = known.get("error", {"at": 0, "text": ""})
+    return all(isinstance(t, list) and len(t) == 2 and number(t[1]) for t in known.get("tries", [])) and \
+        isinstance(error, dict) and number(error.get("at")) and isinstance(error.get("text"), str)
+
+
+def pm_day(cfg, now):
+    """(the local date, whether it is past the customer's run_at)"""
+    day = time.localtime(now)
+    return time.strftime("%Y-%m-%d", day), time.strftime("%H:%M", day) >= cfg["run_at"]
+
+
 class State:
     def __init__(self, root: Path, data_dir=None, state_dir=None):
         self.root = root
@@ -1206,7 +1222,10 @@ class State:
         self.config_path = HERE / "config.json" if state_dir is None else state_dir / "config.json"   # tests and the demo keep their own
         self.pm_base = pm_config.BASE if state_dir is None else state_dir / "customers"
         self.pm_lock, self.pm_running = threading.Lock(), set()
-        self.pm_runs = self.load_json("pm-runs.json", {})      # customer -> start times: {"tries": scheduled ones, "done": the last good one}
+        # customer -> {"tries": [[local date, start], ...] of scheduled runs, "done": local date of the last
+        # good run, "error": {"at", "text"} of the last run that broke, until one works}
+        saved = self.load_json("pm-runs.json", {})
+        self.pm_runs = {c: known for c, known in saved.items() if pm_usable(known)} if isinstance(saved, dict) else {}
         # One stable token: the page gets it embedded, hook.sh reads it from this file.
         token_file = (state_dir or STATE_DIR) / "agent-office-token"
         try:
@@ -1364,18 +1383,18 @@ class State:
     def pm_due(self, now):
         """The customers whose morning run has to start: on weekdays from their run_at on, so also later
         that day when the computer was asleep, until a run has worked. A run that broke, or in which no
-        source worked, is tried once more, 15 minutes later."""
-        day, due = time.localtime(now), []
-        if day.tm_wday >= 5:
+        source worked, is tried once more, 15 minutes later. Only what has today's date counts: after a
+        wrong clock, another run_at or a flight, bare times would skip days or run twice."""
+        due = []
+        if time.localtime(now).tm_wday >= 5:
             return due
         for c in pm_config.customers(self.pm_base):
-            h, m = map(int, c["run_at"].split(":"))
-            start = time.mktime(day[:3] + (h, m, 0, 0, 0, -1))
+            today, started = pm_day(c, now)
             with self.pm_lock:
                 known, running = self.pm_runs.get(c["id"], {}), c["id"] in self.pm_running
-            tries = [t for t in known.get("tries", []) if t >= start]
-            if now >= start and not running and known.get("done", 0) < start and \
-                    (not tries or len(tries) == 1 and now - tries[0] >= 15 * 60):
+            tries = [at for day, at in known.get("tries", []) if day == today]
+            if started and not running and known.get("done") != today and \
+                    (not tries or len(tries) == 1 and not 0 <= now - tries[0] < 15 * 60):
                 due.append(c["id"])
         return due
 
@@ -1387,28 +1406,34 @@ class State:
     def pm_refresh(self, customer, scheduled=None):
         """Starts a run for a customer and does not wait for it: (ok, message). The pages are told when it
         starts and when it ends. `scheduled` is the time of a morning run; only that one gives a push."""
-        if customer not in [c["id"] for c in pm_config.customers(self.pm_base)]:
+        cfg = next((c for c in pm_config.customers(self.pm_base) if c["id"] == customer), None)
+        if not cfg:
             return False, "That customer is not known."
+        now = time.time() if scheduled is None else scheduled
+        today, counts = pm_day(cfg, now)       # a Refresh before run_at does not replace the morning run
         with self.pm_lock:
             if customer in self.pm_running:
                 return False, "A run is already going on."
             self.pm_running.add(customer)
             if scheduled is not None:
                 known = self.pm_runs.setdefault(customer, {})
-                known["tries"] = known.get("tries", [])[-1:] + [scheduled]
+                known.pop("done", None)        # not today's, and a date in the future would block that day
+                known["tries"] = known.get("tries", [])[-1:] + [[today, now]]
                 self.save_json("pm-runs.json", self.pm_runs)
-        threading.Thread(target=self.pm_wait, args=(customer, scheduled), daemon=True).start()
+        threading.Thread(target=self.pm_wait, args=(customer, now, scheduled is not None, today if counts else ""), daemon=True).start()
         self.touch()
         return True, ""
 
-    def pm_wait(self, customer, scheduled):
-        """One run from start to end, in its own thread."""
-        started, error = time.time() if scheduled is None else scheduled, ""
+    def pm_wait(self, customer, started, push, day):
+        """One run from start to end, in its own thread. day: the date it counts for, when it works."""
+        error = ""
         try:
             result = self.pm_process(customer)
             error = result["error"] or ("no source could be reached" if result["no_source"] else "")
-            if not error and scheduled is not None:
+            if not error and push:
                 text = f"Follow-ups: {result['waiting']} waiting on you, {result['news']} new"
+                if result["left"]:
+                    text += f", {result['left']} not judged yet"
                 with self.lock:
                     self.notifier.queue(text, text)
         except Exception as e:         # a broken run must not end the office, or stay "running"
@@ -1416,9 +1441,13 @@ class State:
         finally:
             with self.pm_lock:
                 self.pm_running.discard(customer)
+                known = self.pm_runs.setdefault(customer, {})
                 if not error:
-                    self.pm_runs.setdefault(customer, {})["done"] = started
-                    self.save_json("pm-runs.json", self.pm_runs)
+                    known.pop("error", None)
+                    known["done"] = day or known.get("done", "")
+                elif error != "already running":       # that one says nothing about how the other run ends
+                    known["error"] = {"at": started, "text": error}
+                self.save_json("pm-runs.json", self.pm_runs)
             self.touch()
         if error:
             print(f"pm: {customer}: {error}", file=sys.stderr, flush=True)
@@ -1429,10 +1458,11 @@ class State:
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               start_new_session=True) as p:
             try:
-                return json.loads(p.communicate(timeout=pm_run.LIMIT)[0])
+                out = p.communicate(timeout=pm_run.LIMIT)[0]
             except subprocess.TimeoutExpired:
                 os.killpg(p.pid, signal.SIGKILL)       # with the calls to Claude it started
                 return {"error": f"the run took longer than {pm_run.LIMIT / 60:.0f} minutes and was stopped"}
+        return json.loads(out) if out.strip() else {"error": f"the run ended without a result (exit code {p.returncode})"}
 
     def load_json(self, name, default):
         try:
