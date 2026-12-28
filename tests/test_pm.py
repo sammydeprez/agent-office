@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -1718,6 +1719,21 @@ class RunTest(CustomerTest):
         self.assertEqual((source["position"], source["ok_at"], source["failed_since"]), (str(self.now), self.now, self.now + 60))
         self.assertEqual([i["thread"] for i in self.live()], ["SHOP-142"])
 
+    def test_run_says_when_no_configured_source_worked(self):
+        self.found["jira"] = self.found["gitlab"] = http.SourceError("could not be reached")
+        for later in (0, 900):                      # the boards are on this computer, so they do not count
+            result = self.run_once(later)
+            self.assertEqual((result["error"], result["no_source"], result["failed"]), ("", True, ["jira", "gitlab"]))
+            shown = self.store().sources()
+            self.assertEqual([(shown[n]["error"], shown[n]["failed_since"]) for n in ("jira", "gitlab")],
+                             [("could not be reached", self.now)] * 2)
+        self.found["gitlab"] = []
+        self.assertFalse(self.run_once(1800)["no_source"])
+        self.customer("globex")                     # nothing configured: only the boards
+        self.assertFalse(self.run_once(cid="globex")["no_source"])
+        self.found["boards"] = http.SourceError("cannot read the folder /w/globex")
+        self.assertTrue(self.run_once(cid="globex")["no_source"])
+
     def test_configured_source_that_does_not_exist_is_an_error_of_that_source(self):
         self.customer(sources={"chat": {}, "gitlab": {}})
         self.found["gitlab"] = [mr()]
@@ -1820,28 +1836,36 @@ class RunTest(CustomerTest):
         self.assertEqual(self.run_once()["error"], "")
         self.assertIn("name is missing", run.run("acme", self.customer(name="").parent)["error"])
 
-    def command(self, claude=None):
-        """`python3 -m pm.run acme` with the short PATH launchd gives, and one message to judge."""
+    def command(self, claude, *start):
+        """(exit code, output) of `python3 -m pm.run acme` with the short PATH launchd gives, and one message to judge."""
         self.customer(folders=[str(self.base)])
         s = self.store()
         s.put(rec(text="secret plan"))
         s.close()
         home = self.base / "home"
         (home / ".local" / "bin").mkdir(parents=True)
-        if claude:
-            cmd = home / ".local" / "bin" / "claude"
-            cmd.write_text("#!/bin/sh\n" + claude)
-            cmd.chmod(0o755)
-        done = subprocess.run([sys.executable, "-m", "pm.run", "acme", "--base", str(self.base)], capture_output=True,
+        cmd = home / ".local" / "bin" / "claude"
+        cmd.write_text("#!/bin/sh\n" + claude)
+        cmd.chmod(0o755)
+        done = subprocess.run([sys.executable, *(start or ("-m", "pm.run")), "acme", "--base", str(self.base)], capture_output=True,
                               text=True, timeout=60, cwd=str(Path(run.__file__).parent.parent),
                               env={"PATH": "/usr/bin:/bin", "HOME": str(home)})
         self.assertNotIn("secret plan", done.stdout + done.stderr)
-        return done.returncode, json.loads(done.stdout)
+        return done.returncode, done.stdout
 
     def test_command_finds_claude_outside_the_path(self):
-        code, result = self.command('cat > /dev/null; echo \'{"is_error": false, "total_cost_usd": 0.007, '
-                                    '"structured_output": {"records": [{"record": "r1", "part": "nothing"}]}}\'')
+        code, out = self.command('cat > /dev/null; echo \'{"is_error": false, "total_cost_usd": 0.007, '
+                                 '"structured_output": {"records": [{"record": "r1", "part": "nothing"}]}}\'')
+        result = json.loads(out)
         self.assertEqual((code, result["error"], result["judge_error"], result["judged"]), (0, "", "", 1))
+
+    def test_run_ends_itself_when_the_office_is_gone(self):
+        started = time.monotonic()
+        code, out = self.command("exec sleep 20", "-c", "import sys; from pm import run; run.LIMIT = -58; run.main(sys.argv[1:])")
+        self.assertEqual((code, out), (-signal.SIGALRM, ""))
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(self.run_once()["error"], "")      # the lock is free, and the message is still there
+        self.assertEqual(len(self.asked), 1)
 
     def test_missing_claude_is_a_clear_error(self):
         with mock.patch.dict(os.environ, {"PATH": "/nowhere"}):

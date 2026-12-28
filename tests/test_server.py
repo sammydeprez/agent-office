@@ -717,7 +717,7 @@ class CustomerRunTest(unittest.TestCase):
         server.CONFIG["notify"]["ntfy_url"] = "https://ntfy.invalid/x"
         self.state = self.office()
         self.customer("acme")
-        self.started, self.result = [], {"error": "", "waiting": 2, "news": 1}
+        self.started, self.result = [], {"error": "", "no_source": False, "waiting": 2, "news": 1}
 
     def office(self):
         state = server.State(self.tmp, data_dir=self.tmp / "data", state_dir=self.tmp / "state")
@@ -781,6 +781,30 @@ class CustomerRunTest(unittest.TestCase):
             self.assertEqual(self.state.pm_due(self.at(0, "12:00")), [])
             self.assertEqual(self.state.pm_due(self.at(1, "07:30")), ["acme"])
             self.assertEqual(self.state.notifier.pending, [])
+
+    def test_run_without_any_working_source_is_tried_again(self):
+        worked, self.result = self.result, {**self.result, "no_source": True}
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(self.state.pm_refresh("acme")[0])       # a Refresh is not tried again by itself
+            self.settle()
+            self.assertEqual(self.state.pm_runs, {})
+            self.tick(self.at(0, "07:30"))
+            for restarted in (False, True):
+                self.state = self.office() if restarted else self.state
+                self.assertEqual(self.state.pm_due(self.at(0, "07:44")), [])
+                self.assertEqual(self.state.pm_due(self.at(0, "07:45")), ["acme"])
+            self.tick(self.at(0, "07:45"))
+        for restarted in (False, True):
+            self.state = self.office() if restarted else self.state
+            self.assertEqual(self.state.notifier.pending, [])
+            self.assertEqual(self.state.pm_due(self.at(0, "12:00")), [])
+            self.assertEqual(self.state.pm_due(self.at(1, "07:30")), ["acme"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.tick(self.at(1, "07:30"))
+        self.result = worked
+        self.tick(self.at(1, "07:45"))                              # the second try works
+        self.assertEqual(len(self.state.notifier.pending), 1)
+        self.assertEqual(len(self.started), 5)
 
     def test_push_after_a_scheduled_run_has_counts_only(self):
         for detail in (False, True):

@@ -29,11 +29,12 @@ PROGRAMS = (str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/loca
 
 def run(customer_id: str, base: Path = config.BASE, now: float = None, sources: dict = None, ask=None) -> dict:
     """One run. It does not raise: `error` says why there was no complete run. A source or a judge that
-    failed is not such an error; those are in `failed` and `judge_error`.
+    failed is not such an error; those are in `failed` and `judge_error`. `no_source` says that none of the
+    configured sources worked, as when the computer woke up before its network did.
     sources: name -> collect function, instead of the real ones. ask: see judge.judge."""
     now = time.time() if now is None else now
-    result = {"error": "", "failed": [], "new": 0, "judged": 0, "left": 0, "cost_usd": 0.0, "judge_error": "",
-              "waiting": 0, "news": 0}
+    result = {"error": "", "failed": [], "no_source": False, "new": 0, "judged": 0, "left": 0, "cost_usd": 0.0,
+              "judge_error": "", "waiting": 0, "news": 0}
     try:
         customer = config.load(customer_id, base)
     except config.ConfigError as e:
@@ -122,6 +123,9 @@ def _collect(customer, store, now, sources, result):
             wrong = "%s failed (%s)" % (name, type(e).__name__)
         store.source_failed(name, wrong, now)
         result["failed"].append(name)
+    # the boards are on this computer, so they say nothing about the others
+    configured = [n for n in names if n != "boards"] or names
+    result["no_source"] = all(n in result["failed"] for n in configured)
     return collected
 
 

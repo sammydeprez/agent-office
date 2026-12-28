@@ -1363,8 +1363,8 @@ class State:
 
     def pm_due(self, now):
         """The customers whose morning run has to start: on weekdays from their run_at on, so also later
-        that day when the computer was asleep, until a run has worked. A run that broke is tried once
-        more, 15 minutes later."""
+        that day when the computer was asleep, until a run has worked. A run that broke, or in which no
+        source worked, is tried once more, 15 minutes later."""
         day, due = time.localtime(now), []
         if day.tm_wday >= 5:
             return due
@@ -1406,7 +1406,7 @@ class State:
         started, error = time.time() if scheduled is None else scheduled, ""
         try:
             result = self.pm_process(customer)
-            error = result["error"]
+            error = result["error"] or ("no source could be reached" if result["no_source"] else "")
             if not error and scheduled is not None:
                 text = f"Follow-ups: {result['waiting']} waiting on you, {result['news']} new"
                 with self.lock:
