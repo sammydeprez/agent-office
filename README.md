@@ -267,12 +267,21 @@ Tokens never go into that file. They are in the macOS Keychain, so this part nee
 name is `agent-office-<id>-<source>`; the command asks for the token without showing it:
 
 ```sh
-security add-generic-password -a "$USER" -s agent-office-acme-jira -w
 security add-generic-password -a "$USER" -s agent-office-acme-gitlab -w
 security add-generic-password -a "$USER" -s agent-office-acme-composio -w     # for Slack
 ```
 
 A GitLab token needs only `read_api`.
+
+That question cuts off what is longer than 128 characters, and Jira Cloud tokens are. Paste this
+line first, then copy the token, then press Enter. It stores what is on the clipboard, prints
+only its length and empties the clipboard:
+
+```sh
+printf 'add-generic-password -U -a "%s" -s agent-office-acme-jira -w "%s"\n' "$USER" "$(pbpaste)" | security -i; security find-generic-password -a "$USER" -s agent-office-acme-jira -w | tr -d '\n' | wc -c; pbcopy < /dev/null
+```
+
+For Jira Cloud, make an API token without scopes: one with scopes needs another address.
 
 **Slack** is read through [Composio](https://composio.dev). Put your Slack member id in `me` as
 `slack`, and this in `sources`:
