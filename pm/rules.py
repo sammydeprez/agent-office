@@ -159,6 +159,11 @@ def _news(store, r, old, seen_before, now, me):
     return "%s: %s; %s" % (key, changes, unread[0][len(key):].lstrip(": "))
 
 
+def finished(status):
+    """Whether a status as written on a board means finished: its first word counts."""
+    return re.match(r"[^a-z]*([a-z]*)", status.lower()).group(1) in FINISHED
+
+
 def board_differences(tickets: list, rows: list) -> list:
     """Tickets that are finished on one side only: the board, or the tracker. A board can list a
     ticket more than once, for example in its history: it differs only when all those rows do."""
@@ -172,7 +177,7 @@ def board_differences(tickets: list, rows: list) -> list:
         if data is None:
             continue
         done = data["category"] == "done"
-        if all((re.match(r"[^a-z]*([a-z]*)", s.lower()).group(1) in FINISHED) != done for s in statuses):
+        if all(finished(s) != done for s in statuses):
             found.append({"key": key, "jira": data["status"], "board": statuses[0], "path": path})
     return found
 

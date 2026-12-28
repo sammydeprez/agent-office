@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from pm import config, http, judge, rules, store  # noqa: E402
+from pm import config, http, judge, rules, run, store  # noqa: E402
 from pm.sources import boards, gitlab, jira  # noqa: E402
 
 DAY = 86400
@@ -1624,6 +1624,231 @@ class JudgeTest(CustomerTest):
         with mock.patch.dict(os.environ, {"PATH": "/nowhere"}), self.assertRaises(judge.JudgeError) as e:
             judge.ask_claude(self.cfg, {}, 0.25)
         self.assertEqual(e.exception.cost, 0.0)
+
+
+def board_row(key="SHOP-142", status="In Progress", path="/w/acme/board.md"):
+    return rec(key, "%s#%s" % (path, key), source="boards", kind="board", text=status,
+               data={"status": status, "path": path})
+
+
+class RunTest(CustomerTest):
+    """Whole runs, with fake sources and a fake Claude."""
+
+    def setUp(self):
+        super().setUp()
+        self.customer(me={"jira": "me-1", "gitlab": 1}, sources={"jira": {}, "gitlab": {}})
+        self.now = time.time()
+        self.found = {"boards": [], "jira": [], "gitlab": []}     # what each source collects, or its error
+        self.meta = {"boards": {"board_problems": []}}
+        self.seen = {}                                            # source -> (position, known) of its last call
+        self.asked = []
+
+    def source(self, name):
+        def collect(customer, position, now, known=()):
+            self.seen[name] = position, list(known)
+            if isinstance(self.found[name], Exception):
+                raise self.found[name]
+            return self.found[name], str(now), self.meta.get(name, {})
+        return collect
+
+    def ask(self, customer, payload, budget):
+        self.asked.append(payload)
+        return {"records": [{"record": m["record"], "part": "waiting_on_you", "summary": "Anna asks"}
+                            for m in payload["new"]]}, 0.01
+
+    def run_once(self, later=0, cid="acme", **more):
+        more = {"sources": {n: self.source(n) for n in self.found}, "ask": self.ask, **more}
+        return run.run(cid, self.base, self.now + later, **more)
+
+    def store(self, cid="acme"):
+        s = store.Store(config.load(cid, self.base))
+        self.addCleanup(s.close)
+        return s
+
+    def live(self):
+        return [i for i in self.store().items(math.inf) if i["state"] != "closed"]
+
+    def test_collected_records_reach_the_list(self):
+        self.found["jira"] = [ticket(ts=self.now), rec("SHOP-142/comment/1", "SHOP-142", self.now, source="jira")]
+        self.found["gitlab"] = [mr(), rec("shop!7/note/1", "shop!7", source="gitlab", kind="reply", mine=True)]
+        self.meta["gitlab"] = {"some_list": [1]}
+        result = self.run_once()
+        self.assertEqual({k: result[k] for k in ("error", "judge_error", "failed", "new", "judged", "left", "waiting", "news")},
+                         {"error": "", "judge_error": "", "failed": [], "new": 4, "judged": 1, "left": 0, "waiting": 1,
+                          "news": 0})
+        self.assertEqual([(i["part"], i["thread"]) for i in self.live()],
+                         [("to_do", "SHOP-142"), ("waiting_on_them", "shop!7"), ("waiting_on_you", "SHOP-142")])
+        s = self.store()
+        self.assertEqual(s.record("gitlab", "shop!7/note/1")["kind"], "reply")
+        self.assertEqual(s.meta("some_list"), [1])
+        row, = s.db.execute("SELECT data FROM runs")
+        self.assertEqual(json.loads(row["data"]), result)
+        # an answer is seen before the judge runs, and a second run judges nothing again
+        self.found["jira"] = [rec("SHOP-142/comment/2", "SHOP-142", self.now + 5, source="jira", kind="reply", mine=True)]
+        result = self.run_once(60)
+        self.assertEqual((result["waiting"], result["judged"], len(self.asked)), (0, 0, 1))
+        self.assertEqual(self.seen["jira"], (str(self.now), ["SHOP-142"]))
+        self.assertEqual(self.seen["gitlab"][1], ["shop!7"])
+
+    def test_only_a_later_run_calls_a_ticket_new(self):
+        self.found["jira"] = [ticket(created=self.now)]
+        self.assertEqual(self.run_once()["news"], 0)
+        self.found["jira"] = [ticket("SHOP-143", created=self.now)]
+        self.assertEqual(self.run_once(60)["news"], 1)
+
+    def test_one_failing_source_does_not_stop_the_others(self):
+        self.found["gitlab"] = [mr()]
+        for wrong, said in ((http.SourceError("Jira refused the login (401)"), "Jira refused the login (401)"),
+                            (RuntimeError("secret plan"), "jira failed (RuntimeError)")):
+            self.found["jira"] = wrong
+            result = self.run_once()
+            self.assertEqual((result["error"], result["failed"]), ("", ["jira"]))
+            sources = self.store().sources()
+            self.assertEqual((sources["jira"]["error"], sources["jira"]["failed_since"]), (said, self.now))
+            self.assertEqual((sources["gitlab"]["error"], sources["gitlab"]["ok_at"]), ("", self.now))
+            self.assertEqual([i["thread"] for i in self.live()], ["shop!7"])
+
+    def test_failed_source_keeps_its_position_and_items(self):
+        self.found["jira"] = [ticket()]
+        self.run_once()
+        self.found["jira"] = http.SourceError("Jira could not be reached")
+        self.run_once(60)
+        self.run_once(120)
+        source = self.store().sources()["jira"]
+        self.assertEqual((source["position"], source["ok_at"], source["failed_since"]), (str(self.now), self.now, self.now + 60))
+        self.assertEqual([i["thread"] for i in self.live()], ["SHOP-142"])
+
+    def test_configured_source_that_does_not_exist_is_an_error_of_that_source(self):
+        self.customer(sources={"chat": {}, "gitlab": {}})
+        self.found["gitlab"] = [mr()]
+        self.assertEqual(self.run_once()["failed"], ["chat"])
+        self.assertIn("chat", self.store().sources()["chat"]["error"])
+        self.assertNotIn("jira", self.seen)         # exists, but this customer does not have it
+        self.assertEqual(len(self.live()), 1)
+
+    def test_board_difference_appears_once_and_goes_away(self):
+        done = ticket(status="Done", category="done", assignee="ben-1")
+        self.found.update(boards=[board_row()], jira=[done])
+        self.run_once()
+        item, = self.live()
+        self.assertEqual((item["part"], item["summary"], item["thread"], item["link"]),
+                         ("news", "SHOP-142: Done in Jira, In Progress on the board", "/w/acme/board.md#SHOP-142",
+                          done["link"]))
+        self.found["jira"] = []                     # compared with the store, not only with this run
+        self.run_once(60)
+        self.assertEqual([i["id"] for i in self.live()], [item["id"]])
+        self.found["boards"] = [board_row(status="Done")]
+        self.run_once(120)
+        self.assertEqual([(i["id"], i["state"], i["closed_by"]) for i in self.store().items(self.now)],
+                         [(item["id"], "closed", "rule")])
+        self.found["boards"] = [board_row()]        # it differs again: that is new
+        self.run_once(180)
+        self.assertEqual(len(self.live()), 1)
+
+    def test_expired_board_difference_returns_only_when_it_changes(self):
+        self.found.update(boards=[board_row()], jira=[ticket(status="Done", category="done")])
+        self.run_once()
+        self.assertEqual(len(self.live()), 1)
+        for later in (8 * DAY, 8 * DAY + 60):
+            self.run_once(later)
+            self.assertEqual(self.live(), [])
+        self.found["boards"] = [board_row(status="In review")]
+        with mock.patch.object(rules, "expire_news"):       # the run is 8 days ahead of the clock of the store
+            self.run_once(8 * DAY + 120)
+        self.assertEqual([i["summary"] for i in self.live()], ["SHOP-142: Done in Jira, In review on the board"])
+
+    def test_board_that_cannot_be_read_or_compared_keeps_its_items(self):
+        self.found.update(boards=[board_row()], jira=[ticket(status="Done", category="done")])
+        self.run_once()
+        self.found["boards"] = []
+        self.meta["boards"] = {"board_problems": [{"path": "/w/acme/board.md", "error": "cannot read the board"}]}
+        self.run_once(60)
+        self.assertEqual(len(self.live()), 1)
+        self.assertEqual(self.store().meta("board_problems"), self.meta["boards"]["board_problems"])
+        self.found["boards"] = http.SourceError("cannot read the folder /w/acme")
+        self.run_once(120)
+        self.assertEqual(len(self.live()), 1)
+        self.found.update(boards=[board_row(status="Done")], jira=http.SourceError("Jira could not be reached"))
+        self.run_once(180)
+        self.assertEqual(len(self.live()), 1)
+
+    def test_jira_is_asked_for_the_tickets_of_the_boards(self):
+        self.found["jira"] = [ticket("SHOP-3", assignee="ben-1")]
+        self.run_once()
+        # SHOP-3 was open when it was last read: asked again before the board is called different
+        self.found.update(boards=[board_row("SHOP-1"), board_row("SHOP-2", "Done"), board_row("SHOP-3", "Done")],
+                          jira=[ticket("SHOP-3", assignee="ben-1", status="Done", category="done")])
+        self.run_once(60)
+        self.assertEqual(self.seen["jira"][1], ["SHOP-1", "SHOP-3"])
+        self.assertEqual(self.live(), [])
+
+    def test_second_run_at_the_same_time_stops(self):
+        inner = []
+
+        def slow(customer, position, now, known=()):
+            inner.append(self.run_once())
+            return [], "", {}
+        self.assertEqual(self.run_once(sources={"boards": slow})["error"], "")
+        self.assertEqual(inner[0]["error"], "already running")
+        self.assertEqual(self.seen, {})
+        self.assertEqual(self.run_once()["error"], "")          # and the lock is free again
+
+    def test_run_opens_only_its_own_database(self):
+        self.customer("globex")
+        self.store("globex").close()
+
+        def folder():
+            return {f.name: (f.stat().st_mtime_ns, f.read_bytes()) for f in (self.base / "globex").iterdir()}
+        before, opened, real = folder(), [], store.Store.__init__
+
+        def init(s, customer):
+            opened.append(customer["id"])
+            real(s, customer)
+        self.found["jira"] = [ticket()]
+        with mock.patch.object(store.Store, "__init__", init):
+            self.assertEqual(self.run_once()["error"], "")
+        self.assertEqual((folder(), opened), (before, ["acme"]))
+        self.assertEqual((self.base / "acme" / "run.lock").stat().st_mode & 0o777, 0o600)
+
+    def test_crash_is_a_result_without_message_text(self):
+        self.found["jira"] = [ticket()]
+        with mock.patch.object(rules, "tickets", side_effect=KeyError("secret plan")):
+            result = self.run_once()
+        self.assertTrue(result["error"].startswith("the run failed (KeyError"), result)
+        self.assertNotIn("secret plan", json.dumps(result))
+        self.assertEqual(self.store().sources(), {})             # the position waits for the next run
+        self.assertEqual(self.run_once()["error"], "")
+        self.assertIn("name is missing", run.run("acme", self.customer(name="").parent)["error"])
+
+    def command(self, claude=None):
+        """`python3 -m pm.run acme` with the short PATH launchd gives, and one message to judge."""
+        self.customer(folders=[str(self.base)])
+        s = self.store()
+        s.put(rec(text="secret plan"))
+        s.close()
+        home = self.base / "home"
+        (home / ".local" / "bin").mkdir(parents=True)
+        if claude:
+            cmd = home / ".local" / "bin" / "claude"
+            cmd.write_text("#!/bin/sh\n" + claude)
+            cmd.chmod(0o755)
+        done = subprocess.run([sys.executable, "-m", "pm.run", "acme", "--base", str(self.base)], capture_output=True,
+                              text=True, timeout=60, cwd=str(Path(run.__file__).parent.parent),
+                              env={"PATH": "/usr/bin:/bin", "HOME": str(home)})
+        self.assertNotIn("secret plan", done.stdout + done.stderr)
+        return done.returncode, json.loads(done.stdout)
+
+    def test_command_finds_claude_outside_the_path(self):
+        code, result = self.command('cat > /dev/null; echo \'{"is_error": false, "total_cost_usd": 0.007, '
+                                    '"structured_output": {"records": [{"record": "r1", "part": "nothing"}]}}\'')
+        self.assertEqual((code, result["error"], result["judge_error"], result["judged"]), (0, "", "", 1))
+
+    def test_missing_claude_is_a_clear_error(self):
+        with mock.patch.dict(os.environ, {"PATH": "/nowhere"}):
+            self.found["jira"] = [rec("SHOP-142/comment/1", "SHOP-142", source="jira")]
+            result = self.run_once(ask=None)
+        self.assertEqual((result["error"], result["left"]), ("", 1))
+        self.assertIn("claude command was not found", result["judge_error"])
 
 
 if __name__ == "__main__":

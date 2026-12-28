@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import urllib.parse
 import subprocess
@@ -33,6 +34,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from pm import config as pm_config, run as pm_run
 
 HERE = Path(__file__).resolve().parent
 
@@ -1201,6 +1204,9 @@ class State:
         self.usage_file, self.cost_sources = None, None      # the demo points these at made-up files
         self.codex_dir = CODEX_SESSIONS if state_dir is None else state_dir / "codex-sessions"
         self.config_path = HERE / "config.json" if state_dir is None else state_dir / "config.json"   # tests and the demo keep their own
+        self.pm_base = pm_config.BASE if state_dir is None else state_dir / "customers"
+        self.pm_lock, self.pm_running = threading.Lock(), set()
+        self.pm_runs = self.load_json("pm-runs.json", {})      # customer -> start times: {"tries": scheduled ones, "done": the last good one}
         # One stable token: the page gets it embedded, hook.sh reads it from this file.
         token_file = (state_dir or STATE_DIR) / "agent-office-token"
         try:
@@ -1354,6 +1360,79 @@ class State:
             self.cache = None
         self.touch()
         return ok, msg
+
+    def pm_due(self, now):
+        """The customers whose morning run has to start: on weekdays from their run_at on, so also later
+        that day when the computer was asleep, until a run has worked. A run that broke is tried once
+        more, 15 minutes later."""
+        day, due = time.localtime(now), []
+        if day.tm_wday >= 5:
+            return due
+        for c in pm_config.customers(self.pm_base):
+            h, m = map(int, c["run_at"].split(":"))
+            start = time.mktime(day[:3] + (h, m, 0, 0, 0, -1))
+            with self.pm_lock:
+                known, running = self.pm_runs.get(c["id"], {}), c["id"] in self.pm_running
+            tries = [t for t in known.get("tries", []) if t >= start]
+            if now >= start and not running and known.get("done", 0) < start and \
+                    (not tries or len(tries) == 1 and now - tries[0] >= 15 * 60):
+                due.append(c["id"])
+        return due
+
+    def pm_tick(self, now):
+        """Called every few seconds: starts the runs that are due."""
+        for customer in self.pm_due(now):
+            self.pm_refresh(customer, now)
+
+    def pm_refresh(self, customer, scheduled=None):
+        """Starts a run for a customer and does not wait for it: (ok, message). The pages are told when it
+        starts and when it ends. `scheduled` is the time of a morning run; only that one gives a push."""
+        if customer not in [c["id"] for c in pm_config.customers(self.pm_base)]:
+            return False, "That customer is not known."
+        with self.pm_lock:
+            if customer in self.pm_running:
+                return False, "A run is already going on."
+            self.pm_running.add(customer)
+            if scheduled is not None:
+                known = self.pm_runs.setdefault(customer, {})
+                known["tries"] = known.get("tries", [])[-1:] + [scheduled]
+                self.save_json("pm-runs.json", self.pm_runs)
+        threading.Thread(target=self.pm_wait, args=(customer, scheduled), daemon=True).start()
+        self.touch()
+        return True, ""
+
+    def pm_wait(self, customer, scheduled):
+        """One run from start to end, in its own thread."""
+        started, error = time.time() if scheduled is None else scheduled, ""
+        try:
+            result = self.pm_process(customer)
+            error = result["error"]
+            if not error and scheduled is not None:
+                text = f"Follow-ups: {result['waiting']} waiting on you, {result['news']} new"
+                with self.lock:
+                    self.notifier.queue(text, text)
+        except Exception as e:         # a broken run must not end the office, or stay "running"
+            error = f"the run could not be started or read ({type(e).__name__})"
+        finally:
+            with self.pm_lock:
+                self.pm_running.discard(customer)
+                if not error:
+                    self.pm_runs.setdefault(customer, {})["done"] = started
+                    self.save_json("pm-runs.json", self.pm_runs)
+            self.touch()
+        if error:
+            print(f"pm: {customer}: {error}", file=sys.stderr, flush=True)
+
+    def pm_process(self, customer):
+        """The run is a process of its own, so that a crash or a hang in it stays there. Returns its result."""
+        with subprocess.Popen([sys.executable, "-m", "pm.run", customer, "--base", str(self.pm_base)], cwd=str(HERE),
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              start_new_session=True) as p:
+            try:
+                return json.loads(p.communicate(timeout=pm_run.LIMIT)[0])
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)       # with the calls to Claude it started
+                return {"error": f"the run took longer than {pm_run.LIMIT / 60:.0f} minutes and was stopped"}
 
     def load_json(self, name, default):
         try:
@@ -2016,6 +2095,10 @@ def main():
                 state.get()
             except Exception as e:     # a bad scan must not end the watch
                 print(f"watch: {e}", file=sys.stderr, flush=True)
+            try:
+                state.pm_tick(time.time())
+            except Exception as e:
+                print(f"pm: the schedule failed ({type(e).__name__})", file=sys.stderr, flush=True)
             time.sleep(5)
     threading.Thread(target=keep_watching, daemon=True).start()
     try:

@@ -5,7 +5,9 @@ import os
 Nothing here touches real data: every test works in a temporary folder, with Herdr and
 notifications switched off.
 """
+import contextlib
 import http.client
+import io
 import json
 import sys
 import tempfile
@@ -14,6 +16,7 @@ import time
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import server  # noqa: E402
@@ -700,6 +703,123 @@ class DemoTest(unittest.TestCase):
         states = {a["name"]: a["state"] for a in d["agents"]}
         self.assertEqual((states["Bo"], states["Remy"], states["Vera"], states["Cora"]), ("working", "working", "working", "blocked"))
         self.assertFalse(d["notify"]["enabled"])
+
+
+class CustomerRunTest(unittest.TestCase):
+    """When the server starts a run for a customer. The run itself is a fake, except in one test."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        old = dict(server.CONFIG["notify"])
+        self.addCleanup(lambda: (server.CONFIG["notify"].clear(), server.CONFIG["notify"].update(old)))
+        server.CONFIG["notify"]["ntfy_url"] = "https://ntfy.invalid/x"
+        self.state = self.office()
+        self.customer("acme")
+        self.started, self.result = [], {"error": "", "waiting": 2, "news": 1}
+
+    def office(self):
+        state = server.State(self.tmp, data_dir=self.tmp / "data", state_dir=self.tmp / "state")
+        state.notifier.deliver = lambda body: self.fail("a push went out")
+        state.pm_process = self.process
+        return state
+
+    def customer(self, cid):
+        folder = self.tmp / "state" / "customers" / cid
+        folder.mkdir(parents=True)
+        (folder / "customer.json").write_text(json.dumps({"name": cid.title(), "folders": [str(self.tmp / "work")]}))
+
+    def process(self, customer):
+        self.started.append(customer)
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+    def at(self, day, hhmm):
+        """A time in the week of Monday 28 December 2026: day 0 is that Monday."""
+        h, m = map(int, hhmm.split(":"))
+        return time.mktime((2026, 12, 28 + day, h, m, 0, 0, 0, -1))
+
+    def settle(self):
+        deadline = time.time() + 30
+        while self.state.pm_running and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.state.pm_running, set())
+
+    def tick(self, now):
+        self.state.pm_tick(now)
+        self.settle()
+
+    def test_due_once_per_weekday(self):
+        self.assertEqual(self.state.pm_due(self.at(0, "07:29")), [])
+        self.assertEqual(self.state.pm_due(self.at(0, "07:30")), ["acme"])
+        self.assertEqual(self.state.pm_due(self.at(5, "07:30")), [])       # Saturday
+        self.assertEqual(self.state.pm_due(self.at(6, "12:00")), [])
+        self.tick(self.at(0, "07:30"))
+        self.assertEqual(self.started, ["acme"])
+        self.assertEqual(self.state.pm_due(self.at(0, "07:31")), [])
+        self.assertEqual(self.state.pm_due(self.at(0, "23:59")), [])
+        self.state = self.office()                                          # a restart does not run it again
+        self.assertEqual(self.state.pm_due(self.at(0, "12:00")), [])
+        self.assertEqual(self.state.pm_due(self.at(1, "07:30")), ["acme"])
+
+    def test_missed_morning_runs_after_waking(self):
+        self.tick(self.at(-3, "07:30"))
+        self.assertEqual(self.state.pm_due(self.at(0, "09:12")), ["acme"])
+
+    def test_broken_run_is_tried_once_more_then_waits(self):
+        for broken in ({"error": "the run failed (KeyError)"}, OSError("no process")):
+            self.state.pm_runs, self.result, self.started = {}, broken, []
+            with contextlib.redirect_stderr(io.StringIO()) as log:
+                self.tick(self.at(0, "07:30"))
+                self.assertEqual(self.state.pm_due(self.at(0, "07:44")), [])
+                self.assertEqual(self.state.pm_due(self.at(0, "07:45")), ["acme"])
+                self.tick(self.at(0, "07:45"))
+            self.assertNotIn("no process", log.getvalue())
+            self.assertEqual(len(self.started), 2)
+            self.assertEqual(self.state.pm_due(self.at(0, "12:00")), [])
+            self.assertEqual(self.state.pm_due(self.at(1, "07:30")), ["acme"])
+            self.assertEqual(self.state.notifier.pending, [])
+
+    def test_push_after_a_scheduled_run_has_counts_only(self):
+        for detail in (False, True):
+            server.CONFIG["notify"]["detail"] = detail
+            self.state.pm_runs, self.state.notifier.pending = {}, []
+            self.assertEqual(self.state.pm_refresh("acme"), (True, ""))
+            self.settle()
+            self.assertEqual(self.state.notifier.pending, [])
+            self.tick(self.at(1, "07:30"))
+            self.assertEqual(self.state.notifier.pending, ["Follow-ups: 2 waiting on you, 1 new"])
+
+    def test_refresh_starts_one_run_at_a_time_and_wakes_the_pages(self):
+        going = threading.Event()
+        self.state.pm_process = lambda customer: going.wait(30) and self.result
+        before = self.state.version
+        self.assertEqual(self.state.pm_refresh("acme"), (True, ""))
+        started = self.state.version
+        self.assertGreater(started, before)
+        self.assertFalse(self.state.pm_refresh("acme")[0])
+        self.assertEqual(self.state.pm_due(self.at(0, "07:30")), [])
+        self.assertFalse(self.state.pm_refresh("globex")[0])
+        self.assertFalse(self.state.pm_refresh("../acme")[0])
+        going.set()
+        self.assertGreater(self.state.wait_for_change(started, 30), started)
+        self.settle()
+
+    def test_run_is_a_process_with_a_time_limit(self):
+        del self.state.pm_process                   # the real one
+        (self.tmp / "work").mkdir()
+        self.assertEqual(self.state.pm_process("acme")["error"], "")
+        self.assertTrue((self.tmp / "state" / "customers" / "acme" / "pm.db").is_file())
+        with mock.patch.object(server.pm_run, "LIMIT", 0.01):
+            self.assertIn("took longer", self.state.pm_process("acme")["error"])
+
+    def test_without_customers_nothing_runs(self):
+        state = server.State(self.tmp, data_dir=self.tmp / "data2", state_dir=self.tmp / "state2")
+        state.pm_tick(self.at(0, "07:30"))
+        self.assertEqual((state.pm_running, state.version), (set(), 0))
+        self.assertFalse((self.tmp / "data2").exists() or (self.tmp / "state2" / "customers").exists())
 
 
 class UsageTest(unittest.TestCase):
