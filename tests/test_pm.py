@@ -1525,7 +1525,7 @@ class SlackTest(CustomerTest):
 
     def collect(self, position=None, now=NOW, **more):
         """(records by text, position, meta). Without a position only the last days are read."""
-        position = json.dumps({"at": now - 60}) if position is None else position
+        position = json.dumps({"from": now - 60 - DAY}) if position is None else position
         records, position, meta = slack.collect({"id": "acme", **self.settings(**more)}, position, now)
         self.assertEqual(len({r["key"] for r in records}), len(records))
         return {r["text"]: r for r in records}, position, meta
@@ -1594,8 +1594,53 @@ class SlackTest(CustomerTest):
         self.assertEqual(set(self.collect()[0]), {"m%d" % n for n in range(45)})
         sizes = [a["count"] for a in self.fake.used("SLACK_SEARCH_MESSAGES")]
         self.assertTrue(2 in sizes and sizes[sizes.index(2):].count(16), sizes)         # and back to big ones
-        self.fake.fits = lambda tool, rows: not any(r.get("text") == "m20" for r in rows)
-        self.fails("too big")
+
+    def test_slack_message_too_big_is_named_and_skipped(self):
+        for n in range(150):
+            self.fake.say("m%d" % n, ts=NOW - 5000 + n)
+        everything = {"m%d" % n for n in range(150)}
+        for big, lost, said in (({"m20"}, {"m20"}, "1 Slack message was too big to read"),
+                                ({"m0", "m149"}, {"m0", "m148", "m149"}, "3 Slack messages were too big to read"),
+                                # a page of one message after the hundredth does not exist
+                                ({"m100"}, {"m100", "m101"}, "2 Slack messages were too big to read")):
+            self.fake.fits = lambda tool, rows: not any(r.get("text") in big for r in rows)
+            got, position, meta = self.collect()
+            self.assertEqual((everything - set(got), meta["incomplete"]), (lost, said))
+            self.assertEqual(json.loads(position)["from"], NOW - DAY)
+        old = "5.000001"                            # in a thread from before the first day
+        self.fake.messages.clear()
+        self.fake.say("and?", thread=old)
+        self.fake.threads["C1", old] = [{"ts": old, "user": "U2", "text": "big"}]
+        self.fake.fits = lambda tool, rows: not any(r.get("text") == "big" for r in rows)
+        got, _, meta = self.collect()
+        self.assertEqual((set(got), meta["incomplete"]), ({"and?"}, "1 Slack message was too big to read"))
+
+    def test_slack_retries_a_timeout_once(self):
+        real, sent = http._request, []
+
+        def request(url, headers, body, parse, timeout):
+            sent.append(json.loads(body)["method"])
+            if len(sent) in broken:
+                raise http.NoAnswer("did not answer in time")
+            return real(url, headers, body, parse, timeout)
+        self.fake.say("hello")
+        with mock.patch.object(http, "_request", request):
+            for broken in ({1, 5, 8}, {4}):
+                self.assertEqual(set(self.collect()[0]), {"hello"})
+                del sent[:]
+            broken = {4, 5}
+            self.assertRegex(self.fails("did not answer in time"), "^Slack ")
+            self.assertEqual(len(sent), 5)
+        self.fake.http_status = 500                 # an answer is not a timeout
+        before = len(self.fake.methods)
+        self.fails("500")
+        self.assertEqual(len(self.fake.methods), before + 1)
+        real_ask = http._ask                        # and what counts as one: nobody there, or cut off halfway
+        with mock.patch.object(http, "COMPOSIO", "http://127.0.0.1:1"), self.assertRaises(http.NoAnswer):
+            http.composio("SLACK_LIST_CONVERSATIONS", {}, "slack_acme", TOKEN)
+        with mock.patch.object(http, "COMPOSIO_TIMEOUT", 0.05), mock.patch.object(http, "_ask", lambda *a: time.sleep(0.3) or real_ask(*a)), \
+                self.assertRaises(http.NoAnswer):
+            http.composio("SLACK_LIST_CONVERSATIONS", {}, "slack_acme", TOKEN)
 
     def test_slack_never_goes_past_the_last_page_slack_gives(self):
         for n in range(40):
@@ -1645,7 +1690,9 @@ class SlackTest(CustomerTest):
         days = [a["query"][3:] for a in self.fake.used("SLACK_SEARCH_MESSAGES")]
         self.assertEqual((days[0], days[-1], len(days)), (slack_day(NOW - 14 * DAY), tomorrow, 16))
         del self.fake.calls[:]
-        self.collect(json.dumps({"at": NOW - 4 * DAY}))             # from the last success minus one day
+        self.assertEqual(json.loads(self.collect("", NOW - 4 * DAY)[1])["from"], NOW - 5 * DAY)
+        del self.fake.calls[:]
+        self.collect(json.dumps({"from": NOW - 5 * DAY}))           # from the last success minus one day
         days = [a["query"][3:] for a in self.fake.used("SLACK_SEARCH_MESSAGES")]
         self.assertEqual((days[0], days[-1], len(days)), (slack_day(NOW - 5 * DAY), tomorrow, 7))
 
@@ -1828,6 +1875,47 @@ class SlackTest(CustomerTest):
         for n in range(5):
             self.fake.say("day %d?" % n, ts=NOW + n * DAY + 60)
         self.assertEqual(set(self.day(NOW + 4 * DAY + 120)[1]), {"day %d?" % n for n in range(5)})
+
+    def test_slack_catches_up_over_several_runs(self):
+        self.day()
+        now, clock = NOW + 9 * DAY, [0.0]
+        for n in range(9):
+            self.fake.say("day %d?" % n, ts=NOW + n * DAY + 60, user="U3" if n == 4 else "U2")
+
+        def slow(tool, a):
+            clock[0] += 60 if tool == "SLACK_SEARCH_MESSAGES" else 0
+        self.fake.wrong, runs = slow, []
+        with mock.patch.object(slack, "monotonic", lambda: clock[0]), mock.patch.object(slack, "LIMIT", 60 * 3):
+            while len(runs) < 10:
+                result, items = self.day(now + len(runs) * 60)
+                source = self.s.sources()["slack"]
+                runs.append((len(items), source["error"]))
+                self.assertEqual(set(items), {"day %d?" % n for n in range(len(items))})        # oldest first, no gap
+                self.assertEqual((result["failed"], result["no_source"], result["error"]), ([], False, ""))
+                self.assertIsNone(self.s.meta("incomplete"))
+                if not source["error"]:
+                    break
+        # three days a run, from the day before the last good run; the time was up before the author of day 4 was known
+        upto = [slack.date.fromtimestamp(NOW + n * DAY) for n in (1, 3, 6, 9)]
+        self.assertEqual(runs[:-1], [(n, "Slack is read up to %d %s, the rest follows at the next check" % (d.day, d.strftime("%B")))
+                                    for n, d in zip((2, 4, 7, 9), upto)])
+        self.assertEqual((runs[-1], source["failed_since"]), ((9, ""), None))
+
+        # both texts go together, and a run that reads only one day still gets on
+        self.fake.say("too big", ts=NOW - 60)
+        self.fake.fits = lambda tool, rows: not any(r.get("text") == "too big" for r in rows)
+        with mock.patch.object(slack, "monotonic", lambda: clock[0]), mock.patch.object(slack, "LIMIT", 800):
+            meta = self.collect(json.dumps({"from": NOW - DAY}), now)[2]
+            self.assertRegex(meta["incomplete"], "^Slack is read up to .* next check. 1 Slack message was too big to read$")
+        self.fake.messages.clear()              # no authors to look up: one search fills the time
+        with mock.patch.object(slack, "monotonic", lambda: clock[0]), mock.patch.object(slack, "LIMIT", 60):
+            position, starts = json.dumps({"from": NOW + DAY}), []
+            for _ in range(3):
+                starts.append(json.loads(position)["from"])
+                position = self.collect(position, now)[1]
+            self.assertEqual([slack_day(t) for t in starts], [slack_day(NOW + n * DAY) for n in (1, 2, 3)])
+        with mock.patch.object(slack, "monotonic", lambda: clock[0]), mock.patch.object(slack, "LIMIT", 0):
+            self.fails("longer than")               # not one complete day
 
     def test_slack_failure_halfway_saves_nothing(self):
         self.day()

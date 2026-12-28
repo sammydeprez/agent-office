@@ -277,7 +277,7 @@ A GitLab token needs only `read_api`.
   from another workspace than `workspace_url` stops the source, and nothing is saved.
 - A check reads your own channels and chats. Messages of bots are left out, unless a person
   replied in their thread or they mention you. The first check goes back 14 days and can take
-  20 minutes.
+  20 minutes. What does not fit follows at the next check, and the page says so.
 - Settings lists the channels a check found, each with a switch; one that is off is not read
   (`off` in `sources.slack`).
 - The Composio key can do more than read Slack. This code only ever asks for the five reading

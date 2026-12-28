@@ -37,6 +37,10 @@ class SourceError(Exception):
         self.status = status
 
 
+class NoAnswer(SourceError):
+    """A timeout, or a connection that failed: it can work the next time."""
+
+
 class NotThere(SourceError):
     """Slack does not know this user or thread."""
 
@@ -77,7 +81,7 @@ def _request(url, headers, body, parse, timeout):
     worker.start()
     worker.join(timeout)
     if not answers:
-        raise SourceError("did not answer in time")
+        raise NoAnswer("did not answer in time")
     if isinstance(answers[0], SourceError):
         raise answers[0]
     return answers[0]
@@ -103,7 +107,7 @@ def _ask(url, headers, body, parse, timeout):
             what = FAILURES.get(status, "answered with an error")
         failed = SourceError("%s (%d)" % (what, status), status)
     except (OSError, http.client.HTTPException):
-        failed = SourceError("could not be reached")
+        failed = NoAnswer("could not be reached")
     except Exception:
         failed = SourceError("sent an answer that cannot be read, or the request could not be made")
     return failed
@@ -128,7 +132,7 @@ def composio(tool: str, arguments: dict, account: str, key: str) -> dict:
         except SourceError as e:
             if e.status == 404 and not again:       # the session has ended
                 continue
-            failed = SourceError("is read through Composio, which %s" % e, e.status)
+            failed = type(e)("is read through Composio, which %s" % e, e.status)
         raise failed
     return _data(answer)
 
