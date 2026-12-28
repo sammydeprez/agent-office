@@ -251,6 +251,22 @@ class StoreTest(CustomerTest):
         self.assertEqual(self.s.put(r), "same")
         self.assertEqual(self.s.record("slack", "m1")["text"], "")
 
+    def test_purge_removes_text_of_messages_without_an_item(self):
+        nothing, waiting, linked = rec("m1"), rec("m2"), rec("m3")
+        ticket = rec("A-1", "A-1", source="jira", kind="ticket")
+        self.add(linked)
+        for r in (nothing, waiting, ticket):
+            self.s.put(r)
+        self.s.mark_judged([nothing, linked])
+        self.s.purge(time.time() + 29 * DAY)
+        self.assertEqual(self.s.record("slack", "m1"), nothing)
+        self.s.purge(time.time() + 31 * DAY)
+        self.assertEqual(self.s.record("slack", "m1")["text"], "")
+        self.assertEqual(self.s.put(nothing), "same")
+        self.assertEqual(self.s.unjudged(), [waiting])
+        self.assertEqual(self.s.record("slack", "m3"), linked)
+        self.assertEqual(self.s.record("jira", "A-1"), ticket)
+
     def test_failed_source_keeps_its_position_and_first_failure(self):
         self.s.source_ok("jira", "p1", 10.0)
         self.s.source_failed("jira", "refused", 20.0)

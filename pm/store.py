@@ -22,7 +22,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS records (
     id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL,
     author TEXT, mine INTEGER NOT NULL, ts REAL NOT NULL, link TEXT, text TEXT NOT NULL, data TEXT NOT NULL,
-    hash TEXT NOT NULL, judged INTEGER NOT NULL, UNIQUE (source, key));
+    hash TEXT NOT NULL, judged_at REAL, UNIQUE (source, key));
 CREATE INDEX IF NOT EXISTS records_thread ON records (thread);
 CREATE TABLE IF NOT EXISTS items (
     id INTEGER PRIMARY KEY, part TEXT NOT NULL, "group" TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL,
@@ -92,13 +92,13 @@ class Store:
         values = [record[k] for k in RECORD]
         values[RECORD.index("mine")] = int(bool(record["mine"]))
         values[RECORD.index("data")] = json.dumps(record["data"])
-        values += [new, int(record["kind"] != "message")]
+        values += [new, None]            # new text is not judged yet
         with self.writing():
             old = self.db.execute("SELECT id, hash FROM records WHERE source = ? AND key = ?",
                                   (record["source"], record["key"])).fetchone()
             if old and old["hash"] == new:
                 return "same"
-            columns = RECORD + ("hash", "judged")
+            columns = RECORD + ("hash", "judged_at")
             if old:
                 self.db.execute("UPDATE records SET %s WHERE id = ?" % ", ".join(c + " = ?" for c in columns),
                                 values + [old["id"]])
@@ -117,13 +117,14 @@ class Store:
             (thread, source))]
 
     def unjudged(self) -> list:
-        return [as_record(r) for r in self.db.execute("SELECT * FROM records WHERE judged = 0 ORDER BY ts, id")]
+        return [as_record(r) for r in self.db.execute(
+            "SELECT * FROM records WHERE kind = 'message' AND judged_at IS NULL ORDER BY ts, id")]
 
     def mark_judged(self, records: list) -> None:
         with self.writing():
             for r in records:       # the hash: a message edited since it was read has to be judged again
-                self.db.execute("UPDATE records SET judged = 1 WHERE source = ? AND key = ? AND hash = ?",
-                                (r["source"], r["key"], digest(r)))
+                self.db.execute("UPDATE records SET judged_at = ? WHERE source = ? AND key = ? AND hash = ? "
+                                "AND judged_at IS NULL", (time.time(), r["source"], r["key"], digest(r)))
 
     # --- items
 
@@ -263,13 +264,14 @@ class Store:
         self.db.execute("INSERT INTO runs (at, data) VALUES (?, ?)", (time.time(), json.dumps(fields)))
 
     def purge(self, now) -> None:
-        """Remove the text of what was closed 30 days ago. The record and its hash stay, so that it is
-        not collected again. Text that another item still needs, or that is not judged yet, stays too."""
+        """Remove the text of what was closed 30 days ago, and of messages that were judged 30 days ago and
+        never became an item. The record and its hash stay, so that it is not collected again. Text that
+        another item still needs, or that is not judged yet, stays too."""
         before = now - 30 * DAY
         with self.writing():
             self.db.execute("UPDATE items SET draft = '' WHERE closed_at <= ? AND draft != ''", (before,))
             self.db.execute("""
-                UPDATE records SET text = '' WHERE judged = 1 AND text != ''
-                AND id IN (SELECT record_id FROM item_records)
+                UPDATE records SET text = '' WHERE text != '' AND (kind != 'message' OR judged_at IS NOT NULL)
+                AND (id IN (SELECT record_id FROM item_records) OR judged_at <= ?)
                 AND id NOT IN (SELECT l.record_id FROM item_records l JOIN items i ON i.id = l.item_id
-                               WHERE i.closed_at IS NULL OR i.closed_at > ?)""", (before,))
+                               WHERE i.closed_at IS NULL OR i.closed_at > ?)""", (before, before))
