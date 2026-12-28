@@ -263,17 +263,32 @@ security add-generic-password -a "$USER" -s agent-office-acme-gitlab -w
 security add-generic-password -a "$USER" -s agent-office-acme-composio -w     # for Slack
 ```
 
-A GitLab token needs only `read_api`. Slack is meant to be read through
-[Composio](https://composio.dev), but this version has no Slack source yet: a customer that
-lists `slack` sees it as failed. Settings lists the Slack channels a check found, each with a
-switch; one that is off is not read.
+A GitLab token needs only `read_api`.
+
+**Slack** is read through [Composio](https://composio.dev). Put your Slack member id in `me` as
+`slack`, and this in `sources`:
+
+```json
+"slack": { "account": "<the Composio account>", "workspace_url": "https://<workspace>.slack.com",
+           "skip_users": ["<member id of an app to ignore>"] }
+```
+
+- `account` is required: without it Composio could pick the Slack of another customer. A message
+  from another workspace than `workspace_url` stops the source, and nothing is saved.
+- A check reads your own channels and chats. Messages of bots are left out, unless a person
+  replied in their thread or they mention you. The first check goes back 14 days and can take
+  20 minutes.
+- Settings lists the channels a check found, each with a switch; one that is off is not read
+  (`off` in `sources.slack`).
+- The Composio key can do more than read Slack. This code only ever asks for the five reading
+  tools in `ALLOWED_TOOLS` in `pm/http.py`.
 
 **What leaves your computer.**
 
 - The new messages and comments go to Claude, through the `claude` command and your own
   subscription, together with earlier messages in the same thread. That call has no tools and
   no connectors.
-- Slack text will also pass through Composio.
+- Slack text also passes through Composio.
 - The push after the morning check holds counts only.
 
 **Limits to know.**

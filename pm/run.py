@@ -18,11 +18,11 @@ from pathlib import Path
 
 from pm import config, judge, rules
 from pm.http import SourceError
-from pm.sources import boards, gitlab, jira
+from pm.sources import boards, gitlab, jira, slack
 from pm.store import Store
 
 LIMIT = 30 * 60         # seconds; a run that takes longer is killed, and everything it saved stays
-SOURCES = {"boards": boards.collect, "jira": jira.collect, "gitlab": gitlab.collect}
+SOURCES = {"boards": boards.collect, "jira": jira.collect, "gitlab": gitlab.collect, "slack": slack.collect}
 # launchd starts the office with a short PATH, and these are where `claude` gets installed
 PROGRAMS = (str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin")
 

@@ -23,7 +23,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from pm import config, http, judge, rules, run, store  # noqa: E402
-from pm.sources import boards, gitlab, jira  # noqa: E402
+from pm.sources import boards, gitlab, jira, slack  # noqa: E402
 
 DAY = 86400
 
@@ -1387,6 +1387,459 @@ class SourceTest(CustomerTest):
             self.assertEqual(meta, {"board_problems": [{"path": path, "error": error}]})
         with self.assertRaisesRegex(http.SourceError, "gone"):      # a folder that is not there
             boards.collect({"folders": [str(self.base / "gone")]}, "", NOW)
+
+
+class FakeSlack:
+    """A local MCP server that answers like Composio does for Slack, about made-up conversations."""
+
+    def __init__(self, test, account="slack_acme"):
+        fake, self.account = self, account
+        self.messages, self.threads = [], {}        # what the search finds; (channel, ts) -> messages of a thread
+        self.conversations = [{"id": "C1", "name": "webshop"}, {"id": "D1", "is_im": True, "user": "U2"},
+                              {"id": "G1", "name": "mpdm-me--anna--ben-1", "is_mpim": True}]
+        self.users = {"U1": "Kim", "U2": "Anna", "U3": "Ben", "UB": "Alerts", "UJ": "Jira"}
+        self.bots = {"UB", "UJ"}
+        self.fits = lambda tool, found: True        # whether an answer with these rows is given whole
+        self.wrong = lambda tool, arguments: None   # an error text instead of the answer
+        self.events, self.http_status, self.sessions = False, None, 0
+        self.live, self.methods, self.calls, self.headers = set(), [], [], []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fake.methods.append(body["method"])
+                fake.headers.append(dict(self.headers))
+                if fake.http_status:
+                    return self.reply(fake.http_status, "bad key " + TOKEN)
+                if body["method"] == "initialize":
+                    fake.sessions += 1
+                    fake.live = {"s%d" % fake.sessions}
+                    return self.reply(200, self.rpc(body, {"protocolVersion": "2025-06-18"}), {"Mcp-Session-Id": "s%d" % fake.sessions})
+                if self.headers["Mcp-Session-Id"] not in fake.live:
+                    return self.reply(404, "")
+                if body["method"] != "tools/call":
+                    return self.reply(202, "")
+                call = body["params"]["arguments"]
+                tool, = call["tools"]
+                assert body["params"]["name"] == "COMPOSIO_MULTI_EXECUTE_TOOL" and call["sync_response_to_workbench"] is False
+                fake.calls.append((tool["tool_slug"], tool["account"], tool["arguments"]))
+                said = {"data": {"results": [{"response": fake.respond(*fake.calls[-1])}]}, "error": None}
+                self.reply(200, self.rpc(body, {"content": [{"type": "text", "text": json.dumps(said, ensure_ascii=False)}]}))
+
+            def rpc(self, body, result):
+                return json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}, ensure_ascii=False)
+
+            def reply(self, status, text, headers=()):
+                kind = "application/json"
+                if fake.events and text and status == 200:
+                    other = json.dumps({"jsonrpc": "2.0", "method": "notifications/message"})
+                    text, kind = "".join("event: message\r\ndata: %s\r\n\r\n" % t for t in (other, text)), "text/event-stream"
+                data = text.encode()
+                self.send_response(status)
+                for name, value in {"Content-Type": kind, "Content-Length": str(len(data)), **dict(headers)}.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        test.addCleanup(server.server_close)
+        test.addCleanup(server.shutdown)
+        self.url = "http://127.0.0.1:%d" % server.server_address[1]
+
+    def respond(self, tool, account, arguments):
+        wrong = self.wrong(tool, arguments)
+        if account != self.account:
+            wrong = "no such account"
+        if wrong:
+            return {"successful": False, "error": wrong, "data": {}}
+        rows, data = self.answer(tool, arguments)
+        if rows is None:
+            return {"successful": False, "error": data, "data": {}}
+        if not self.fits(tool, rows):
+            return {"successful": True, "error": None, "data_preview": data}
+        return {"successful": True, "error": None, "data": data}
+
+    def answer(self, tool, a):
+        if tool == "SLACK_SEARCH_MESSAGES":
+            day, *out = a["query"].split()
+            out = [o[len("-in:#"):] for o in out]
+            found = sorted((m for m in self.messages if "on:" + m["filed"] == day and m["channel"]["name"] not in out),
+                           key=lambda m: float(m["ts"]))
+            assert (a["sort"], a["sort_dir"]) == ("timestamp", "asc")
+            rows = found[(a["page"] - 1) * a["count"]:][:a["count"]]
+            return rows, {"messages": {"total": len(found), "matches": [{k: v for k, v in m.items() if k != "filed"} for m in rows]}}
+        if tool == "SLACK_LIST_CONVERSATIONS":
+            found, name = [c for c in self.conversations if bool(c.get("is_im") or c.get("is_mpim")) == (a["types"] == "im,mpim")], "channels"
+        elif tool == "SLACK_FETCH_MESSAGE_THREAD_FROM_A_CONVERSATION":
+            if (a["channel"], a["ts"]) not in self.threads:
+                return None, "Slack said: thread_not_found"
+            found, name = self.threads[a["channel"], a["ts"]], "messages"
+        else:
+            if a["user"] not in self.users:
+                return None, "Slack said: user_not_found"
+            return [a], {"user": {"id": a["user"], "name": "handle", "real_name": self.users[a["user"]], "is_bot": a["user"] in self.bots}}
+        start = int(a.get("cursor") or 0)
+        end = start + a["limit"]
+        return found[start:end], {name: found[start:end], "response_metadata": {"next_cursor": str(end) if end < len(found) else ""}}
+
+    def say(self, text, channel="C1", ts=None, user="U2", thread=None, filed=None, host="chat.acme.example", **more):
+        """Someone writes something, by default one second after the last message. Returns its ts as Slack writes it."""
+        ts = "%.6f" % (NOW - 3600 + len(self.messages) if ts is None else ts)
+        assert (channel, ts) not in [(m["channel"]["id"], m["ts"]) for m in self.messages]
+        link = "https://%s/archives/%s/p%s" % (host, channel, ts.replace(".", ""))
+        names = {c["id"]: c.get("name") or c.get("user") for c in self.conversations}
+        where = {"id": channel, "name": names.get(channel, "other-" + channel.lower()), "is_im": channel[0] == "D",
+                 "is_mpim": channel[0] == "G"}
+        self.messages.append({
+            "channel": where, "ts": ts, "text": text, "user": user, "username": "handle",
+            "permalink": link + ("?thread_ts=%s&cid=%s" % (thread, channel) if thread else ""),
+            "filed": filed or slack_day(float(ts)), **more})
+        return ts
+
+    def used(self, tool):
+        return [a for slug, _, a in self.calls if slug == tool]
+
+
+def slack_day(ts):
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+class SlackTest(CustomerTest):
+    def setUp(self):
+        super().setUp()
+        self.fake = FakeSlack(self)
+        self.slept = []
+        for where, name, value in ((config, "secret", mock.Mock(return_value=TOKEN)), (http, "COMPOSIO", self.fake.url),
+                                   (slack, "sleep", self.slept.append)):
+            patcher = mock.patch.object(where, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def settings(self, **more):
+        return {"me": {"slack": "U1"}, "sources": {"slack": {
+            "account": "slack_acme", "workspace_url": "https://chat.acme.example/", **more}}}
+
+    def collect(self, position=None, now=NOW, **more):
+        """(records by text, position, meta). Without a position only the last days are read."""
+        position = json.dumps({"at": now - 60}) if position is None else position
+        records, position, meta = slack.collect({"id": "acme", **self.settings(**more)}, position, now)
+        self.assertEqual(len({r["key"] for r in records}), len(records))
+        return {r["text"]: r for r in records}, position, meta
+
+    def fails(self, wrong, **more):
+        with self.assertRaisesRegex(http.SourceError, wrong) as caught:
+            self.collect(**more)
+        self.assertNotIn(TOKEN, str(caught.exception))
+        return str(caught.exception)
+
+    # --- the call
+
+    def test_composio_refuses_tools_not_on_the_list(self):
+        for tool in ("SLACK_SEND_MESSAGE", "slack_search_messages", "", None, ["SLACK_SEARCH_MESSAGES"]):
+            with self.assertRaises(http.SourceError, msg=tool):
+                http.composio(tool, {}, "slack_acme", TOKEN)
+        one = {"tool_slug": "SLACK_LIST_CONVERSATIONS", "account": "slack_acme", "arguments": {}}
+        for tools in ([one, one], [one, {**one, "tool_slug": "SLACK_SEND_MESSAGE"}], []):      # and right before sending
+            with self.assertRaises(http.SourceError):
+                http._rpc("tools/call", {"name": http.EXECUTE, "arguments": {"tools": tools}}, TOKEN, None)
+        with self.assertRaises(http.SourceError):
+            http._rpc("tools/call", {"name": "COMPOSIO_REMOTE_BASH_TOOL", "arguments": {"tools": [one]}}, TOKEN, None)
+        self.assertEqual(self.fake.methods, [])
+        self.assertFalse([t for t in http.ALLOWED_TOOLS if not re.match("SLACK_(SEARCH|LIST|FETCH|RETRIEVE)_", t)])
+
+    def test_composio_refuses_a_missing_account(self):
+        for account in ("", " ", None):
+            with self.assertRaisesRegex(http.SourceError, "account"):
+                http.composio("SLACK_LIST_CONVERSATIONS", {}, account, TOKEN)
+            self.fails("account", account=account)
+        self.assertEqual(self.fake.methods, [])
+
+    def test_composio_preview_is_never_data(self):
+        self.fake.fits = lambda tool, rows: False
+        with self.assertRaises(http.AnswerTooBig):
+            http.composio("SLACK_RETRIEVE_DETAILED_USER_INFORMATION", {"user": "U1"}, "slack_acme", TOKEN)
+
+    def test_composio_reads_json_and_events_in_one_session(self):
+        words = "a\u2028b\x85c \u00e9"             # a line end to Python, not to an event stream
+        self.fake.users["U2"] = words
+        for self.fake.events in (False, True):
+            got = http.composio("SLACK_RETRIEVE_DETAILED_USER_INFORMATION", {"user": "U2"}, "slack_acme", TOKEN)
+            self.assertEqual(got["user"]["real_name"], words)
+        self.assertEqual(self.fake.methods, ["initialize", "notifications/initialized", "tools/call", "tools/call"])
+        self.fake.live = set()                      # the session ended: one new one
+        http.composio("SLACK_RETRIEVE_DETAILED_USER_INFORMATION", {"user": "U2"}, "slack_acme", TOKEN)
+        self.assertEqual(self.fake.sessions, 2)
+
+    def test_composio_errors_hold_no_key_and_no_answer(self):
+        self.fake.wrong = lambda tool, arguments: "it says: secret words " + TOKEN
+        self.assertNotIn("secret words", self.fails("^Slack "))
+        self.fake.wrong = lambda tool, arguments: "Slack said: missing_scope"
+        self.fails("missing_scope")
+        self.fake.http_status = 401
+        self.assertEqual(self.fails("401"), "Slack is read through Composio, which refused the login (401)")
+        self.assertTrue(all(h.get("X-Consumer-Api-Key", h.get("x-consumer-api-key")) == TOKEN for h in self.fake.headers))
+
+    # --- reading a day
+
+    def test_slack_halves_the_page_until_the_answer_is_complete(self):
+        for n in range(45):
+            self.fake.say("m%d" % n, ts=NOW - 5000 + n)
+        # around the 21st message only small pages fit, and the list of conversations has to be cut up as well
+        self.fake.fits = lambda tool, rows: len(rows) <= (2 if any(r.get("text") in ("m20", "m25") for r in rows) else
+                                                          1 if tool == "SLACK_LIST_CONVERSATIONS" else 16)
+        self.assertEqual(set(self.collect()[0]), {"m%d" % n for n in range(45)})
+        sizes = [a["count"] for a in self.fake.used("SLACK_SEARCH_MESSAGES")]
+        self.assertTrue(2 in sizes and sizes[sizes.index(2):].count(16), sizes)         # and back to big ones
+        self.fake.fits = lambda tool, rows: not any(r.get("text") == "m20" for r in rows)
+        self.fails("too big")
+
+    def test_slack_never_goes_past_the_last_page_slack_gives(self):
+        for n in range(40):
+            self.fake.say("m%d" % n, ts=NOW - 5000 + n)
+        with mock.patch.object(slack, "PAGES", 2):
+            self.fails("too many messages")
+        whole = self.fake.answer
+        self.fake.answer = lambda tool, a: whole(tool, a) if a.get("page", 1) < 2 else ([], {"messages": {"total": 40, "matches": []}})
+        self.fails("not give all messages")
+
+    def test_slack_leaves_out_busy_channels_that_are_not_mine(self):
+        def queries():
+            found = [a["query"].split(" ", 1)[1:] for a in self.fake.used("SLACK_SEARCH_MESSAGES")]
+            del self.fake.calls[:]
+            return found
+        for n in range(20):
+            self.fake.say("noise", "C8", NOW - 5000 + n)
+        self.fake.say("mine")
+        got, position, _ = self.collect()
+        self.assertEqual(list(got), ["mine"])
+        self.assertEqual(queries()[-1], ["-in:#other-c8"])
+        self.collect(position)                      # kept for the next run
+        self.assertEqual({tuple(q) for q in queries()}, {("-in:#other-c8",)})
+
+        self.fake.conversations.append({"id": "C8", "name": "renamed"})        # I joined it
+        got, later, _ = self.collect(position)
+        self.assertEqual((set(got), {tuple(q) for q in queries()}), ({"mine", "noise"}, {()}))
+        self.assertNotIn("C8", later)
+        self.fake.conversations[-1] = {"id": "C7", "name": "other-c8"}          # or one of mine has its name now
+        self.assertEqual(set(self.collect(position)[0]), {"mine"})
+        self.assertEqual({tuple(q) for q in queries()}, {()})
+
+        self.fake.say("noise", "C5", NOW - 4500)
+        self.fake.messages[-1]["channel"]["name"] = "x from:me"                 # a name that could change the query
+        for n in range(40):
+            self.fake.say("noise", "C9%d" % n, NOW - 4000 + n)
+        self.assertEqual(set(self.collect()[0]), {"mine"})
+        most = max(queries(), key=lambda q: len(" ".join(q)))[0].split()
+        self.assertEqual(len(most), 30)
+        self.assertTrue(all(re.fullmatch(r"-in:#other-c\w+", w) for w in most), most)
+
+    def test_slack_reads_the_day_after_too(self):
+        tomorrow, late = slack_day(NOW + DAY), NOW - 60
+        self.fake.say("late", ts=late, filed=tomorrow)
+        got = self.collect("")[0]
+        self.assertEqual(got["late"]["ts"], late)
+        days = [a["query"][3:] for a in self.fake.used("SLACK_SEARCH_MESSAGES")]
+        self.assertEqual((days[0], days[-1], len(days)), (slack_day(NOW - 14 * DAY), tomorrow, 16))
+        del self.fake.calls[:]
+        self.collect(json.dumps({"at": NOW - 4 * DAY}))             # from the last success minus one day
+        days = [a["query"][3:] for a in self.fake.used("SLACK_SEARCH_MESSAGES")]
+        self.assertEqual((days[0], days[-1], len(days)), (slack_day(NOW - 5 * DAY), tomorrow, 7))
+
+    def test_slack_rate_limit_waits_then_fails_clearly(self):
+        said = []
+        self.fake.wrong = lambda tool, a: "ratelimited" if tool == "SLACK_SEARCH_MESSAGES" and said.append(1) is None and len(said) < 3 else None
+        self.fake.say("hello")
+        self.assertEqual(set(self.collect()[0]), {"hello"})
+        self.assertEqual(self.slept, [35, 35])
+        del said[:]
+        self.fake.wrong = lambda tool, a: said.append(1) or "ratelimited"
+        self.fails("limiting requests")
+        self.assertEqual(len(said), 3)
+        # the limit of the whole source counts the waits too
+        clock = [0.0]
+        self.fake.wrong = lambda tool, a: "ratelimited" if len(self.fake.calls) % 2 else None
+        del self.fake.calls[:]
+        with mock.patch.object(slack, "monotonic", lambda: clock[0]), \
+                mock.patch.object(slack, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)), \
+                mock.patch.object(slack, "LIMIT", 100):
+            self.fails("longer than")
+        self.assertLessEqual(clock[0], 100)
+
+    # --- whose messages
+
+    def test_slack_stops_on_the_wrong_workspace(self):
+        self.fake.say("mine")
+        for host in ("chat.globex.example", "chat.acme.example.globex.example", "chat.acme.example@globex.example"):
+            self.fake.say("theirs", "C8", host=host)            # also in a channel that would be dropped
+            self.fails("another workspace")
+            self.fake.messages.pop()
+        self.fake.users.pop("U1")                               # and with no message at all
+        del self.fake.messages[:]
+        self.fails("me.slack")
+        for url in ("", "http://chat.acme.example", "https://"):
+            self.fails("workspace_url", workspace_url=url)
+
+    def test_slack_sends_the_account_with_every_call(self):
+        self.fake.say("<@U3> hello", thread="100.000001")
+        self.fake.threads["C1", "100.000001"] = [{"ts": "100.000001", "user": "U2", "text": "old"}]
+        self.collect()
+        self.assertEqual({(account, tool in http.ALLOWED_TOOLS) for tool, account, _ in self.fake.calls}, {("slack_acme", True)})
+        self.assertEqual(len({tool for tool, _, _ in self.fake.calls}), 4)
+
+    def test_slack_keeps_only_my_conversations(self):
+        self.fake.say("not mine", "C8")
+        self.fake.say("in a channel")
+        self.fake.say("in a group chat", "G1")
+        self.fake.say("a chat that began after the list was read", "D9")
+        self.assertEqual(set(self.collect()[0]), {"in a channel", "in a group chat", "a chat that began after the list was read"})
+        self.assertFalse([a for a in self.fake.used("SLACK_SEARCH_MESSAGES") if "d9" in a["query"].lower()])
+
+    def test_slack_reports_its_channels(self):
+        self.fake.conversations += [{"id": "C%d" % n, "name": "c%d" % n} for n in range(100, 250)]         # two pages
+        channels = self.collect()[2]["slack_channels"]
+        self.assertEqual((len(channels), channels[-1]), (151, {"id": "C1", "name": "webshop"}))         # no chats
+
+    def test_slack_channels_lists_switched_off_channels_too(self):
+        self.assertEqual(self.collect(off=["C1"])[2], {"slack_channels": [{"id": "C1", "name": "webshop"}]})
+
+    def test_slack_skips_switched_off_channels(self):
+        self.fake.say("in a channel")
+        self.fake.say("in a chat", "D1")
+        self.assertEqual(set(self.collect(off=["C1"])[0]), {"in a chat"})
+        self.assertFalse([a for a in self.fake.used("SLACK_SEARCH_MESSAGES") if "webshop" in a["query"]])
+        self.fails("must be a list", off="C1")
+
+    def test_slack_skips_bots_unless_answered_or_mentioning_me(self):
+        self.fake.say("build failed", user="UB")
+        self.fake.say("no user at all", user=None, bot_id="B1")
+        self.fake.say("deploy waits for <@U1>", user="UB", ts=NOW - 3000)
+        alert = self.fake.say("disk is full", user="UB", ts=NOW - 2900)
+        self.fake.say("who looks at this?", thread=alert, ts=NOW - 2800)
+        self.fake.say("sent by me with an app", user="U1", bot_id="B2", ts=NOW - 2700)
+        got = self.collect()[0]
+        self.assertEqual(set(got), {"deploy waits for @Kim (U1)", "disk is full", "who looks at this?", "sent by me with an app"})
+        self.assertEqual(got["disk is full"]["thread"], got["who looks at this?"]["thread"])
+        self.assertTrue(got["sent by me with an app"]["mine"])
+
+    def test_slack_skips_the_jira_app(self):
+        first = self.fake.say("<@U1> SHOP-1 changed", user="UJ")
+        self.fake.say("I will do it", thread=first)
+        self.assertEqual(set(self.collect(skip_users=["UJ"])[0]), {"I will do it"})
+
+    # --- threads and text
+
+    def test_slack_reply_has_its_thread(self):
+        first = self.fake.say("question")
+        self.fake.say("answer", thread=first, user="U1", ts=NOW - 3000)
+        self.fake.say("chat", "D1")
+        self.fake.say("chat answer", "D1", NOW - 3000, "U1")
+        topic = self.fake.say("a topic in a chat", "D1", NOW - 2000)
+        self.fake.say("in that topic", "D1", NOW - 1900, "U1", thread=topic)
+        got = self.collect()[0]
+        self.assertEqual({t: r["thread"] for t, r in got.items()}, {
+            "question": "C1:" + first, "answer": "C1:" + first, "chat": "D1", "chat answer": "D1",
+            "a topic in a chat": "D1:" + topic, "in that topic": "D1:" + topic})
+        self.assertEqual(got["answer"], {
+            "source": "slack", "key": "C1:%.6f" % (NOW - 3000), "thread": "C1:" + first, "kind": "message", "author": "Kim",
+            "mine": True, "ts": NOW - 3000, "text": "answer", "data": {},
+            "link": "https://chat.acme.example/archives/C1/p%d000000?thread_ts=%s&cid=C1" % (NOW - 3000, first)})
+
+    def test_slack_loose_channel_message_is_its_own_thread(self):
+        ts = self.fake.say("loose")
+        self.fake.say("in a group chat", "G1")
+        got = self.collect()[0]
+        self.assertEqual((got["loose"]["thread"], got["in a group chat"]["thread"]), ("C1:" + ts, "G1"))
+
+    def test_slack_fetches_an_older_thread_once(self):
+        old = "%.6f" % (NOW - 40 * DAY)
+        self.fake.threads["C1", old] = [{"ts": old, "user": "UB", "text": "disk is full", "thread_ts": old}] + [
+            {"ts": "%.6f" % (NOW - 39 * DAY + n), "user": "U1", "text": "answer %d" % n, "thread_ts": old} for n in range(60)]
+        self.fake.say("is this done?", thread=old)
+        self.fake.say("and?", thread=old, ts=NOW - 60)
+        self.fake.say("its thread is gone", thread="5.000001", ts=NOW - 50)
+        got = self.collect()[0]
+        self.assertEqual(len(got), 64)
+        self.assertEqual({got[t]["thread"] for t in ("disk is full", "answer 59", "and?")}, {"C1:" + old})
+        self.assertEqual(got["disk is full"]["link"], "https://chat.acme.example/archives/C1/p%s?thread_ts=%s&cid=C1" % (old.replace(".", ""), old))
+        starts = [a["ts"] for a in self.fake.used("SLACK_FETCH_MESSAGE_THREAD_FROM_A_CONVERSATION") if not a.get("cursor")]
+        self.assertEqual(sorted(starts), sorted([old, "5.000001"]))
+
+    def test_slack_text_is_readable(self):
+        for said, readable in (
+                ("<@U3> and <@U3|ben>: see <#C2|launch>", "@Ben and @ben: see #launch"), ("<@U9> left", "@U9 left"),
+                ("<https://x.example/a?b=1&amp;c=2|the page> or <https://x.example>", "the page or https://x.example"),
+                ("<!here> <!subteam^S1|@shop> 1 &lt; 2 &amp;amp; 3", "@here @shop 1 < 2 &amp; 3"),
+                ("<mailto:a@acme.example|a@acme.example>", "a@acme.example"), ("", "(a message without text)")):
+            self.fake.messages.clear()
+            self.fake.say(said)
+            self.assertEqual(list(self.collect()[0]), [readable])
+        del self.fake.calls[:]
+        self.fake.messages.clear()
+        for n in range(5):
+            self.fake.say("<@U3> %d" % n, ts=NOW - 100 + n)
+        self.fake.say("from someone Slack does not know", user="U9")
+        self.assertEqual(len(self.collect()[0]), 6)
+        self.assertEqual([a["user"] for a in self.fake.used("SLACK_RETRIEVE_DETAILED_USER_INFORMATION")].count("U3"), 1)
+
+    # --- whole days
+
+    def day(self, now=NOW):
+        """A real run. The PM lists every question of someone else. Returns (result, {summary: thread} of the list)."""
+        self.customer(**self.settings())
+
+        def ask(customer, payload, budget):
+            return {"records": [{"record": m["record"], "part": "waiting_on_you" if "?" in m["text"] and not m["mine"] else "nothing",
+                                 "summary": m["text"]} for m in payload["new"]]}, 0.001
+        result = run.run("acme", self.base, now, {"slack": run.SOURCES["slack"]}, ask)
+        s = store.Store(config.load("acme", self.base))
+        self.addCleanup(s.close)
+        self.s = s
+        return result, {i["summary"]: i["thread"] for i in s.items(math.inf) if i["state"] != "closed"}
+
+    def test_slack_answers_close_only_their_own_question(self):
+        self.fake.say("lunch?", "D1")
+        asked = self.fake.say("which date?")
+        self.fake.say("who knows the password?", ts=NOW - 3500)
+        result, items = self.day()
+        self.assertEqual((result["error"], result["failed"], result["judge_error"], result["new"]), ("", [], "", 3))
+        self.assertEqual(set(items), {"lunch?", "which date?", "who knows the password?"})
+        self.assertEqual(self.s.meta("slack_channels"), [{"id": "C1", "name": "webshop"}])
+        self.fake.say("yes", "D1", NOW + 100, "U1")
+        self.fake.say("Friday", ts=NOW + 100, user="U1", thread=asked)
+        self.fake.say("good morning all", ts=NOW + 200, user="U1")          # loose: answers nobody
+        result, items = self.day(NOW + DAY)
+        self.assertEqual((set(items), result["new"]), ({"who knows the password?"}, 3))
+        self.assertEqual(self.day(NOW + DAY + 60)[0]["new"], 0)
+
+    def test_slack_edited_message_replaces_the_old_text(self):
+        ts = self.fake.say("can you come?")
+        self.day()
+        self.fake.messages[0]["text"] = "can you come at 9?"
+        result, items = self.day(NOW + 3600)
+        self.assertEqual((result["new"], result["judged"], items), (0, 1, {"can you come at 9?": "C1:" + ts}))
+        self.assertEqual([r["text"] for r in self.s.records()], ["can you come at 9?"])
+
+    def test_slack_reads_the_days_a_run_was_missed(self):
+        self.day()
+        for n in range(5):
+            self.fake.say("day %d?" % n, ts=NOW + n * DAY + 60)
+        self.assertEqual(set(self.day(NOW + 4 * DAY + 120)[1]), {"day %d?" % n for n in range(5)})
+
+    def test_slack_failure_halfway_saves_nothing(self):
+        self.day()
+        before = self.s.sources()["slack"]["position"]
+        self.fake.say("a question?", ts=NOW + 60)
+        last = "on:" + slack_day(NOW + 2 * DAY)
+        self.fake.wrong = lambda tool, a: "broken" if a.get("query", "").startswith(last) else None
+        result, items = self.day(NOW + DAY)
+        self.assertEqual((result["failed"], items, self.s.records(), self.s.sources()["slack"]["position"]),
+                         (["slack"], {}, [], before))
+        self.fake.wrong = lambda tool, a: None
+        self.assertEqual(set(self.day(NOW + DAY + 60)[1]), {"a question?"})
 
 
 class JudgeTest(CustomerTest):
