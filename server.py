@@ -20,6 +20,7 @@ follow-up), plus data/questions.jsonl, the log of questions and answers.
 import argparse
 import calendar
 import contextlib
+import itertools
 import json
 import os
 import re
@@ -447,6 +448,39 @@ def customer_of_coded(name, configs, root):
     return owners.pop() if len(owners) == 1 else ""
 
 
+CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
+_transcript_folders = {}
+
+
+def transcript_folder(path):
+    """The folder a session started in: the first "cwd" in the first 30 lines of its transcript, or "". It is
+    remembered, also for when the transcript is gone. The path comes from a log, so only a normal file under
+    the projects folder of Claude Code is read, and nothing else of it is kept."""
+    if path in _transcript_folders:
+        return _transcript_folders[path]
+    found, lines = "", 0
+    try:
+        real = Path(path).resolve()
+        real.relative_to(CLAUDE_PROJECTS.resolve())
+        if not real.is_file():
+            return ""
+        with real.open(errors="replace") as fh:
+            for line in itertools.islice(fh, 30):
+                lines += 1
+                try:
+                    cwd = json.loads(line).get("cwd")
+                except (ValueError, AttributeError, RecursionError):
+                    continue
+                if isinstance(cwd, str) and cwd.startswith("/"):
+                    found = cwd
+                    break
+    except (OSError, ValueError, RuntimeError):         # RuntimeError: a link to itself, on older Pythons
+        return ""
+    if found or lines == 30:            # a shorter one can still get its first cwd
+        _transcript_folders[path] = found
+    return found
+
+
 def by_customer(rows, configs):
     """The spend of each configured customer over all these rows, the highest first."""
     sums = {}
@@ -498,13 +532,14 @@ def read_costs(root: Path, now, sources=None, configs=()):
         except (ValueError, KeyError, TypeError):
             continue
         folder_path = r.get("cwd")
-        hint = r.get("cwd") or Path(r.get("transcript_path", "")).parent.name
+        transcript = r.get("transcript_path") if isinstance(r.get("transcript_path"), str) else ""
+        hint = r.get("cwd") or Path(transcript).parent.name
         if r.get("cwd"):
             where = r["cwd"]
             where = where[len(str(root)) + 1:] if where.startswith(str(root) + "/") else Path(where).name
             project = "/".join(where.split("/")[:2]) or "(root)"
         else:
-            folder = Path(r.get("transcript_path", "")).parent.name + "-"
+            folder = Path(transcript).parent.name + "-"
             project = folder[len(enc_root):] if folder.startswith(enc_root) else folder[len(enc):] if folder.startswith(enc) else folder
             project = project.strip("-") or "(root)"
             hit = max((k for k in names if project == k or project.startswith(k + "-")), key=len, default=None)
@@ -513,7 +548,10 @@ def read_costs(root: Path, now, sources=None, configs=()):
         s = sessions.get(r.get("session_id"))
         if s is None:
             customer = None
-            if not r.get("cwd"):
+            started_in = transcript_folder(transcript) if configs and not r.get("cwd") else ""
+            if started_in:
+                customer = customer_of(started_in, configs, root)
+            elif not r.get("cwd"):     # the transcript is gone: only the name of its folder is left
                 if folder not in owners:
                     owners[folder] = customer_of_coded(folder[:-1], configs, root)
                 customer = owners[folder]

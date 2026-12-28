@@ -6,6 +6,7 @@ Nothing here touches real data: every test works in a temporary folder, with Her
 notifications switched off.
 """
 import contextlib
+import errno
 import http.client
 import io
 import json
@@ -683,6 +684,51 @@ class CostTest(unittest.TestCase):
                 row, = server.read_costs(tmp / "Work", now, [log], configs)["byProject"]
                 self.assertEqual(row["customer"], want, folder)
 
+    def test_cost_line_takes_its_folder_from_the_transcript(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp, now = Path(tmp), time.time()
+            projects = tmp / "projects"
+            configs = [{"id": "acme", "folders": ["/w/acme"]}, {"id": "globex", "folders": ["/w/globex"]}]
+            log = tmp / "cost.jsonl"
+
+            def customer(transcript, configs=configs):
+                log.write_text(json.dumps({"timestamp": now, "session_id": "s", "estimated_cost_usd": 1.0, "transcript_path": transcript}) + "\n")
+                with mock.patch.object(server, "CLAUDE_PROJECTS", projects):
+                    row, = server.read_costs(tmp / "Work", now, [log], configs)["byProject"]
+                return row["customer"]
+
+            def transcript(name, *lines, folder=projects / "-w-acme-gone"):
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / name).write_text("\n".join(x if isinstance(x, str) else json.dumps(x) for x in lines) + "\n")
+                return str(folder / name)
+            here, there = {"cwd": "/w/acme/gone"}, {"cwd": "/w/globex/x"}
+            good = transcript("good.jsonl", {"type": "summary"}, "{broken", [1], {"cwd": None}, here, there)
+            self.assertEqual(customer(good), "acme")                        # none of these folders exists
+            self.assertEqual(customer(good, []), "")                        # as before
+            self.assertEqual(customer(transcript("last.jsonl", *[{}] * 29, here)), "acme")
+            self.assertEqual(customer(transcript("late.jsonl", *[{}] * 30, here)), "")
+            fresh = transcript("fresh.jsonl", {})
+            self.assertEqual(customer(fresh), "")
+            transcript("fresh.jsonl", {}, there)                            # the session goes on
+            self.assertEqual(customer(fresh), "globex")
+            for path in (good, fresh):
+                Path(path).unlink()
+            self.assertEqual((customer(good), customer(fresh)), ("acme", "globex"))     # remembered
+            # not a normal file under the projects folder, or nothing usable in it: only the coded name is left
+            outside = transcript("x.jsonl", here, folder=tmp / "elsewhere" / "-w-acme-gone")
+            folder = projects / "-w-acme-gone"
+            (folder / "link.jsonl").symlink_to(outside)
+            (folder / "loop.jsonl").symlink_to(folder / "loop.jsonl")
+            (folder / "folder.jsonl").mkdir()
+            os.mkfifo(str(folder / "pipe.jsonl"))
+            (folder / "bytes.jsonl").write_bytes(b"\xff\xfe\n")
+            transcript("deep.jsonl", "[" * 200_000)
+            transcript("locked.jsonl", here)
+            (folder / "locked.jsonl").chmod(0)
+            for path in (outside, str(projects / ".." / "elsewhere" / "-w-acme-gone" / "x.jsonl"), None, 5, "", "\0",
+                         *(str(folder / (n + ".jsonl")) for n in ("link", "loop", "folder", "pipe", "bytes", "deep", "locked", "missing"))):
+                self.assertEqual(customer(path), "", path)
+
     def test_spend_per_customer_counts_every_project(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp, now = Path(tmp), time.time()
@@ -1010,6 +1056,20 @@ class CustomerRunTest(unittest.TestCase):
             self.assertFalse(self.state.pm_followups("acme")["running"])
             self.tick(self.at(0, "07:46"))
             self.assertEqual(self.started, [] if works else ["acme"])       # the second try is still there
+
+    def test_disk_without_locks_stops_only_its_customer(self):
+        self.customer("globex")
+        lock, flock = self.tmp / "state" / "customers" / "acme" / "run.lock", run.fcntl.flock
+        lock.write_text("")
+
+        def refused(fd, how):
+            if os.path.samestat(os.fstat(fd), lock.stat()):
+                raise OSError(errno.ENOTSUP, "not supported")
+            flock(fd, how)
+        with mock.patch.object(run.fcntl, "flock", refused):
+            self.assertEqual(self.state.pm_due(self.at(0, "07:30")), ["acme", "globex"])
+            self.assertFalse(self.state.pm_followups("acme")["running"])
+            self.assertIn("the run failed (OSError", run.run("acme", lock.parent.parent, sources={})["error"])      # it says so itself
 
     def test_run_that_found_another_one_is_not_a_try(self):
         worked, self.result = self.result, {"error": "already running"}     # started by hand in the same moment

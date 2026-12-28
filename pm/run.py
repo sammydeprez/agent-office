@@ -74,6 +74,8 @@ def going_on(customer: dict) -> bool:
         return False
     except BlockingIOError:
         return True
+    except OSError:
+        return False                # a disk without locks: the run itself says what is wrong
     finally:
         os.close(lock)
 
