@@ -266,7 +266,8 @@ class _Slack:
                             raise ValueError("not a number")
                         fewer = 0 if total is None else max(0, total - got["total"])
                         moved, total = moved + fewer, got["total"]
-                        again = self.keep(got["matches"], seen, others) and enough()
+                        first = order == "asc" and start == 0       # starting over costs hardly more than going on
+                        again = self.keep(got["matches"], seen, others) and (first or enough())
                         if fewer and shifts < SHIFTS and enough():      # one was deleted, and the rest moved up
                             shifts, again = shifts + 1, True
                     start += size
@@ -384,7 +385,7 @@ class _Slack:
         if what == "@" + self.me:           # with the id, so that the PM sees that it is the user
             return "@%s (%s)" % (self.user(self.me)[0], self.me)
         if what.startswith("@"):            # not the label first: Slack does not always give one
-            return "@" + (not many and self.mentioned(what[1:]) or label or what[1:]).lstrip("@")
+            return "@" + (not many and (self.mentioned(what[1:]) or label) or what[1:]).lstrip("@")
         if what.startswith("#"):
             return "#" + (label or what[1:])
         if what.startswith("!"):            # <!here>, <!subteam^S1|@shop>, <!date^...|tomorrow>

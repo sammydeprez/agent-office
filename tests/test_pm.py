@@ -1807,6 +1807,33 @@ class SlackTest(CustomerTest):
             self.assertRegex(meta["incomplete"], "^2[0-9][0-9] Slack messages could not be read$")
             self.assertLess(clock[0] - begun, limit)
 
+    def test_slack_slow_first_page_still_leaves_channels_out(self):
+        clock, limited = self.slow(1.5), []
+        for n in range(5000):       # 300 in my channel, the others in 18 that are not mine
+            mine = n % 50 < 3
+            self.fake.say("m%d" % n, "C1" if mine else "C8%02d" % (n % 18), ts=NOW - 5000 + n, filed=slack_day(NOW))
+
+        def wrong(tool, a):
+            clock[0] += 1.5
+            if tool == "SLACK_SEARCH_MESSAGES" and "on:" + slack_day(NOW) in a["query"] and not limited:
+                limited.append(1)
+                return "ratelimited"
+        self.fake.wrong = wrong
+        with mock.patch.object(slack, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            got, _, meta = self.collect()
+        self.assertEqual((len(got), meta.get("incomplete"), limited), (300, None, [1]))
+
+        # the first page from the other end is not the first page of the day: that takes time again
+        self.fake.messages.clear()
+        for n in range(60):
+            self.fake.say("n%d" % n, ts=NOW - 5000 + n, filed=slack_day(NOW))
+        self.fake.say("noise", "C8", filed=slack_day(NOW), ts=NOW - 100)
+        self.slow(10)
+        del self.fake.calls[:]
+        with mock.patch.object(slack, "PAGES", 2), mock.patch.object(slack, "LIMIT", 250):
+            self.assertEqual(len(self.collect()[0]), 60)
+        self.assertEqual(len([a for a in self.fake.used("SLACK_SEARCH_MESSAGES") if "on:" + slack_day(NOW) in a["query"]]), 4)
+
     def test_slack_mention_text_does_not_depend_on_the_run(self):
         self.fake.users.update({"U0%03d" % n: "Person %d" % n for n in range(400)})
         for n in range(12):
@@ -1814,7 +1841,7 @@ class SlackTest(CustomerTest):
         self.fake.say("<@U0390> or <@U1>: can you check?", ts=NOW - 60)
         self.fake.say("a word from someone", user="U0301")
         self.fake.say(" ".join("<@U0%03d|p%d>" % (n, n) for n in range(300, 320)) + " <@U0320> <@U0320> <@U1>", ts=NOW - 50)
-        many = " ".join("@p%d" % n for n in range(300, 320)) + " @U0320 @U0320 @Kim (U1)"       # also a name that is known
+        many = " ".join("@U0%d" % n for n in range(300, 320)) + " @U0320 @U0320 @Kim (U1)"      # also a name that is known
         for position in ("", None):
             got = self.collect(position)[0]
             self.assertLessEqual({"@Person 390 or @Kim (U1): can you check?", many}, set(got))
@@ -2078,6 +2105,16 @@ class SlackTest(CustomerTest):
         self.fake.messages.clear()
         self.fake.say("thanks", thread=old)
         self.assertEqual(found | {"thanks"}, set(self.collect()[0]))
+
+    def test_slack_many_mentions_always_show_ids(self):
+        old, ids = "5.000001", ["U5%03d" % n for n in range(21)]
+        self.fake.say(" ".join("<@%s|name of %s>" % (i, i) for i in ids), ts=5.000001, filed=slack_day(NOW))
+        self.fake.threads["C1", old] = [{"ts": old, "user": "U2", "text": " ".join("<@%s>" % i for i in ids)}]
+        text = " ".join("@" + i for i in ids)
+        self.assertEqual(set(self.collect()[0]), {text})
+        self.fake.messages.clear()
+        self.fake.say("thanks", thread=old)
+        self.assertEqual(set(self.collect()[0]), {text, "thanks"})
 
     def test_slack_thread_keeps_the_pages_it_read(self):
         old = "5.000001"
