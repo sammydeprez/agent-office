@@ -4,7 +4,7 @@ Reading each conversation on its own takes over an hour a day because of Slack's
 returns the whole workspace, so the query leaves out busy channels that are not mine.
 
 When the time is up, the days that are complete are returned and the next run goes on after them. Meta
-"incomplete" then says so, and also names messages that were too big to read.
+"incomplete" then says so, and also how many messages could not be read.
 """
 import json
 import re
@@ -24,6 +24,8 @@ TRIES, WAIT = 3, 35         # when Slack limits the requests
 PAGE = 16                   # messages; Composio cuts off the answer to a much bigger page
 PAGES = 100                 # Slack's search gives no page after this one
 LEFT_OUT = 30               # channels in one query
+SHIFTS = 2                  # times a day starts over because a message was deleted meanwhile
+MENTIONS = 100              # names to look up in one run, so that one message cannot take all the time
 CHANNEL, NAME = re.compile(r"[CDG][A-Z0-9]{1,30}"), re.compile(r"[a-z0-9_-]{1,80}")
 TS, USER = re.compile(r"[0-9]{1,12}\.[0-9]{1,6}"), re.compile(r"[UW][A-Z0-9]{1,30}")
 
@@ -34,20 +36,21 @@ class _TimeUp(SourceError):
 
 def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tuple:
     with reading("Slack"):
-        since, left_out = _position(position, now)
+        since, left_out, busy = _position(position, now)
         slack = _Slack(customer)
         slack.check_login()
         channels = slack.conversations()
+        slack.busy = busy
         for cid, name in left_out.items():
             slack.leave_out(cid, name)
         # Slack ends a day at another hour than this computer, so late messages are filed under tomorrow
         day, last = date.fromtimestamp(since), date.fromtimestamp(now) + timedelta(days=1)
-        records, done, too_big = [], None, 0
+        records, done, unread = [], None, []
         try:
             while day <= last:          # everything a day needs is asked for before the next one starts
                 slack.read_day(day)
                 slack.read_older_threads()
-                records, done, too_big = slack.records(), day, sum(slack.too_big.values())
+                records, done, unread = slack.records(), day, list(slack.unread.values())
                 day += timedelta(days=1)
         except _TimeUp:
             if done is None:
@@ -57,19 +60,24 @@ def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tup
         if done < last:
             following = min(following, datetime.combine(done + timedelta(days=1), datetime.min.time()).timestamp())
             missing.append("Slack is read up to %d %s, the rest follows at the next check" % (done.day, done.strftime("%B")))
-        if too_big:
-            missing.append("%d Slack message%s too big to read" % (too_big, " was" if too_big == 1 else "s were"))
+        count = sum(n for n, _ in unread)
+        if count:
+            missing.append("%s%d Slack message%s could not be read" % (
+                "" if all(exact for _, exact in unread) else "At least ", count, "" if count == 1 else "s"))
         meta = {"slack_channels": channels, **({"incomplete": ". ".join(missing)} if missing else {})}
-        return records, json.dumps({"from": following, "left_out": slack.left_out}), meta
+        busy = {cid: slack.busy.get(cid, 0) for cid in slack.left_out}
+        return records, json.dumps({"from": following, "left_out": slack.left_out, "busy": busy}), meta
 
 
 def _position(position, now):
-    """(read from when, the channels the last run left out)"""
+    """(read from when, the channels the last run left out, how many messages those had in a day)"""
     try:
         last = json.loads(position)
-        return float(last["from"]), dict(last.get("left_out") or {})
-    except (ValueError, TypeError, KeyError):
-        return now - FIRST, {}
+        # half of it each run, so that a channel that went quiet gives up its place
+        busy = {cid: int(count) // 2 for cid, count in (last.get("busy") or {}).items()}
+        return float(last["from"]), dict(last.get("left_out") or {}), busy
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return now - FIRST, {}, {}
 
 
 def _list(customer, key):
@@ -100,11 +108,13 @@ class _Slack:
         self.off, self.skip = _list(customer, "off"), _list(customer, "skip_users")
         self.key = config.secret(customer["id"], "composio")
         self.deadline = monotonic() + LIMIT
-        self.mine, self.my_names, self.left_out = set(), set(), {}      # ids, names, id -> name
+        self.mine, self.my_names = set(), {}        # ids, name -> the ids that have it
+        self.left_out, self.busy = {}, {}           # id -> name, id -> the most messages seen in a day
         self.found = {}         # (channel, ts) -> message, of my conversations that are switched on
-        self.too_big = {}       # day or older thread -> how many messages of it could not be read
-        self.gone = set()       # older threads that cannot be read
-        self.users = {}         # id -> (name, whether it is a bot)
+        self.unread = {}        # day or older thread -> (how many messages could not be read, whether that is all)
+        self.fetched = set()    # older threads
+        self.users = {}         # id -> (name, whether it is a bot); no name when Slack does not know him
+        self.mentions = MENTIONS
 
     def call(self, tool, arguments):
         left, again = TRIES, True
@@ -131,8 +141,8 @@ class _Slack:
             raise _TimeUp("took longer than %d minutes, so nothing was saved" % (LIMIT // 60))
 
     def pages(self, tool, arguments, name):
-        """Everything in all pages of a list. AnswerTooBig when even one row is too much."""
-        found, cursor, seen, size = [], None, set(), 100
+        """All pages of a list, one by one. AnswerTooBig when even one row is too much."""
+        cursor, seen, size = None, set(), 100
         while True:
             try:
                 data = self.call(tool, {**arguments, "limit": size, **({"cursor": cursor} if cursor else {})})
@@ -141,12 +151,12 @@ class _Slack:
                     raise
                 size //= 2
                 continue
-            found += data[name]
+            yield data[name]
             cursor = (data.get("response_metadata") or {}).get("next_cursor")
             if not cursor:
                 if data.get("has_more"):
                     raise SourceError("did not say which page comes next")
-                return found
+                return
             if cursor in seen:
                 raise SourceError("gave the same page twice")
             seen.add(cursor)
@@ -157,96 +167,134 @@ class _Slack:
         """In another workspace nobody has my id."""
         try:
             self.user(self.me, ask=True)
-        except NotThere:
+        except (NotThere, AnswerTooBig):
             raise SourceError("does not know me.slack of customer.json: is sources.slack.account the right one?") from None
 
     def user(self, uid, ask=False):
-        """(name, whether it is a bot). Someone Slack does not know is a person: rather too much than lost."""
+        """(name or "", whether it is a bot). Someone Slack does not know is a person: rather too much than lost."""
         if uid not in self.users:
             try:
                 user = self.call("SLACK_RETRIEVE_DETAILED_USER_INFORMATION", {"user": uid})["user"]
                 if user["id"] != uid:
                     raise ValueError("another user")
-            except AnswerTooBig:
-                raise SourceError("has a user that is too big to read through Composio") from None
-            except NotThere:
+            except (NotThere, AnswerTooBig):
                 if ask:
                     raise
                 user = {}
             profile = user.get("profile") or {}
-            name = user.get("real_name") or profile.get("real_name") or user.get("name") or uid
+            name = user.get("real_name") or profile.get("real_name") or user.get("name") or ""
             self.users[uid] = name, bool(user.get("is_bot")) or uid == "USLACKBOT"
         return self.users[uid]
 
     def conversations(self):
-        """Read which conversations are mine. Returns the channels among them for the page."""
+        """Read which conversations are mine, archived ones too: someone can have asked something just before.
+        Returns the channels for the page, without the archived ones."""
         channels = []
         for types in ("public_channel,private_channel", "im,mpim"):
             try:
-                found = self.pages("SLACK_LIST_CONVERSATIONS", {"types": types, "exclude_archived": True}, "channels")
+                found = [c for page in self.pages("SLACK_LIST_CONVERSATIONS", {"types": types, "exclude_archived": False},
+                                                  "channels") for c in page]
             except AnswerTooBig:
                 raise SourceError("has a conversation that is too big to read through Composio") from None
             for c in found:
                 self.mine.add(_checked(CHANNEL, c["id"]))
                 if not _is_chat(c):
-                    self.my_names.add(c["name"])
-                    channels.append({"id": c["id"], "name": c["name"]})
+                    self.my_names.setdefault(c["name"], set()).add(c["id"])
+                    if not c.get("is_archived"):
+                        channels.append({"id": c["id"], "name": c["name"]})
         return sorted(channels, key=lambda c: c["name"])
 
     def leave_out(self, cid, name):
-        """Leave a channel out of the search from now on. False when that is not possible: it is mine, one
-        of mine has the same name, the name could change the query, or there are too many."""
-        if len(self.left_out) >= LEFT_OUT or cid in self.left_out or cid in self.mine or name in self.my_names \
-                or not isinstance(name, str) or not NAME.fullmatch(name):
+        """Leave a channel out of the search from now on. False when that is not possible or all places are taken."""
+        if len(self.left_out) >= LEFT_OUT or not self.can_leave_out(cid, name):
             return False
         self.left_out[cid] = name
         return True
 
+    def can_leave_out(self, cid, name):
+        """Not when it is mine and switched on, when another one of mine has the same name, or when the name
+        could change the query."""
+        return cid not in self.left_out and (cid not in self.mine or cid in self.off) and isinstance(name, str) \
+            and bool(NAME.fullmatch(name)) and not self.my_names.get(name, set()) - {cid}
+
+    def prefer_busy(self, others):
+        """When all places are taken, the busiest channels get them. True when that changed something."""
+        changed = False
+        for (cid, name), count in others.most_common():
+            if self.can_leave_out(cid, name):
+                least = min(self.left_out, key=lambda c: self.busy.get(c, 0))
+                if count <= self.busy.get(least, 0):
+                    break
+                del self.left_out[least]
+                self.left_out[cid], changed = name, True
+        return changed
+
     # --- messages
 
     def read_day(self, day):
-        start, size, total = 0, PAGE, None      # start is always a whole number of pages
-        self.too_big[day] = 0
-        while total is None or start < total:
-            if start // size >= PAGES:
-                raise SourceError("has too many messages on %s to read them all" % day)
-            query = " ".join(["on:%s" % day] + ["-in:#" + name for name in self.left_out.values()])
-            try:
-                got = self.call("SLACK_SEARCH_MESSAGES", {"query": query, "count": size, "page": start // size + 1,
-                                                          "sort": "timestamp", "sort_dir": "asc"})["messages"]
-            except AnswerTooBig:
-                if size > 1 and start // (size // 2) < PAGES:
-                    size //= 2
-                    continue
-                # one message, or a few that no smaller page can reach: go on after them
-                self.too_big[day] += size if total is None else min(size, total - start)
-            else:
-                others = Counter()
-                for match in got["matches"]:
-                    self.keep(match, others)
-                if any([self.leave_out(cid, name) for (cid, name), _ in others.most_common()]):
-                    start, size, total = 0, PAGE, None      # the pages of the new query are other ones
-                    self.too_big[day] = 0
-                    continue
-                total = got["total"]
-                if not got["matches"] and start < total:
-                    raise SourceError("did not give all messages of %s" % day)
-            start += size
-            while size < PAGE and start % (size * 2) == 0:
-                size *= 2
+        """Remember all messages of a day, and count what could not be read: the last pages of a very busy day,
+        a message that is too big, a page that came up short."""
+        shifts, better = 0, False
+        while True:
+            seen, others, total, skipped, moved, again = set(), Counter(), None, 0, 0, False
+            for order in ("asc", "desc"):           # from the other end as well when the pages run out
+                start, size = 0, PAGE               # start is always a whole number of pages
+                while not again and start // size < PAGES and (total is None or start < total and len(seen) < total):
+                    query = " ".join(["on:%s" % day] + ["-in:#" + name for name in self.left_out.values()])
+                    try:
+                        got = self.call("SLACK_SEARCH_MESSAGES", {"query": query, "count": size, "page": start // size + 1,
+                                                                  "sort": "timestamp", "sort_dir": order})["messages"]
+                    except AnswerTooBig:
+                        if size > 1 and start // (size // 2) < PAGES:
+                            size //= 2
+                            continue
+                        skipped += size         # one message, or a few that no smaller page can reach
+                    else:
+                        if type(got["total"]) is not int:
+                            raise ValueError("not a number")
+                        again = self.keep(got["matches"], seen, others)
+                        if total is not None and got["total"] < total:      # one was deleted, and the rest moved up
+                            if shifts < SHIFTS:
+                                shifts, again = shifts + 1, True
+                            moved += total - got["total"]
+                        total = got["total"]
+                    start += size
+                    while size < PAGE and start % (size * 2) == 0:
+                        size *= 2
+                if again or total is None or start >= total:
+                    break
+            if again:
+                continue
+            unread = skipped if total is None else max(0, total - len(seen)) + moved
+            # once more, when there were too many messages and busier channels can be left out
+            if self.prefer_busy(others) and unread and start // size >= PAGES and not better:
+                better = True
+                continue
+            self.unread[day] = unread, total is not None
+            return
 
-    def keep(self, match, others):
-        """Remember a message when it is mine to read, else count its channel in others."""
-        channel, link = match["channel"], urllib.parse.urlsplit(match["permalink"])
-        if (link.scheme, link.netloc.lower()) != ("https", self.home.netloc.lower()):
-            raise SourceError("gave a message of another workspace than sources.slack.workspace_url: is "
-                              "sources.slack.account the right one?")
-        cid, chat = _checked(CHANNEL, channel["id"]), _is_chat(channel)
-        if cid not in self.mine and not chat:
-            others[cid, channel.get("name")] += 1
-        elif cid not in self.off:
-            thread = urllib.parse.parse_qs(link.query).get("thread_ts", [""])[0]
-            self.add(cid, chat, {**match, "thread_ts": thread})
+    def keep(self, matches, seen, others):
+        """Remember the messages that are mine to read. True when a channel of the others is left out from now
+        on: the pages of the new query are other ones. seen: what this query gave; others: messages per channel."""
+        page = Counter()
+        for match in matches:
+            channel, link = match["channel"], urllib.parse.urlsplit(match["permalink"])
+            if (link.scheme, link.netloc.lower()) != ("https", self.home.netloc.lower()):
+                raise SourceError("gave a message of another workspace than sources.slack.workspace_url: is "
+                                  "sources.slack.account the right one?")
+            cid, chat, ts = _checked(CHANNEL, channel["id"]), _is_chat(channel), _checked(TS, match["ts"])
+            if (cid, ts) in seen:
+                continue
+            seen.add((cid, ts))
+            if (cid in self.mine or chat) and cid not in self.off:
+                thread = urllib.parse.parse_qs(link.query).get("thread_ts", [""])[0]
+                self.add(cid, chat, {**match, "thread_ts": thread})
+            elif not chat:
+                page[cid, channel.get("name")] += 1
+        others.update(page)
+        for (cid, _), count in others.items():
+            self.busy[cid] = max(count, self.busy.get(cid, 0))
+        return any([self.leave_out(cid, name) for (cid, name), _ in page.most_common()])
 
     def add(self, cid, chat, message):
         ts, thread = _checked(TS, message["ts"]), message.get("thread_ts")
@@ -266,18 +314,23 @@ class _Slack:
 
     def read_older_threads(self):
         """A reply can be to a question from before the first day. Without it nobody knows what it is about."""
-        for cid, thread in sorted(self.answered() - set(self.found) - self.gone):
+        for cid, thread in sorted(self.answered() - set(self.found) - self.fetched):
+            self.fetched.add((cid, thread))
             chat = any(m["chat"] for (c, _), m in self.found.items() if c == cid)
             try:
-                messages = self.pages("SLACK_FETCH_MESSAGE_THREAD_FROM_A_CONVERSATION", {"channel": cid, "ts": thread}, "messages")
-            except (NotThere, AnswerTooBig) as e:       # its first message was deleted, or one is too big
-                self.gone.add((cid, thread))
-                self.too_big[cid, thread] = int(isinstance(e, AnswerTooBig))
-                continue
-            for m in messages:
-                if (cid, _checked(TS, m["ts"])) not in self.found:
-                    self.add(cid, chat, {**m, "thread_ts": thread, "permalink": "https://%s/archives/%s/p%s?thread_ts=%s&cid=%s" % (
-                        self.home.netloc, cid, m["ts"].replace(".", ""), thread, cid)})
+                for page in self.pages("SLACK_FETCH_MESSAGE_THREAD_FROM_A_CONVERSATION", {"channel": cid, "ts": thread}, "messages"):
+                    for m in page:
+                        self.add_older(cid, chat, thread, m)
+            except NotThere:
+                pass                                    # deleted
+            except AnswerTooBig:
+                self.unread[cid, thread] = 1, False     # and what comes after it: nobody says how many those are
+
+    def add_older(self, cid, chat, thread, message):
+        ts = _checked(TS, message["ts"])
+        if (cid, ts) not in self.found:
+            link = "https://%s/archives/%s/p%s?thread_ts=%s&cid=%s" % (self.home.netloc, cid, ts.replace(".", ""), thread, cid)
+            self.add(cid, chat, {**message, "thread_ts": thread, "permalink": link})
 
     def records(self):
         answered, threads = self.answered(), {(cid, m["thread"]) for (cid, _), m in self.found.items()}
@@ -292,7 +345,7 @@ class _Slack:
             where = "%s:%s" % (cid, thread or ts) if thread or not m["chat"] else cid
             records.append({
                 "source": "slack", "key": "%s:%s" % (cid, ts), "thread": where, "kind": "message",
-                "author": self.user(m["user"])[0] if USER.fullmatch(m["user"]) else m["name"],
+                "author": USER.fullmatch(m["user"]) and self.user(m["user"])[0] or m["name"] or m["user"],
                 "mine": m["user"] == self.me, "ts": float(ts), "link": m["link"],
                 "text": self.plain(m["text"]) or "(a message without text)", "data": {}})
         return records
@@ -302,11 +355,19 @@ class _Slack:
         text = re.sub(r"<([^<>]*)>", lambda m: self.readable(*m.group(1).partition("|")[::2]), text)
         return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").strip()
 
+    def mentioned(self, uid):
+        """The name of someone in a text, or "" when Slack does not know him or too many were looked up."""
+        if uid not in self.users:
+            if not USER.fullmatch(uid) or self.mentions <= 0:
+                return ""
+            self.mentions -= 1
+        return self.user(uid)[0]
+
     def readable(self, what, label):
         if what == "@" + self.me:           # with the id, so that the PM sees that it is the user
             return "@%s (%s)" % (self.user(self.me)[0], self.me)
-        if what.startswith("@"):
-            return "@" + (label or (self.user(what[1:])[0] if USER.fullmatch(what[1:]) else what[1:])).lstrip("@")
+        if what.startswith("@"):            # not the label first: Slack does not always give one
+            return "@" + (self.mentioned(what[1:]) or label or what[1:]).lstrip("@")
         if what.startswith("#"):
             return "#" + (label or what[1:])
         if what.startswith("!"):            # <!here>, <!subteam^S1|@shop>, <!date^...|tomorrow>

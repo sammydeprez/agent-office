@@ -35,6 +35,9 @@ def _answered(store, item):
     if item["part"] != "waiting_on_you" or item["ts"] is None:
         return False
     records = store.records(thread=item["thread"], source=item["source"])
+    # a question in a chat can be answered in a thread under it: that thread has the key of the question
+    under = {r["key"] for r in store.item_records(item["id"])} - {item["thread"]}
+    records += [r for key in under for r in store.records(thread=key, source=item["source"])]
     replies = [r for r in records if r["kind"] in ("message", "reply") and r["mine"]]
     reopened = item["reopened_at"] or 0
     about = {}

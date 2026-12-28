@@ -38,7 +38,7 @@ class SourceError(Exception):
 
 
 class NoAnswer(SourceError):
-    """A timeout, or a connection that failed: it can work the next time."""
+    """A timeout, a connection that failed or a server that is not there: it can work the next time."""
 
 
 class NotThere(SourceError):
@@ -105,7 +105,7 @@ def _ask(url, headers, body, parse, timeout):
             what = "answered with a redirect, which is not followed"
         else:
             what = FAILURES.get(status, "answered with an error")
-        failed = SourceError("%s (%d)" % (what, status), status)
+        failed = (NoAnswer if status in (502, 503, 504) else SourceError)("%s (%d)" % (what, status), status)
     except (OSError, http.client.HTTPException):
         failed = NoAnswer("could not be reached")
     except Exception:
