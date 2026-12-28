@@ -12,7 +12,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 PARTS = ("waiting_on_you", "waiting_on_them", "to_do", "news")
-STATES = ("open", "snoozed", "done", "not_mine", "closed")
+CLOSED = ("done", "not_mine", "closed")
+STATES = ("open", "snoozed") + CLOSED
 WHO = ("pm", "rule", "me")
 FIELDS = ("part", "summary", "draft", "state", "until", "group")
 RECORD = ("source", "key", "thread", "kind", "author", "mine", "ts", "link", "text", "data")
@@ -30,7 +31,7 @@ CREATE TABLE IF NOT EXISTS items (
     closed_by TEXT NOT NULL DEFAULT '', closed_at REAL, thread TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS items_thread ON items (thread);
 CREATE TABLE IF NOT EXISTS item_records (
-    item_id INTEGER NOT NULL, record_id INTEGER NOT NULL, PRIMARY KEY (item_id, record_id));
+    item_id INTEGER NOT NULL, record_id INTEGER NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (item_id, record_id));
 CREATE TABLE IF NOT EXISTS item_log (
     id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL, at REAL NOT NULL, by TEXT NOT NULL, change TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sources (
@@ -53,11 +54,17 @@ def as_record(row):
 
 
 class Store:
+    """Belongs to the thread that made it: SQLite refuses it in another one. The server opens one per
+    request and closes it."""
+
     def __init__(self, customer: dict):
         folder = Path(customer["dir"])
         folder.chmod(0o700)
         self.path = folder / "pm.db"
-        os.close(os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600))
+        try:        # only a new file: closing a descriptor of an open database drops this process's locks on it
+            os.close(os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+        except FileExistsError:
+            pass
         # SQLite gives a new -wal and -shm the mode of pm.db, so that one has to be right first
         for name in ("pm.db", "pm.db-wal", "pm.db-shm", "customer.json"):
             try:
@@ -66,9 +73,22 @@ class Store:
                 pass
         self.db = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
         self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA journal_mode=WAL")      # the server reads while a run writes
+        self._use_wal()
         self.db.execute("PRAGMA secure_delete=ON")      # purged text is overwritten, not only unlinked
         self.db.executescript(SCHEMA)
+
+    def _use_wal(self):
+        """The server reads while a run writes. On a new file SQLite does not wait for another process
+        that is doing the same, whatever the timeout, so this tries again."""
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                self.db.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e) or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
 
     def close(self):
         self.db.close()
@@ -131,20 +151,18 @@ class Store:
     def add_item(self, part, summary, thread, records, draft="", by="pm", group="") -> int:
         """Put something on the list, and return its id. Not always a new item:
         - an open or snoozed item in the same part about one of these records is updated;
-        - an item on this thread that the user marked done or not mine stays closed for older records,
-          and opens again for a newer one from someone else."""
+        - an item on this thread that the user marked done or not mine stays closed when he has seen all
+          the records, and opens again when he has not (see _unseen)."""
         fields = {"part": part, "summary": summary, "draft": draft, "group": group}
         with self.writing():
             ids = [self._record_id(r) for r in records]
             item_id = self._live_item(part, thread, ids)
             if item_id is None:
-                closed = self.db.execute("SELECT id, closed_at FROM items WHERE thread = ? AND state IN "
-                                         "('done', 'not_mine') ORDER BY closed_at DESC, id DESC", (thread,)).fetchone()
-                newer = [r for r in records if closed and r["ts"] > closed["closed_at"]]
-                if closed and not newer:
-                    return closed["id"]
-                if any(not r["mine"] for r in newer):
-                    item_id, fields["state"] = closed["id"], "open"
+                closed = self._closed_items(part, thread, ids)
+                if closed and not self._unseen(ids, closed):
+                    return closed[0]["id"]
+                if closed:
+                    item_id, fields["state"] = closed[0]["id"], "open"
             if item_id is None:
                 self._check(by, fields)
                 item_id = self.db.execute(
@@ -153,12 +171,23 @@ class Store:
                 self._log(item_id, by, "added")
             else:
                 self._update(item_id, by, fields)
-            self.db.executemany("INSERT OR IGNORE INTO item_records VALUES (?, ?)", [(item_id, r) for r in ids])
+            self._link(item_id, ids)
             return item_id
 
-    def update_item(self, item_id, by, **fields) -> None:
+    def update_item(self, item_id, by, records=(), **fields) -> bool:
+        """Change an item and link the records to it. What the user marked done or not mine is his: for
+        anyone else this does nothing and returns False, unless a record is new to him. Then the item opens
+        again with these fields. A change that would close it is always refused."""
         with self.writing():
+            ids = [self._record_id(r) for r in records]
+            item = self.db.execute("SELECT id, state, closed_at FROM items WHERE id = ?", (item_id,)).fetchone()
+            if item and by != "me" and item["state"] in ("done", "not_mine"):
+                if fields.get("state") in CLOSED or not self._unseen(ids, [item]):
+                    return False
+                fields["state"] = "open"
             self._update(item_id, by, fields)
+            self._link(item_id, ids)
+            return True
 
     def items(self, now) -> list:
         """Open items, snoozed ones that are due, and what a rule closed in the last 7 days."""
@@ -199,6 +228,32 @@ class Store:
                 return row["item_id"]
         return None
 
+    def _closed_items(self, part, thread, record_ids):
+        """What the user closed on this thread, the best match first: about one of these records, then in
+        the same part, then the latest."""
+        rows = self.db.execute("SELECT id, part, closed_at FROM items WHERE thread = ? AND state IN ('done', 'not_mine')",
+                               (thread,)).fetchall()
+        about = {i["id"] for i in rows for r in record_ids if self.db.execute(
+            "SELECT 1 FROM item_records WHERE item_id = ? AND record_id = ?", (i["id"], r)).fetchone()}
+        return sorted(rows, key=lambda i: (i["id"] in about, i["part"] == part, i["closed_at"], i["id"]), reverse=True)
+
+    def _unseen(self, record_ids, closed):
+        """The records that are new to the user, given the items he closed. He has seen a record when it was
+        linked to such an item, or judged before he closed one, and it has not changed since. Its own time
+        says nothing: a message can be sent before the click and collected after it."""
+        def seen(record_id):
+            rec = self.db.execute("SELECT hash, judged_at FROM records WHERE id = ?", (record_id,)).fetchone()
+            if rec["judged_at"] is not None and any(rec["judged_at"] < i["closed_at"] for i in closed):
+                return True         # judged_at is cleared when the record changes
+            return any(self.db.execute("SELECT 1 FROM item_records WHERE item_id = ? AND record_id = ? AND hash = ?",
+                                       (i["id"], record_id, rec["hash"])).fetchone() for i in closed)
+        return [r for r in record_ids if not seen(r)]
+
+    def _link(self, item_id, record_ids):
+        """Link records as they are now; the hash tells later whether they changed."""
+        self.db.executemany("INSERT OR REPLACE INTO item_records SELECT ?, id, hash FROM records WHERE id = ?",
+                            [(item_id, r) for r in record_ids])
+
     def _check(self, by, fields):
         until = fields.get("until")
         if by not in WHO:
@@ -226,7 +281,7 @@ class Store:
         # the log names the texts that changed but does not repeat them, or they would outlive the purge
         change = ", ".join(k if k in ("summary", "draft") else "%s=%s" % (k, changed[k]) for k in FIELDS if k in changed)
         if "state" in changed:
-            closing = changed["state"] in ("done", "not_mine", "closed")
+            closing = changed["state"] in CLOSED
             changed.update(closed_by=by if closing else "", closed_at=time.time() if closing else None)
             if changed["state"] != "snoozed":
                 changed["until"] = None

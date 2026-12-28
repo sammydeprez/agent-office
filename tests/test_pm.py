@@ -5,8 +5,11 @@ and the Keychain command is a fake.
 """
 import json
 import os
+import sqlite3
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import unittest
@@ -181,16 +184,22 @@ class StoreTest(CustomerTest):
         self.assertNotEqual(self.add(rec("m2", ts=200.0)), i)
 
     def returns_only_on_new_activity(self, action):
-        i = self.add(rec())
+        linked, judged = rec(), rec("m0", ts=90.0)
+        i = self.add(linked)
+        self.s.put(judged)
+        self.s.mark_judged([linked, judged])
         self.assertTrue(self.s.act(i, action))
-        self.assertEqual(self.add(rec("m0", ts=90.0), summary="Old news"), i)
+        self.assertEqual(self.add(linked, judged, summary="Old news"), i)
         self.assertEqual((self.row(i)["state"], self.row(i)["summary"]), (action, "Anna asks"))
         self.assertEqual(self.s.items(time.time()), [])
-        later = time.time() + 60
-        self.assertEqual(self.add(rec("m2", ts=later), summary="Anna asks again"), i)
-        item, = self.s.items(later)
-        self.assertEqual((item["state"], item["summary"], item["closed_by"], item["closed_at"], item["ts"]),
-                         ("open", "Anna asks again", "", None, later))
+        for new in (rec("m2", ts=200.0), rec("m3", ts=300.0, mine=True), rec("m3", ts=300.0, text="edited")):
+            self.assertEqual(self.add(linked, new, summary="About " + new["text"]), i, new)
+            item, = self.s.items(time.time())
+            self.assertEqual((item["state"], item["summary"], item["closed_by"], item["closed_at"], item["ts"]),
+                             ("open", "About " + new["text"], "", None, new["ts"]))
+            self.s.act(i, action)
+            self.assertEqual(self.add(new), i)
+            self.assertEqual(self.row(i)["state"], action)
 
     def test_done_item_returns_only_on_new_activity(self):
         self.returns_only_on_new_activity("done")
@@ -198,12 +207,86 @@ class StoreTest(CustomerTest):
     def test_not_mine_behaves_like_done(self):
         self.returns_only_on_new_activity("not_mine")
 
-    def test_my_own_newer_message_leaves_the_done_item_closed(self):
-        i = self.add(rec())
+    def test_message_sent_before_done_but_collected_after_is_not_lost(self):
+        now = time.time()
+        yesterday = rec(ts=now - DAY)
+        i = self.add(yesterday)
+        self.s.mark_judged([yesterday])
         self.s.act(i, "done")
-        new = self.add(rec("m2", ts=time.time() + 60, mine=True), part="to_do", summary="You promised a date")
-        self.assertNotEqual(new, i)
-        self.assertEqual(self.row(i)["state"], "done")
+        self.assertEqual(self.add(rec("m2", ts=now - 7 * 3600), summary="The server is down"), i)
+        self.assertEqual([x["summary"] for x in self.s.items(now)], ["The server is down"])
+
+    def test_two_done_items_on_one_thread_are_kept_apart(self):
+        ticket = rec("A-1", "A-1", source="jira", kind="ticket", data={"status": "To do"})
+        todo, news = self.add(ticket, part="to_do"), self.add(ticket, part="news")
+        other = self.add(rec("n1", "A-1"), part="waiting_on_you")
+        for i in (todo, news, other):
+            self.s.act(i, "done")
+        self.assertEqual(self.add(ticket, part="to_do"), todo)
+        self.assertEqual(self.s.items(time.time()), [])
+        moved = dict(ticket, data={"status": "Doing"})
+        self.assertEqual(self.add(moved, part="to_do"), todo)
+        self.assertEqual([x["id"] for x in self.s.items(time.time())], [todo])
+
+    def test_update_cannot_overrule_done(self):
+        old, new = rec(), rec("m2", ts=50.0)
+        for action in ("done", "not_mine"):
+            for by in ("pm", "rule"):
+                i = self.add(old, summary="Anna asks")
+                self.s.act(i, "reopen")
+                self.s.act(i, action)
+                before = self.row(i)
+                self.assertFalse(self.s.update_item(i, by, summary="Changed"))
+                self.assertFalse(self.s.update_item(i, by, records=[old], state="closed"))
+                self.assertEqual(self.row(i), before)
+        self.s.put(new)
+        self.assertFalse(self.s.update_item(i, "rule", records=[new], state="closed"))
+        self.assertEqual(self.row(i), before)
+        self.assertTrue(self.s.update_item(i, "pm", records=[old, new], summary="Anna asks again", part="to_do"))
+        row = self.row(i)
+        self.assertEqual((row["state"], row["summary"], row["part"], row["closed_by"]),
+                         ("open", "Anna asks again", "to_do", ""))
+
+    def test_update_links_the_new_record(self):
+        i, new = self.add(rec()), rec("m2", ts=200.0, author="Ben")
+        self.s.put(new)
+        self.assertTrue(self.s.update_item(i, "pm", records=[new], summary="Ben asks too"))
+        self.s.mark_judged([new])
+        item, = self.s.items(time.time())
+        self.assertEqual((item["author"], item["ts"], item["link"]), ("Ben", 200.0, new["link"]))
+        self.s.purge(time.time() + 31 * DAY)
+        self.assertEqual(self.s.record("slack", "m2"), new)
+
+    def test_server_and_run_share_one_database(self):
+        server, i = self.open(), self.add(rec())
+        read, = self.s.items(time.time())
+        self.assertTrue(server.act(i, "done"))
+        self.assertFalse(self.s.update_item(read["id"], "rule", state="closed"))
+        self.assertFalse(self.s.update_item(read["id"], "pm", summary="Changed"))
+        self.assertEqual((self.row(i)["state"], self.row(i)["closed_by"], self.row(i)["summary"]),
+                         ("done", "me", "Anna asks"))
+        self.assertEqual(server.items(time.time()), [])
+
+    def test_a_second_store_leaves_the_locks_of_the_first(self):
+        # closing any descriptor of pm.db would drop them, for the whole process
+        self.s.put(rec())
+        self.open()
+        # the byte range where SQLite keeps its shared locks
+        code = ("import fcntl, sys\nf = open(sys.argv[1], 'r+b')\n"
+                "try: fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB, 510, 0x40000002)\n"
+                "except OSError: print('locked')")
+        out = subprocess.run([sys.executable, "-c", code, str(self.s.path)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.stdout.strip(), "locked", out.stderr)
+
+    def test_first_opening_waits_for_another_process(self):
+        path = self.customer("globex") / "pm.db"
+        other = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
+        self.addCleanup(other.close)
+        other.execute("BEGIN IMMEDIATE")
+        timer = threading.Timer(0.3, other.execute, ["COMMIT"])
+        timer.start()
+        self.addCleanup(timer.join)
+        self.assertEqual(self.open("globex").records(), [])
 
     def test_item_closed_by_a_rule_does_not_hold_back_a_new_one(self):
         i = self.add(rec())
