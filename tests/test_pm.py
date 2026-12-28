@@ -6,6 +6,7 @@ and the Keychain command is a fake.
 import json
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -709,16 +710,23 @@ class JudgeTest(CustomerTest):
             if before:
                 before()
             found = []
-            for thread in payload["threads"]:
-                for m in thread["new"]:
-                    said = (answers or {}).get(m["text"], {"part": "nothing"})
-                    if said is not None:
-                        found.append({"record": m["record"], **said})
+            for m in payload["new"]:
+                said = (answers or {}).get(m["text"], {"part": "nothing"})
+                if said is not None:
+                    found.append({"record": m["record"], **said})
             return {"records": found}, cost
         return ask
 
     def judge(self, answers=None, **more):
         return judge.judge(self.cfg, self.s, 1000.0, self.ask(answers, **more))
+
+    def during(self, change):
+        """For `before`: change the list as the page would, with its own store."""
+        def before():
+            s = store.Store(self.cfg)
+            change(s)
+            s.close()
+        return before
 
     def live(self):
         return [i for i in self.s.items(math.inf) if i["state"] != "closed"]
@@ -732,16 +740,15 @@ class JudgeTest(CustomerTest):
         self.put(rec(text="old"), rec("m2", ts=200.0, text="release?"), rec("x", "t9", text="hello"))
         self.s.mark_judged([rec(text="old")])
         said = {"part": "waiting_on_you", "summary": "Anna asks  for the date " + "x" * 200, "draft": "Hi Anna,\n[date]"}
-        self.assertEqual(self.judge({"release?": said}), {"judged": 2, "left": 0, "cost_usd": 0.01, "error": ""})
-        payload, budget = self.asked[0]
-        thread = [t for t in payload["threads"] if t["new"][0]["text"] == "release?"][0]
-        self.assertEqual(([m["text"] for m in thread["earlier"]], payload["me"], budget), (["old"], {"slack": "U1"}, 0.5))
+        self.assertEqual(self.judge({"release?": said}), {"judged": 2, "left": 0, "cost_usd": 0.02, "error": ""})
+        payload, = [p for p, _ in self.asked if p["new"][0]["text"] == "release?"]
+        self.assertEqual(([m["text"] for m in payload["earlier"]], payload["me"]), (["old"], {"slack": "U1"}))
         item, = self.live()
         self.assertEqual((item["part"], len(item["summary"]), item["draft"], item["made_by"], item["link"]),
                          ("waiting_on_you", 120, "Hi Anna,\n[date]", "pm", "https://chat.example/m2"))
         self.put(rec("m3", ts=300.0, mine=True, text="Friday ok?"))
         self.judge({"Friday ok?": {"part": "waiting_on_them", "summary": "Anna confirms Friday", "item": item["id"]}})
-        self.assertEqual([i["id"] for i in self.asked[1][0]["threads"][0]["items"]], [item["id"]])
+        self.assertEqual([i["id"] for i in self.asked[-1][0]["items"]], [item["id"]])
         after, = self.live()
         self.assertEqual((after["id"], after["part"], after["summary"], after["draft"], after["ts"]),
                          (item["id"], "waiting_on_them", "Anna confirms Friday", "", 300.0))
@@ -751,7 +758,7 @@ class JudgeTest(CustomerTest):
         self.put(*old, rec(text="new"), rec("later", ts=900.0, text="later"))
         self.s.mark_judged(old + [rec("later", ts=900.0, text="later")])
         self.judge()
-        self.assertEqual([m["text"] for m in self.asked[0][0]["threads"][0]["earlier"]],
+        self.assertEqual([m["text"] for m in self.asked[0][0]["earlier"]],
                          ["old %d" % n for n in range(5, 15)])
 
     def test_rule_made_items_are_not_offered_to_the_pm(self):
@@ -759,7 +766,7 @@ class JudgeTest(CustomerTest):
         todo, = self.live()
         self.put(rec("c1", "SHOP-142", source="jira", text="export?"))
         self.judge({"export?": {"part": "to_do", "summary": "Promised the export", "item": todo["id"]}})
-        self.assertEqual(self.asked[0][0]["threads"][0]["items"],
+        self.assertEqual(self.asked[0][0]["items"],
                          [{"part": "to_do", "summary": "SHOP-142: Fix the basket"}])
         self.assertEqual([(i["made_by"], i["summary"]) for i in self.live()],
                          [("rule", "SHOP-142: Fix the basket"), ("pm", "Promised the export")])
@@ -802,7 +809,7 @@ class JudgeTest(CustomerTest):
         self.put(rec("m2", ts=200.0, text="b"))
         # he snoozes it while the call runs
         self.judge({"b": {"part": "waiting_on_you", "summary": "B", "item": first["id"]}},
-                   before=lambda: self.s.act(first["id"], "snooze", 5000.0))
+                   before=self.during(lambda s: s.act(first["id"], "snooze", 5000.0)))
         self.assertEqual([i["summary"] for i in self.s.items(1000.0)], ["B"])
 
     def test_read_level_stores_no_draft(self):
@@ -839,42 +846,88 @@ class JudgeTest(CustomerTest):
     def test_message_edited_during_the_call_is_judged_again(self):
         self.put(rec(text="a"))
         edited = rec(text="b")
-        got = self.judge({"a": {"part": "to_do", "summary": "A"}}, before=lambda: self.s.put(edited))
-        self.assertEqual((got["judged"], got["left"], self.live(), self.s.unjudged()), (0, 1, [], [edited]))
+        got = self.judge({"a": {"part": "to_do", "summary": "A"}}, before=self.during(lambda s: s.put(edited)))
+        self.assertEqual((got["error"], got["judged"], got["left"], self.live(), self.s.unjudged()), ("", 0, 1, [], [edited]))
 
-    def test_large_first_run_is_split(self):
-        self.put(*[rec("%d-%d" % (t, n), "t%d" % t, ts=100.0 * n + t, text="%d %d " % (t, n) + '"' * 5000)
-                   for t in range(8) for n in range(2)])
-        got = self.judge(cost=0.2)
-        self.assertEqual((len(self.asked), got["error"], got["cost_usd"]), (2, "", 0.4))
-        self.assertGreater(got["left"], 0)
-        self.assertEqual(got["judged"] + got["left"], 16)
-        self.judge()
-        self.assertEqual(self.s.unjudged(), [])
-        for payload, _ in self.asked:
-            self.assertLessEqual(len(judge.dump(payload)), 60000)
-            self.assertEqual({len(t["new"]) for t in payload["threads"]}, {2})
-
-    def test_thread_or_message_that_is_too_large_is_still_judged(self):
-        self.put(*[rec("m%d" % n, ts=float(n), text="%d " % n + "x" * 9000) for n in range(12)],
-                 rec("big", "t2", text="\x01\n" * 200000))
+    def test_one_call_holds_one_thread(self):
+        texts = {"t%d" % t: ["text %d-%d" % (t, n) for n in range(3)] for t in range(3)}
+        self.put(*[rec(text, t, ts=float(n), text=text) for t in texts for n, text in enumerate(texts[t])])
+        self.s.mark_judged([r for r in self.s.records() if r["ts"] == 0.0])
+        for t in texts:
+            self.s.add_item("to_do", "item of " + texts[t][0], t, [self.s.record("slack", texts[t][0])])
         self.assertEqual(self.judge()["left"], 0)
-        self.assertGreater(len(self.asked), 1)
+        self.assertEqual(len(self.asked), 3)
+        self.assertEqual({t for payload, _ in self.asked for t in texts
+                          if all(text in judge.dump(payload) for text in texts[t])}, set(texts))
         for payload, _ in self.asked:
-            self.assertLessEqual(len(judge.dump(payload)), 60000)
+            self.assertEqual(len(set(re.findall(r"text (\d)-", judge.dump(payload)))), 1)
 
-    def test_one_failing_batch_does_not_hold_back_the_others(self):
-        self.put(*[rec("m%d" % n, "t%d" % n, text="%d " % n + "x" * 19000) for n in range(6)])
-        good, calls = self.ask(), []
+    def test_calls_run_at_most_four_at_a_time(self):
+        self.put(*[rec("m%d" % n, "t%d" % n, text="a") for n in range(8)])
+        four, lock, running, most, threads = threading.Barrier(4), threading.Lock(), [], [], set()
+        answer = self.ask({"a": {"part": "to_do", "summary": "A"}})
 
         def ask(customer, payload, budget):
-            calls.append(budget)
-            if len(calls) == 1:
-                raise judge.JudgeError("no answer", 0.1)
-            return good(customer, payload, budget)
+            with lock:
+                running.append(1)
+                most.append(len(running))
+                threads.add(threading.get_ident())
+            four.wait(10)               # fails when fewer than four run together
+            time.sleep(0.05)
+            with lock:
+                running.pop()
+            return answer(customer, payload, budget)
+        # SQLite refuses the store in another thread, so a worker that used it would give an error
         got = judge.judge(self.cfg, self.s, 1000.0, ask)
-        self.assertEqual((got["error"], got["cost_usd"], calls[:2]), ("no answer", 0.11, [0.5, 0.4]))
-        self.assertEqual((got["judged"], got["left"]), (3, 3))
+        self.assertEqual((got["judged"], got["error"], max(most), len(self.live())), (8, "", 4, 8))
+        self.assertNotIn(threading.get_ident(), threads)
+
+    def test_newest_threads_first_until_the_budget_is_used(self):
+        self.put(*[rec("m%d" % n, "t%d" % n, ts=float(n), text="text %d" % n) for n in range(12)])
+        self.put(rec("late", "t0", ts=99.0, text="late"))
+        lock, given, out = threading.Lock(), [], [0.0]
+        answer = self.ask(cost=0.09)
+
+        def ask(customer, payload, budget):
+            with lock:
+                out[0] += budget
+                given.append(out[0])
+            time.sleep(0.02)
+            with lock:
+                out[0] -= budget - 0.09         # what a finished call did not use is free again
+            return answer(customer, payload, budget)
+        got = judge.judge(self.cfg, self.s, 1000.0, ask)
+        self.assertLessEqual(max(given), 0.5 + 1e-9)
+        self.assertEqual((len(self.asked), got["cost_usd"], got["error"]), (5, 0.45, ""))
+        self.assertEqual((got["judged"], got["left"]), (6, 7))
+        self.assertEqual([r["key"] for r in self.s.unjudged()], ["m%d" % n for n in range(1, 8)])
+
+    def test_one_failing_thread_does_not_stop_the_others(self):
+        self.put(*[rec("m%d" % n, "t%d" % n, ts=float(n), text="text %d" % n) for n in range(6)])
+        answer = self.ask()
+        for wrong in (judge.JudgeError("no answer", 0.0), judge.JudgeError("no answer", 0.05), RuntimeError("text 5")):
+            def ask(customer, payload, budget):
+                if payload["new"][0]["text"] == "text 5":
+                    raise wrong
+                return answer(customer, payload, budget)
+            got = judge.judge(self.cfg, self.s, 1000.0, ask)
+            self.assertTrue(got["error"])
+            self.assertNotIn("text 5", got["error"])
+            self.assertEqual((got["left"], [r["key"] for r in self.s.unjudged()]), (1, ["m5"]))
+
+    def test_long_thread_is_split(self):
+        self.put(*[rec("m%02d" % n, ts=float(n), text="%d " % n + '"' * 5000) for n in range(20)],
+                 rec("big", "t2", text="\x01\n" * 200000))
+        first = {"part": "to_do", "summary": "First"}
+        self.assertEqual(self.judge({"0 " + '"' * 5000: first})["left"], 0)
+        parts = [p for p, _ in self.asked if len(p["new"]) > 1]
+        self.assertGreater(len(parts), 1)
+        self.assertEqual([m["text"].split()[0] for p in parts for m in p["new"]], [str(n) for n in range(20)])
+        for payload, _ in self.asked:
+            self.assertLessEqual(len(judge.dump(payload)), 60000)
+        # the next part is made after the answer to the one before
+        self.assertEqual([[i["summary"] for i in p["items"]] for p in parts[:2]], [[], ["First"]])
+        self.assertEqual(parts[1]["earlier"][-1]["text"][:3], parts[0]["new"][-1]["text"][:3])
 
     def claude(self, body):
         """Put a fake claude first in the PATH."""
@@ -890,7 +943,7 @@ class JudgeTest(CustomerTest):
         out.mkdir()
         self.claude('for a in "$@"; do printf "%%s\\0" "$a"; done > "%s/args"; ls -A > "%s/files"; cat > "%s/stdin"\n'
                     'echo \'{"is_error": false, "total_cost_usd": 0.007, "structured_output": {"records": []}}\'' % (out, out, out))
-        payload = {"me": {}, "threads": [{"new": [{"record": "r1", "text": "secret plan é"}]}]}
+        payload = {"me": {}, "new": [{"record": "r1", "text": "secret plan é"}]}
         self.assertEqual(judge.ask_claude(self.cfg, payload, 0.25), ({"records": []}, 0.007))
         args = (out / "args").read_text().split("\0")[:-1]
         self.assertEqual(args[args.index("--tools") + 1], "")
@@ -910,7 +963,7 @@ class JudgeTest(CustomerTest):
             with self.subTest(body), mock.patch.object(judge, "TIMEOUT", 0.5 if "sleep" in body else 30):
                 self.claude(body)
                 with self.assertRaises(judge.JudgeError) as e:
-                    judge.ask_claude(self.cfg, {"threads": ["secret plan"]}, 0.25)
+                    judge.ask_claude(self.cfg, {"new": ["secret plan"]}, 0.25)
                 shown = "".join(traceback.format_exception(type(e.exception), e.exception, None))
                 self.assertNotIn("secret plan", shown)
                 self.assertEqual(e.exception.cost, cost)

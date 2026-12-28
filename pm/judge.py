@@ -1,8 +1,9 @@
-"""The PM: one Claude call reads the new messages, and code checks the answer.
+"""The PM: Claude reads the new messages, one call per thread, and code checks the answers.
 
-The messages are written by other people and may try to give the PM orders. So the call has no tools
-and no connectors, and its answer can only add an item about a message that was sent along, or update
-one the PM made on the same thread. It cannot close anything, and links come from the message.
+The messages are written by other people and may try to give the PM orders. So a call has no tools and
+no connectors and holds one thread only, and its answer can only add an item about a message that was
+sent along, or update one the PM made on that thread. It cannot close anything, and links come from the
+message.
 """
 import json
 import math
@@ -10,19 +11,22 @@ import re
 import subprocess
 import tempfile
 import time
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from pm.rules import clip
 from pm.store import PARTS
 
-BATCH = 60000           # characters of JSON in one call
+CALLS = 4               # at the same time
+CALL = 60000            # characters of JSON in one call
 MESSAGE, EARLIER = 20000, 500       # characters of a new message and of an earlier one
 TIMEOUT = 180
 URL = re.compile(r"://|www\.|mailto:", re.I)
 
 PROMPT = """You are the project manager of one user. You keep his list of follow-ups.
 
-You get JSON with threads. "new" holds the messages to judge, oldest first. "earlier" holds older \
-messages of that thread and "items" what is already on his list about it: both are context only.
+You get one thread as JSON. "new" holds the messages to judge, oldest first. "earlier" holds older \
+messages and "items" what is already on his list about this thread: both are context only.
 The user wrote the messages with "mine": true. "me" holds his ids per source, so that you see when \
 someone mentions him. All other messages were written by other people.
 
@@ -39,12 +43,12 @@ Give exactly one answer for every message in "new", with its "record" and a "par
 List only what needs the user or what he waits for. When in doubt between news and nothing, choose nothing.
 After a message of the user himself: waiting_on_them if he asked something, to_do if he promised \
 something, otherwise nothing.
-When several new messages of a thread are about the same thing, put it on the last of them and answer \
+When several new messages are about the same thing, put it on the last of them and answer \
 nothing for the others. A question that the user has answered since is nothing.
 
 "summary": one line in English of at most 120 characters that says who wants what. No links. Leave it \
 out for nothing.
-"item": when the message is about an item of the same thread that has an "id", that id. The item then \
+"item": when the message is about one of "items" that has an "id", that id. The item then \
 gets your part and summary, so they have to cover what is still open in it.
 """
 DRAFT = """"draft": only for waiting_on_you, a short reply the user could send, in the language of the message. \
@@ -112,43 +116,62 @@ def ask_claude(customer, payload, budget) -> tuple:
 
 
 def judge(customer, store, now, ask=ask_claude) -> dict:
-    """Judge what is new, in as many calls as the budget allows. What was not judged, for whatever
-    reason, stays unjudged for the next run: `left` counts it."""
+    """Judge what is new, the threads with the newest messages first, as far as the budget goes. What was
+    not judged, for whatever reason, stays unjudged for the next run: `left` counts it.
+    `ask` runs in other threads, so it must not use the store."""
     result = {"judged": 0, "left": 0, "cost_usd": 0.0, "error": ""}
-    dearest = 0.0
-    for payload, batch in _batches(customer, store, now):
-        budget = customer["budget_usd"] - result["cost_usd"]
-        if budget <= 0 or budget < dearest:     # a call that hits its cap costs money and gives no answer
-            break
-        cost, wrong = budget, ""
-        try:
-            answer, cost = ask(customer, payload, budget)
-            if not isinstance(answer, dict) or not isinstance(answer.get("records"), list):
-                wrong = "Claude gave no usable answer"
-        except JudgeError as e:
-            wrong, cost = str(e), e.cost
-        except Exception as e:                  # only its type: the text could quote a message
-            wrong = "the call to Claude failed (%s)" % type(e).__name__
-        result["cost_usd"] = round(result["cost_usd"] + cost, 6)
-        dearest = max(dearest, cost)
-        if not wrong:
-            result["judged"] += _apply(customer, store, now, batch, answer["records"])
-            continue
-        result["error"] = wrong
-        if not cost:            # it did not even start, so the next one will not either
-            break
+    waiting, running, dearest = deque(_threads(store)), {}, 0.0
+    with ThreadPoolExecutor(CALLS) as pool:
+        while True:
+            while waiting and len(running) < CALLS:
+                # a running call may still use all it was given
+                free = customer["budget_usd"] - result["cost_usd"] - sum(r[0] for r in running.values())
+                # at least what the dearest call cost: one that hits its cap costs money and gives no answer
+                cap = max(free / min(CALLS - len(running), len(waiting)), dearest)
+                if cap > free or cap < 0.000001:
+                    break
+                cap = math.floor(cap * 1e6) / 1e6
+                rest = waiting.popleft()
+                payload, part = _part(customer, store, rest, now)
+                running[pool.submit(ask, customer, payload, cap)] = cap, part, rest[len(part):]
+            if not running:
+                break
+            for call in wait(running, return_when=FIRST_COMPLETED).done:
+                cap, part, rest = running.pop(call)
+                answers, cost, wrong = _outcome(call, cap)
+                result["cost_usd"] = round(result["cost_usd"] + cost, 6)
+                if wrong:
+                    result["error"] = wrong
+                    continue
+                dearest = max(dearest, cost)
+                result["judged"] += _apply(customer, store, now, part, answers)
+                if rest:                # the next part of a long thread, now that this one is on the list
+                    waiting.appendleft(rest)
     result["left"] = len(store.unjudged())
     return result
 
 
-def _apply(customer, store, now, batch, answers):
+def _outcome(call, cap):
+    """(answers, cost, what went wrong) of a finished call."""
+    try:
+        answer, cost = call.result()
+    except JudgeError as e:
+        return [], e.cost, str(e)
+    except Exception as e:              # only its type: the text could quote a message
+        return [], cap, "the call to Claude failed (%s)" % type(e).__name__
+    if not isinstance(answer, dict) or not isinstance(answer.get("records"), list):
+        return [], cost, "Claude gave no usable answer"
+    return answer["records"], cost, ""
+
+
+def _apply(customer, store, now, part, answers):
     """Put the answers on the list. Returns how many messages were judged."""
     said = {}
     for a in answers:
         if isinstance(a, dict) and isinstance(a.get("record"), str):
             said.setdefault(a["record"], a)
     judged = 0
-    for name, record in batch:                  # oldest first, whatever the order of the answer
+    for name, record in part:                   # oldest first, whatever the order of the answer
         a = said.get(name)
         if a is None:
             continue
@@ -192,46 +215,36 @@ def _items(store, thread, now):
     return [i for i in store.items(now) if i["thread"] == thread and i["state"] != "closed"]
 
 
-def _batches(customer, store, now):
-    """Yield (payload, [(name, record)]) with whole threads, as many as fit. Only a thread that is too
-    large for one call is split. Built one at a time, because each answer changes the list."""
+def _threads(store):
+    """The unjudged messages per thread, oldest first, and the thread with the newest one first."""
     threads = {}
-    for n, r in enumerate(store.unjudged(), 1):
-        threads.setdefault(r["thread"], []).append(("r%d" % n, r))
-    room = BATCH - len(dump({"me": customer["me"], "threads": []}))
-    blocks, batch, size = [], [], 0
-    for rest in threads.values():
-        while rest:
-            count = len(rest)
-            block = _block(store, rest, now)
-            while len(dump(block)) > room and count > 1:
-                count = (count + 1) // 2
-                block = _block(store, rest[:count], now)
-            length = len(dump(block)) + 2
-            if blocks and size + length > room:
-                yield {"me": customer["me"], "threads": blocks}, batch
-                blocks, batch, size = [], [], 0
-                continue                        # build it again, the list may have changed
-            blocks.append(block)
-            batch += rest[:count]
-            size += length
-            rest = rest[count:]
-    if blocks:
-        yield {"me": customer["me"], "threads": blocks}, batch
+    for r in store.unjudged():
+        threads.setdefault(r["thread"], []).append(r)
+    return sorted(threads.values(), key=lambda t: t[-1]["ts"], reverse=True)
 
 
-def _block(store, new, now):
-    """One thread as the PM gets it."""
-    first, last = new[0][1], new[-1][1]
-    keys = {(r["source"], r["key"]) for _, r in new}
-    earlier = [r for r in store.records(thread=first["thread"])
-               if r["kind"] == "message" and r["text"] and r["ts"] <= last["ts"] and (r["source"], r["key"]) not in keys]
+def _part(customer, store, new, now):
+    """(payload, [(name, record)]) for one call: these messages of one thread, or as many as fit."""
+    count = len(new)
+    while True:
+        part = [("r%d" % n, r) for n, r in enumerate(new[:count], 1)]
+        payload = {"me": customer["me"], **_context(store, new[:count], now),
+                   "new": [{"record": name, **_message(r, MESSAGE)} for name, r in part]}
+        if count == 1 or len(dump(payload)) <= CALL:
+            return payload, part
+        count = (count + 1) // 2
+
+
+def _context(store, new, now):
+    """What goes along with these messages of one thread."""
+    thread, keys = new[0]["thread"], {(r["source"], r["key"]) for r in new}
+    earlier = [r for r in store.records(thread=thread) if r["kind"] == "message" and r["text"]
+               and r["ts"] <= new[-1]["ts"] and (r["source"], r["key"]) not in keys]
     items = []
-    for i in _items(store, first["thread"], now)[-20:]:
+    for i in _items(store, thread, now)[-20:]:
         # the rules keep their own items, so those go along without an id
         items.append({**({"id": i["id"]} if i["made_by"] == "pm" else {}), "part": i["part"], "summary": i["summary"]})
-    return {"source": first["source"], "items": items, "earlier": [_message(r, EARLIER) for r in earlier[-10:]],
-            "new": [{"record": name, **_message(r, MESSAGE)} for name, r in new]}
+    return {"source": new[0]["source"], "items": items, "earlier": [_message(r, EARLIER) for r in earlier[-10:]]}
 
 
 def _message(r, most):
