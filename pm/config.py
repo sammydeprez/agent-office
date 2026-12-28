@@ -4,6 +4,7 @@ Each customer has a folder ~/.agent-office/customers/<id>/ with a customer.json.
 in there: they are in the macOS Keychain, as "agent-office-<id>-<name>".
 """
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -56,13 +57,34 @@ def load(customer: str, base: Path = BASE) -> dict:
     wrong = problem(cfg)
     if wrong:
         raise ConfigError("customer.json of %s: %s" % (customer, wrong))
+    try:        # sessions and workspaces have real paths, and a listed folder can be reached through a link
+        cfg["real_folders"] = [os.path.realpath(f) for f in cfg["folders"]]
+    except ValueError:          # a path that cannot exist, which newer Pythons refuse
+        cfg["real_folders"] = []
     return cfg
+
+
+def files(base: Path = BASE) -> list:
+    """The customer.json of every customer, also one that cannot be read. A folder without one is no customer."""
+    found = []
+    try:
+        for folder in sorted(Path(base).iterdir()):
+            try:
+                os.lstat(folder / "customer.json")
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                pass                # `load` says what is wrong
+            found.append(folder / "customer.json")
+    except OSError:
+        pass                        # no customers yet
+    return found
 
 
 def load_all(base: Path = BASE) -> tuple:
     """(every customer with valid settings, by name; {"id", "error"} of every other one, by id)"""
     found, broken = [], []
-    for path in Path(base).glob("*/customer.json"):
+    for path in files(base):
         try:
             found.append(load(path.parent.name, base))
         except ConfigError as e:

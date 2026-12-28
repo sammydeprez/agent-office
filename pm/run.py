@@ -62,6 +62,22 @@ def run(customer_id: str, base: Path = config.BASE, now: float = None, sources: 
     return result
 
 
+def going_on(customer: dict) -> bool:
+    """Whether a run for this customer is going on, whoever started it. Does not wait and creates nothing."""
+    try:
+        lock = os.open(str(customer["dir"] / "run.lock"), os.O_RDONLY)
+    except OSError:
+        return False                # no run yet
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)        # shared: two that look do not see each other as a run
+        fcntl.flock(lock, fcntl.LOCK_UN)        # closing is not enough while a process is being started: that has a copy
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(lock)
+
+
 def _failure(e):
     """What crashed, and where. Not the text of the exception: it could quote a message."""
     last = traceback.extract_tb(e.__traceback__)[-1]

@@ -25,7 +25,7 @@ def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tup
                 mr = gitlab.merge_request(key)      # it left the queries: read it for its final state
                 if mr == MOVED:
                     moved.append(gitlab.left_behind(key, now))
-                elif mr:
+                elif mr and mr["state"] != "locked":        # being merged: the next run sees how that ended
                     found[_key(mr)] = mr
         records = moved
         for key, mr in found.items():

@@ -655,15 +655,54 @@ class CostTest(unittest.TestCase):
                 return sorted((r["project"], r["customer"]) for r in server.read_costs(root, now, [log], configs)["byProject"])
             self.assertEqual(rows(lambda c: {"cwd": c}, configs), want)
             self.assertEqual(rows(lambda c: {"cwd": c}, []), [("acme/shop", "acme"), ("shop", ""), ("worktrees/shop-1", "worktrees")])
-            # a log with only the name of the transcript folder
+            # a log with only the name of the transcript folder; what is not on disk can also be /elsewhere/globex-shop
+            (root / "worktrees" / "shop-1" / "src").mkdir()
             coded = lambda c: {"transcript_path": "/t/%s/x.jsonl" % re.sub(r"[^A-Za-z0-9]", "-", c)}
-            self.assertEqual(sorted(c for _, c in rows(coded, configs, cwds[:3])), ["acme", "acme", "globex"])
+            self.assertEqual(sorted(c for _, c in rows(coded, configs, cwds[:3])), ["", "acme", "acme"])
             for c in cwds:
                 (Path(tmp) / "codex").mkdir(exist_ok=True)
                 (Path(tmp) / "codex" / (server.slug(c) + ".jsonl")).write_text(
                     json.dumps({"type": "session_meta", "payload": {"cwd": c}}) + "\n")
             self.assertEqual(sorted((r["project"], r["customer"]) for r in
                                     server.read_codex(root, now, Path(tmp) / "codex", configs)["byProject"]), want)
+
+    def test_cost_line_without_folder_is_not_guessed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp, now = Path(tmp), time.time()
+            for folder in ("Work/shop/web", "trees/shop/src", "trees/shop-2", "trees/shop-3/x", "trees/shop/3/x", "a/b", "a-b"):
+                (tmp / folder).mkdir(parents=True)
+            configs = [{"id": "acme", "folders": [str(tmp / f) for f in ("Work/shop", "trees/shop", "a/b")]}]
+            log = tmp / "cost.jsonl"
+            for folder, want in (("trees/shop", "acme"), ("trees/shop/src", "acme"), ("Work/shop/web", "acme"),
+                                 ("trees/shop-2", ""),              # a folder of nobody
+                                 ("trees/shop/3/x", ""),            # and trees/shop-3/x has the same name
+                                 ("a/b", ""), ("trees/shop-9", ""), ("Work/shop-9", "")):    # the last two are gone
+                name = re.sub(r"[^A-Za-z0-9]", "-", str(tmp / folder))
+                log.write_text(json.dumps({"timestamp": now, "session_id": "s", "estimated_cost_usd": 1.0,
+                                           "transcript_path": "/t/%s/x.jsonl" % name}) + "\n")
+                row, = server.read_costs(tmp / "Work", now, [log], configs)["byProject"]
+                self.assertEqual(row["customer"], want, folder)
+
+    def test_spend_per_customer_counts_every_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp, now = Path(tmp), time.time()
+            configs = [{"id": "acme", "folders": ["/w/acme"]}, {"id": "globex", "folders": ["/w/globex"]}]
+            cwds = ["/w/acme/p%d" % n for n in range(15)] + ["/w/globex/p", "/w/other"]
+            week = now - 2 * 86400
+            (tmp / "cost.jsonl").write_text("".join(json.dumps(
+                {"timestamp": t, "session_id": c, "cwd": c, "estimated_cost_usd": usd}) + "\n" for c in cwds for t, usd in ((week, 1.0), (now, 3.0))))
+            for n, c in enumerate(cwds):
+                (tmp / "codex").mkdir(exist_ok=True)
+                (tmp / "codex" / ("%d.jsonl" % n)).write_text(json.dumps({"payload": {"cwd": c}}) + "\n" + json.dumps(
+                    {"payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": 100}}}}) + "\n")
+            for configured in (configs, []):
+                cost = server.read_costs(tmp / "Work", now, [tmp / "cost.jsonl"], configured)
+                codex = server.read_codex(tmp / "Work", now, tmp / "codex", configured)
+                self.assertEqual((len(cost["byProject"]), len(codex["byProject"])), (12, 8))
+                self.assertEqual(cost["byCustomer"], [{"customer": "acme", "today": 30.0, "week": 45.0},
+                                                      {"customer": "globex", "today": 2.0, "week": 3.0}] if configured else [])
+                self.assertEqual(codex["byCustomer"], [{"customer": "acme", "today": 1500, "week": 1500},
+                                                       {"customer": "globex", "today": 100, "week": 100}] if configured else [])
 
     def test_ticket_estimate_follows_time_and_folder(self):
         t = lambda start, end: {"id": "x", "start": start, "mtime": end, "cost": 0.0}
@@ -698,6 +737,7 @@ class CostTest(unittest.TestCase):
     def test_no_log(self):
         out = server.read_costs(Path("/nonexistent"), time.time(), [Path("/nonexistent/x.jsonl")])
         self.assertIsNone(out["today"])
+        self.assertEqual(out["byCustomer"], [])
 
 
 class InstallTest(unittest.TestCase):
@@ -942,6 +982,47 @@ class CustomerRunTest(unittest.TestCase):
         for name in ("pm.db-wal", "pm.db-shm"):
             (folder / "acme" / name).unlink(missing_ok=True)
         self.assertEqual(self.state.pm_due(self.at(0, "12:00")), ["acme"])
+
+    def test_office_knows_a_run_that_survived_a_restart(self):
+        folder = self.tmp / "state" / "customers"
+        for works in (True, False):
+            self.state, self.started = self.office(), []
+            self.state.pm_runs = {"acme": {"tries": [["2026-12-28", self.at(0, "07:30")]]}}     # the old office started it
+            shutil.rmtree(folder)
+            self.customer("acme")
+            busy, go_on = threading.Event(), threading.Event()
+
+            def slow(*_):
+                busy.set()
+                go_on.wait(30)
+                return [], "", {}
+            old = threading.Thread(target=run.run, args=("acme", folder, self.at(0, "07:30"), {"boards": slow}))
+            with mock.patch.object(run.judge, "judge", side_effect=None if works else KeyError("x"),
+                                   return_value={"judged": 0, "left": 0, "cost_usd": 0.0, "error": ""}):
+                old.start()
+                self.assertTrue(busy.wait(30))
+                self.assertTrue(self.state.pm_followups("acme")["running"])
+                self.assertEqual(self.state.pm_refresh("acme"), (False, "A run is already going on."))
+                self.tick(self.at(0, "07:45"))
+                self.assertEqual((self.started, len(self.state.pm_runs["acme"]["tries"])), ([], 1))
+                go_on.set()
+                old.join(30)
+            self.assertFalse(self.state.pm_followups("acme")["running"])
+            self.tick(self.at(0, "07:46"))
+            self.assertEqual(self.started, [] if works else ["acme"])       # the second try is still there
+
+    def test_run_that_found_another_one_is_not_a_try(self):
+        worked, self.result = self.result, {"error": "already running"}     # started by hand in the same moment
+        for hhmm in ("07:30", "07:31", "07:32"):
+            self.tick(self.at(0, hhmm))
+            self.assertEqual(self.state.pm_runs["acme"]["tries"], [])
+        self.result = {"error": "the run failed (KeyError)"}
+        self.tick(self.at(0, "07:33"))
+        self.result = {"error": "already running"}
+        self.tick(self.at(0, "07:48"))
+        self.result = worked
+        self.tick(self.at(0, "07:49"))
+        self.assertEqual((len(self.started), self.state.pm_runs["acme"]["done"]), (6, "2026-12-28"))
 
     def test_refresh_starts_one_run_at_a_time_and_wakes_the_pages(self):
         going = threading.Event()
@@ -1276,6 +1357,13 @@ class FollowupsTest(OfficeOverHttp):
         self.assertEqual((row(), self.state.version), (("snoozed", tomorrow), before))
         self.assertEqual(row("globex"), ("open", None))
 
+    def test_snooze_in_the_past_is_refused(self):
+        item = self.add()
+        for until in (1, time.time() - 60):
+            status, out = self.post("act", item=item, action="snooze", until=until)
+            self.assertEqual((status, out["ok"], bool(out["error"])), (200, False, True))
+        self.assertEqual([i["id"] for i in self.get()[1]["parts"]["waiting_on_you"]], [item])
+
     def test_act_during_a_run(self):
         item, writing, go_on = self.add(), threading.Event(), threading.Event()
 
@@ -1386,6 +1474,19 @@ class FollowupsTest(OfficeOverHttp):
         self.customer("acme")                                        # no Slack any more
         self.assertEqual(self.get()[1]["channels"], [])
 
+    def test_channel_switch_keeps_a_link(self):
+        path = self.customer("acme", sources={"slack": {"off": []}})
+        real = self.state.root / "acme.json"
+        self.addCleanup(real.unlink)
+        path.replace(real)
+        path.symlink_to(real)
+        with self.store() as s:
+            s.set_meta("slack_channels", [{"id": "C1", "name": "shop"}])
+        self.assertEqual(self.post("channel", channel="C1", on=False)[1], {"ok": True, "error": ""})
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(json.loads(real.read_text())["sources"]["slack"]["off"], ["C1"])
+        self.assertFalse(self.get()[1]["channels"][0]["on"])
+
     @staticmethod
     def slow_write(real):
         def write(path, *a, **k):
@@ -1405,6 +1506,13 @@ class FollowupsTest(OfficeOverHttp):
         self.assertIn("level must be", state["brokenCustomers"][3]["error"])
         for cid in ("cut-off", "deep", "level", "Wrong Name"):
             shutil.rmtree(self.base / cid)
+        locked = self.customer("locked").parent
+        self.assertEqual(len(self.fresh_state()["customers"]), 2)
+        locked.chmod(0)
+        self.addCleanup(lambda: locked.exists() and locked.chmod(0o700))
+        self.assertEqual([b["id"] for b in self.fresh_state()["brokenCustomers"]], ["locked"])
+        locked.chmod(0o700)
+        shutil.rmtree(locked)
         self.assertEqual(self.fresh_state()["brokenCustomers"], [])
         with mock.patch.object(server.pm_config, "load", side_effect=AssertionError("read again")):
             self.assertEqual(len(self.fresh_state()["customers"]), 1)          # nothing changed, so nothing is read
@@ -1444,6 +1552,28 @@ class FollowupsTest(OfficeOverHttp):
         herdr = [{"address": "t1", "agent": "claude-code", "cwd": str(work.parent), "status": "working"}, {"address": "t2", "agent": "codex", "cwd": None}]
         with mock.patch.object(server, "herdr_terminals", return_value=(herdr, None)):
             self.assertEqual([t["customer"] for t in self.fresh_state()["targets"]], ["acme", ""])
+
+    def test_customer_folder_through_a_link(self):
+        root = self.state.root.resolve()
+        shop = root / "C-Initech" / "shop"
+        shop.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, root / "C-Initech")
+        link = root / "link"
+        link.symlink_to(root / "C-Initech")
+        self.addCleanup(link.unlink)
+        self.customer("acme", folders=[str(link)])
+        cfg = config.load("acme", self.base)
+        self.assertEqual(server.customer_of(str(shop), [cfg], root), "acme")
+        self.assertEqual(server.customer_of(str(link / "shop"), [cfg], root), "acme")
+        self.customer("globex", folders=[str(root / "C-Initech")])           # who lists the folder itself comes first
+        both = config.customers(self.base)
+        self.assertEqual([server.customer_of(str(shop), c, root) for c in (both, both[::-1])], ["globex"] * 2)
+        log = root / "cost.jsonl"
+        self.addCleanup(log.unlink)
+        log.write_text(json.dumps({"timestamp": time.time(), "session_id": "s", "estimated_cost_usd": 1.0,
+                                   "transcript_path": "/t/%s/x.jsonl" % re.sub(r"[^A-Za-z0-9]", "-", str(shop))}) + "\n")
+        self.assertEqual(server.read_costs(root, time.time(), [log], [cfg])["byProject"][0]["customer"], "acme")
+        self.assertEqual([c["folders"] for c in self.fresh_state()["customers"]], [[str(link)], [str(root / "C-Initech")]])
 
     def test_without_customers_nothing_changes(self):
         shutil.rmtree(self.base)

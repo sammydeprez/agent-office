@@ -49,7 +49,9 @@ def _answered(store, item):
     if any(r["kind"] == "mr" and r["data"]["mine"] and r["data"]["open_notes_for_me"]
            and r["data"]["state"] not in FINISHED for r in records):
         return False
-    return any(r["ts"] > max(item["ts"], reopened) for r in replies)
+    # a review is answered by a comment after the request, also when the author wrote something after that
+    requests = [r["data"].get("review_asked_at") for r in store.item_records(item["id"]) if r["kind"] == "mr"]
+    return any(r["ts"] > max(max(filter(None, requests), default=item["ts"]), reopened) for r in replies)
 
 
 def own_replies(store, now) -> list:

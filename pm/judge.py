@@ -66,7 +66,7 @@ Promise nothing in his name, and leave a gap in [square brackets] for every fact
 # only for a thread that has them
 DISCUSSIONS = """
 Messages with the same "discussion" belong together. Judge every discussion on its own: an answer in one \
-does not answer a question in another.
+does not answer a question in another. An item's "discussions" are those it is about.
 """
 
 
@@ -286,8 +286,10 @@ def _context(store, new, count, now, most):
         (later if r["ts"] > last or (r["source"], r["key"]) in waiting else earlier).append(r)
     items = []
     for i in _items(store, thread, now)[-20:]:
+        about = list(dict.fromkeys(r["data"]["discussion"] for r in store.item_records(i["id"]) if r["data"].get("discussion")))
         # the rules keep their own items, so those go along without an id
-        items.append({**({"id": i["id"]} if i["made_by"] == "pm" else {}), "part": i["part"], "summary": i["summary"]})
+        items.append({**({"id": i["id"]} if i["made_by"] == "pm" else {}), "part": i["part"], "summary": i["summary"],
+                      **({"discussions": about} if about else {})})
     return {"source": new[0]["source"], "items": items,
             "earlier": [_message(r, most) for r in earlier[-10:]],
             "later": [_message(r, most) for r in later[:10]]}

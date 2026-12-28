@@ -311,14 +311,18 @@ def ticket_title(folder: Path) -> str:
     return ""
 
 
+def listed_folders(configs):
+    """[(customer id, folder)] as written in each customer.json, and then where the links among them lead."""
+    return [(c["id"], os.path.normpath(f)) for key in ("folders", "real_folders") for c in configs for f in c.get(key, ())]
+
+
 def customer_of(path: str, configs: list, root: Path) -> str:
     """Whose folder this is: the id of the customer who has the longest folder around it in his
     customer.json, else the name of the first folder under the root, without its "C-"."""
     best, owner = -1, ""
-    for c in configs:
-        for folder in map(os.path.normpath, c["folders"]):
-            if (path == folder or path.startswith(folder.rstrip("/") + "/")) and len(folder) > best:
-                best, owner = len(folder), c["id"]
+    for customer, folder in listed_folders(configs):
+        if (path == folder or path.startswith(folder.rstrip("/") + "/")) and len(folder) > best:
+            best, owner = len(folder), customer
     if best >= 0:
         return owner
     try:
@@ -412,13 +416,55 @@ def read_usage(now, path=None):
     return {"windows": windows, "note": note, "asOf": data.get("asOf")}
 
 
+def coded(path):
+    """A folder as Claude Code writes it in the name of its transcript folder."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def folders_named(rest, folder):
+    """The folders on disk under this one whose path from there is written as `rest`: "a-b" is a/b and a-b."""
+    if not rest:
+        return {folder}
+    found = set()
+    try:
+        with os.scandir(folder) as entries:
+            for e in entries:
+                name = coded(e.name)
+                if (rest == name or rest.startswith(name + "-")) and e.is_dir():
+                    found |= folders_named(rest[len(name) + 1:], e.path)
+    except OSError:
+        pass
+    return found
+
+
+def customer_of_coded(name, configs, root):
+    """Whose session this is, by the name of its transcript folder. None when no customer lists a folder that
+    it can be in, and "" when that is not certain: it fits folders of others too, or none that still exists."""
+    fits = [(name[len(coded(f)) + 1:], f) for _, f in listed_folders(configs) if (name + "-").startswith(coded(f) + "-")]
+    if not fits:
+        return None
+    owners = {customer_of(p, configs, root) for rest, f in fits + [(name[1:], "/")] for p in folders_named(rest, f)}
+    return owners.pop() if len(owners) == 1 else ""
+
+
+def by_customer(rows, configs):
+    """The spend of each configured customer over all these rows, the highest first."""
+    sums = {}
+    for r in rows:
+        if r["customer"] in {c["id"] for c in configs}:
+            row = sums.setdefault(r["customer"], {"customer": r["customer"], "today": 0, "week": 0})
+            row["today"] += r["today"]
+            row["week"] += r["week"]
+    return sorted(sums.values(), key=lambda r: -r["week"])
+
+
 def read_costs(root: Path, now, sources=None, configs=()):
     """Spend per project and customer, from cumulative per-session cost snapshots. Prices are API list prices."""
     home = str(Path.home())
     sources = sources or [Path.home() / ".claude" / "metrics" / "costs.jsonl", STATE_DIR / "agent-office-cost.jsonl"]
     path = next((p for p in sources if p.is_file()), None)
     if not path:
-        return {"today": None, "week": None, "byProject": [], "note": "No cost data yet. It builds up as sessions run."}
+        return {"today": None, "week": None, "byProject": [], "byCustomer": [], "note": "No cost data yet. It builds up as sessions run."}
     enc = (home + "/").replace("/", "-")
     enc_root = (str(root) + "/").replace("/", "-")
     midnight = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
@@ -435,8 +481,7 @@ def read_costs(root: Path, now, sources=None, configs=()):
                         names[re.sub(r"[^A-Za-z0-9]", "-", f"{a.name}/{b.name}")] = f"{a.name}/{b.name}"
     except OSError:
         pass
-    coded = {re.sub(r"[^A-Za-z0-9]", "-", f) + "-": f for c in configs for f in map(os.path.normpath, c["folders"])}
-    sessions, increments = {}, []
+    sessions, increments, owners = {}, [], {}
     try:
         with path.open("rb") as fh:
             start = max(0, path.stat().st_size - 6_000_000)
@@ -467,10 +512,14 @@ def read_costs(root: Path, now, sources=None, configs=()):
             folder_path = str(root / names[hit]) if hit else (str(root) if project == "(root)" else None)
         s = sessions.get(r.get("session_id"))
         if s is None:
-            whose = folder_path or ""
-            if not r.get("cwd"):       # a customer's folder can be deeper than `names` goes, or outside the root
-                whose = max([whose] + [f for code, f in coded.items() if folder.startswith(code)], key=len)
-            s = sessions[r.get("session_id")] = {"project": project, "customer": customer_of(whose, configs, root),
+            customer = None
+            if not r.get("cwd"):
+                if folder not in owners:
+                    owners[folder] = customer_of_coded(folder[:-1], configs, root)
+                customer = owners[folder]
+            if customer is None:
+                customer = customer_of(folder_path or "", configs, root)
+            s = sessions[r.get("session_id")] = {"project": project, "customer": customer,
                                                  "before_day": 0.0, "before_week": 0.0, "last": 0.0}
         if ts < midnight:
             s["before_day"] = cost
@@ -487,6 +536,7 @@ def read_costs(root: Path, now, sources=None, configs=()):
         row["week"] += max(0.0, s["last"] - s["before_week"])
     rows = sorted((r for r in by.values() if r["week"] >= 0.01), key=lambda r: -r["week"])
     return {"today": sum(r["today"] for r in rows), "week": sum(r["week"] for r in rows), "byProject": rows[:12],
+            "byCustomer": by_customer(rows, configs),
             "increments": increments,
             "note": "What the sessions would cost at API list prices; on a subscription you do not pay this."}
 
@@ -564,7 +614,8 @@ def read_codex(root: Path, now, sessions_dir=None, configs=()):
         windows.append({"label": label, "usedPct": w["used_percent"], "resetsAt": w.get("resets_at")})
     return {"windows": windows, "asOf": newest["mtime"] if newest else None,
             "today": sum(r["today"] for r in projects.values()), "week": sum(r["week"] for r in projects.values()),
-            "byProject": sorted(projects.values(), key=lambda r: -r["week"])[:8]}
+            "byProject": sorted(projects.values(), key=lambda r: -r["week"])[:8],
+            "byCustomer": by_customer(projects.values(), configs)}
 
 
 def slug(text):
@@ -1434,7 +1485,7 @@ class State:
     def pm_customers(self):
         """pm_config.load_all, but the files are read again only when one of them changed. For get()."""
         seen = []
-        for path in sorted(self.pm_base.glob("*/customer.json")):
+        for path in pm_config.files(self.pm_base):
             try:
                 st = path.stat()
                 seen.append((str(path), st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino))
@@ -1450,6 +1501,8 @@ class State:
         now = time.time()
         with self.pm_lock:
             running, error = customer in self.pm_running, self.pm_runs.get(customer, {}).get("error")
+        # also one this office did not start; before the list is read, so that a run that ends now is not missed
+        running = running or pm_run.going_on(cfg)
         with contextlib.closing(Store(cfg)) as store:
             last, worked = store.last_run(), store.last_run(worked=True)
             items, sources = store.items(now), store.sources()
@@ -1474,8 +1527,8 @@ class State:
         if type(item) is not int or not 0 < item < 2 ** 63 or not isinstance(action, str):
             return False, "That is not an item and an action."
         # the upper limit refuses milliseconds, which would hide the item for good
-        if action == "snooze" and (type(until) not in (int, float) or not 0 < until < 1e11):
-            return False, "Snooze needs a time, in seconds."
+        if action == "snooze" and (type(until) not in (int, float) or not time.time() < until < 1e11):
+            return False, "Snooze needs a time in the future, in seconds."
         with contextlib.closing(Store(cfg)) as store:
             if not store.act(item, action, until):
                 return False, "That is not possible for this item."
@@ -1497,7 +1550,7 @@ class State:
             def change(data):
                 slack = data["sources"]["slack"]
                 slack["off"] = [c for c in slack.get("off", []) if c != channel] + ([] if on else [channel])
-            ok, msg = write_config(cfg["dir"] / "customer.json", change)
+            ok, msg = write_config((cfg["dir"] / "customer.json").resolve(), change)     # a link stays a link
         if ok:
             self.touch()
         return ok, msg
@@ -1536,7 +1589,7 @@ class State:
             tries = [at for day, at in known.get("tries", []) if day == today]
             if started and not running and known.get("done") != today and \
                     (not tries or len(tries) == 1 and not 0 <= now - tries[0] < 15 * 60) and \
-                    not self.pm_worked(c, now):
+                    not pm_run.going_on(c) and not self.pm_worked(c, now):
                 due.append(c["id"])
         return due
 
@@ -1554,7 +1607,7 @@ class State:
         now = time.time() if scheduled is None else scheduled
         today, counts = pm_day(cfg, now)       # a Refresh before run_at does not replace the morning run
         with self.pm_lock:
-            if customer in self.pm_running:
+            if customer in self.pm_running or pm_run.going_on(cfg):
                 return False, "A run is already going on."
             self.pm_running.add(customer)
             if scheduled is not None:
@@ -1589,6 +1642,8 @@ class State:
                     known["done"] = day or known.get("done", "")
                 elif error != "already running":       # that one says nothing about how the other run ends
                     known["error"] = {"at": started, "text": error}
+                elif push:             # not a try of this morning run either
+                    known["tries"] = [t for t in known.get("tries", []) if t[1] != started]
                 self.save_json("pm-runs.json", self.pm_runs)
             self.touch()
         if error:

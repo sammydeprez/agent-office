@@ -56,7 +56,7 @@ class ConfigTest(CustomerTest):
     def test_load_fills_in_the_defaults(self):
         folder = self.customer()
         got = config.load("acme", self.base)
-        self.assertEqual(got, {"id": "acme", "dir": folder, "name": "Acme", "folders": ["/w/acme"], "level": "read",
+        self.assertEqual(got, {"id": "acme", "dir": folder, "name": "Acme", "folders": ["/w/acme"], "real_folders": ["/w/acme"], "level": "read",
                                "me": {}, "sources": {}, "run_at": "07:30", "model": "sonnet", "budget_usd": 0.5})
 
     def test_customer_id_cannot_leave_the_folder(self):
@@ -87,6 +87,20 @@ class ConfigTest(CustomerTest):
         self.customer("broken", level="act")
         self.assertEqual([c["id"] for c in config.customers(self.base)], ["globex", "acme"])
         self.assertEqual(config.customers(self.base / "missing"), [])
+
+    def test_unreadable_customer_is_shown_as_broken(self):
+        self.customer("acme")
+        (self.base / "dead-link").mkdir()
+        (self.base / "dead-link" / "customer.json").symlink_to(self.base / "missing.json")
+        locked = self.customer("locked")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        (self.base / "no-settings").mkdir()
+        (self.base / ".DS_Store").write_text("")
+        self.customer("odd", folders=["/w/\0"])
+        found, broken = config.load_all(self.base)
+        self.assertEqual([c["id"] for c in found], ["acme", "odd"])
+        self.assertEqual([b["id"] for b in broken], ["dead-link", "locked"])
 
 
 class SecretTest(CustomerTest):
@@ -1103,6 +1117,47 @@ class SourceTest(CustomerTest):
                 for _ in range(2):
                     self.assertEqual(self.whole_run(fake, cid)[1], [])
 
+    def test_failed_merge_brings_nothing_back(self):
+        def ask(customer, payload, budget):
+            return {"records": [{"record": m["record"], "part": "waiting_on_you", "summary": "Anna asks"} for m in payload["new"]]}, 0.01
+        request = {"notes": [note(1, 2, NOW - 900, system=True, resolvable=False, body="requested review from @me")]}
+        for cid, me, reviewer in (("review", "reviewer", merge(author=2, reviewers=(1,))), ("mine", "author", merge())):
+            with self.subTest(cid):
+                opened, single = [reviewer], {}
+                fake = self.gitlab_fake(**{me: opened}, single=single, discussions=[request, {"notes": [note(2)]}])
+                s, live = self.whole_run(fake, cid, ask)
+                by = {i["made_by"]: i["id"] for i in live}
+                self.assertEqual(set(by), {"rule", "pm"})
+                s.act(by["rule"], "done")
+                opened.clear()
+                single[7] = {**reviewer, "state": "locked"}             # GitLab is merging it
+                self.assertEqual([i["id"] for i in self.whole_run(fake, cid, ask)[1]], [by["pm"]])
+                opened.append(reviewer)                                 # and that failed
+                for _ in range(2):
+                    self.assertEqual([i["id"] for i in self.whole_run(fake, cid, ask)[1]], [by["pm"]])
+                opened.clear()
+                single[7] = {**reviewer, "state": "merged"}
+                self.assertEqual(self.whole_run(fake, cid, ask)[1], [])
+
+    def test_answered_review_stays_away_when_the_author_writes_later(self):
+        def said(nid, author, ts, **more):
+            return {"notes": [note(nid, author, ts, resolvable=False, **more)]}
+
+        def asked(nid, ts):
+            return said(nid, 2, ts, system=True, body="requested review from @me")
+        for cid, first_run in (("between", True), ("together", False)):
+            discussions = [asked(1, NOW - 900)]
+            fake = self.gitlab_fake(reviewer=[merge(author=2, reviewers=(1,))], discussions=discussions)
+            if first_run:
+                self.assertEqual(len(self.whole_run(fake, cid)[1]), 1)
+                discussions += [said(2, 1, NOW - 800), asked(3, NOW - 700)]
+            discussions += [said(4, 1, NOW - 600), said(5, 2, NOW - 500, body="thanks")]
+            for _ in range(2):
+                self.assertEqual(self.whole_run(fake, cid)[1], [], cid)
+            discussions.append(asked(6, NOW - 400))                     # not answered yet
+            for _ in range(2):
+                self.assertEqual(len(self.whole_run(fake, cid)[1]), 1, cid)
+
     def test_undo_lasts_when_the_review_was_asked_again(self):
         request = {"notes": [note(1, 2, NOW - 900, system=True, resolvable=False, body="requested review from @me")]}
         discussions = [request, {"notes": [note(2, author=1, ts=NOW - 700, resolvable=False)]}]
@@ -1135,6 +1190,20 @@ class SourceTest(CustomerTest):
         self.assertEqual([m["discussion"] for m in asked[1]["earlier"] + asked[1]["later"]], ["d0"])
         a.append(note(4, author=1, ts=NOW - 500))
         self.assertNotIn(question["id"], [i["id"] for i in self.whole_run(fake, ask=ask)[1]])
+
+    def test_items_show_their_discussion(self):
+        discussions, asked = [{"notes": [note(1, body="which date?")]}], []
+        fake = self.gitlab_fake(reviewer=[merge(author=2, reviewers=(1,))], discussions=discussions)
+
+        def ask(customer, payload, budget):
+            asked.append(payload)
+            return {"records": [{"record": m["record"], "part": "waiting_on_you", "summary": m["text"]} for m in payload["new"]]}, 0.01
+        self.whole_run(fake, ask=ask)
+        discussions.append({"notes": [note(2, body="which colour?")]})
+        self.whole_run(fake, ask=ask)
+        review, question = sorted(asked[1]["items"], key=lambda i: "id" in i)
+        self.assertEqual((question["summary"], question["discussions"]), ("which date?", ["d0"]))
+        self.assertNotIn("discussions", review)
 
     def test_slow_answer_is_cut_off(self):
         fake = Fake(self, lambda path, query: (200, {"words": "x" * 30}, {"X-Slow": "1"}))
@@ -1413,8 +1482,8 @@ class JudgeTest(CustomerTest):
     def test_judge_sees_which_discussion(self):
         out = self.recording_claude()
         for source, data in (("gitlab", {"discussion": "a"}), ("slack", {})):
-            old = rec(source + "0", source, 50.0, source=source, data=data)
-            self.put(old, rec(source + "1", source, source=source, data=data))
+            old, new = rec(source + "0", source, 50.0, source=source, data=data), rec(source + "1", source, source=source, data=data)
+            self.put(old, new)
             self.s.mark_judged([old])
             judge.judge(self.cfg, self.s, 1000.0, lambda *call: self.asked.append(call) or judge.ask_claude(*call))
             payload = self.asked[-1][1]
@@ -1424,6 +1493,7 @@ class JudgeTest(CustomerTest):
             system = (out / "args").read_text().split("\0")
             system = system[system.index("--system-prompt") + 1]
             self.assertEqual(system, judge.PROMPT + judge.DRAFT + (judge.DISCUSSIONS if data else ""))
+            self.s.mark_judged([new])           # the fake said nothing about it: the next step makes one call, not two
         self.assertIn("does not answer", judge.DISCUSSIONS)
 
     def test_messages_after_the_split_are_later(self):
@@ -2015,6 +2085,16 @@ class RunTest(CustomerTest):
         self.assertEqual(inner[0]["error"], "already running")
         self.assertEqual(self.seen, {})
         self.assertEqual(self.run_once()["error"], "")          # and the lock is free again
+
+    def test_looking_at_the_lock_changes_nothing(self):
+        cfg = config.load("acme", self.base)
+        self.assertFalse(run.going_on(cfg))
+        self.assertFalse(run.going_on({"dir": self.base / "globex"}))
+        self.assertEqual((sorted(p.name for p in self.base.iterdir()), [p.name for p in cfg["dir"].iterdir()]), (["acme"], ["customer.json"]))
+        seen = []
+        self.run_once(sources={"boards": lambda *a: seen.append(run.going_on(cfg)) or ([], "", {})})
+        self.assertEqual((seen, run.going_on(cfg)), ([True], False))
+        self.assertEqual(self.run_once()["error"], "")
 
     def test_run_opens_only_its_own_database(self):
         self.customer("globex")
