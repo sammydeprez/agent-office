@@ -1743,15 +1743,145 @@ class SlackTest(CustomerTest):
                 position = self.collect(position)[1]
                 self.assertEqual(list(json.loads(position)["left_out"]), ["C9BUSY"])
 
-    def test_slack_looks_up_at_most_100_mentions(self):
-        self.fake.say(" ".join("<@U0%03d|p%d>" % (n, n) for n in range(300)) + " <@U0999>")
-        self.fake.users.update({"U0%03d" % n: "Person %d" % n for n in range(300)})
-        self.fake.say("urgent", "D1", user="U3")
-        got = self.collect()[0]
-        self.assertEqual(got["urgent"]["author"], "Ben")        # authors are always looked up
-        text, = set(got) - {"urgent"}
-        self.assertTrue(text.startswith("@Person 0 @Person 1 ") and text.endswith("@p298 @p299 @U0999"), text)
-        self.assertEqual(len(self.fake.used("SLACK_RETRIEVE_DETAILED_USER_INFORMATION")), 103)
+    def slow(self, seconds):
+        """Every call takes this long, on a clock of its own. Returns the clock: clock[0] is the time."""
+        clock = [0.0]
+        self.fake.wrong = lambda tool, a: clock.__setitem__(0, clock[0] + seconds)
+        patcher = mock.patch.object(slack, "monotonic", lambda: clock[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return clock
+
+    def test_slack_starts_a_day_over_only_when_time_allows(self):
+        limit = slack.LIMIT
+        clock = self.slow(10)
+        for n in range(320):
+            self.fake.say("m%d" % n, ts=NOW - 5000 + n)
+
+        def delete(a, rows):
+            if a["page"] == at and self.fake.messages[0]["text"] == "m0":
+                self.fake.messages.pop(0)
+            return rows
+        self.change_answers(delete)
+        first = self.fake.messages[0]
+        # one reading takes 200 or 800 seconds; the last one is early in the day, so what it took so far says little
+        for at, call, seconds, said in ((15, 10, 700, None), (15, 10, 320, "1 Slack message could not be read"),
+                                        (3, 40, 1100, "1 Slack message could not be read")):
+            self.fake.wrong = lambda tool, a: clock.__setitem__(0, clock[0] + call)
+            if self.fake.messages[0] is not first:
+                self.fake.messages.insert(0, first)
+            del self.fake.calls[:]
+            with mock.patch.object(slack, "LIMIT", seconds):
+                begun = clock[0]
+                self.assertEqual(self.collect()[2].get("incomplete"), said)
+                self.assertLess(clock[0] - begun, seconds)
+
+        self.fake.wrong = lambda tool, a: clock.__setitem__(0, clock[0] + 10)
+        # a channel to leave out shows up late: without time for a new reading it is only left out the next day
+        self.fake.messages.clear()
+        for n in range(300):
+            self.fake.say("n%d" % n, ts=NOW - 5000 + n)
+        for n in range(5):
+            self.fake.say("noise", "C8%d" % n, NOW - 4900 + n * 40 + .5)
+        for seconds in (1000, 300):
+            del self.fake.calls[:]
+            with mock.patch.object(slack, "LIMIT", seconds):
+                got, position, meta = self.collect()
+            self.assertEqual((len(got), meta.get("incomplete")), (300, None))
+            self.assertEqual(len(json.loads(position)["left_out"]), 5)
+
+        # and the reviewer's day: more messages than the pages hold, and a busier channel for a taken place
+        self.fake.messages.clear()
+        for n in range(40):
+            self.fake.say("quiet", "C8%02d" % n, ts=NOW - 80000 + n)
+        for n in range(40):
+            self.fake.say("less quiet", "C839", ts=NOW - 70000 + n)
+        for n in range(3400):
+            self.fake.say("alert", ts=NOW - 60000 + n, user="UB")
+        self.fake.say("urgent?", "D1", ts=NOW - 100)
+        for seconds in (1.5, 4.1):
+            self.fake.wrong = lambda tool, a: clock.__setitem__(0, clock[0] + seconds)
+            begun = clock[0]
+            got, _, meta = self.collect()
+            self.assertEqual(set(got), {"urgent?"})
+            self.assertRegex(meta["incomplete"], "^2[0-9][0-9] Slack messages could not be read$")
+            self.assertLess(clock[0] - begun, limit)
+
+    def test_slack_mention_text_does_not_depend_on_the_run(self):
+        self.fake.users.update({"U0%03d" % n: "Person %d" % n for n in range(400)})
+        for n in range(12):
+            self.fake.say(" ".join("<@U0%03d>" % k for k in range(n * 20, n * 20 + 20)) + " fyi", ts=NOW - 12 * DAY + n * 3600)
+        self.fake.say("<@U0390> or <@U1>: can you check?", ts=NOW - 60)
+        self.fake.say("a word from someone", user="U0301")
+        self.fake.say(" ".join("<@U0%03d|p%d>" % (n, n) for n in range(300, 320)) + " <@U0320> <@U0320> <@U1>", ts=NOW - 50)
+        many = " ".join("@p%d" % n for n in range(300, 320)) + " @U0320 @U0320 @Kim (U1)"       # also a name that is known
+        for position in ("", None):
+            got = self.collect(position)[0]
+            self.assertLessEqual({"@Person 390 or @Kim (U1): can you check?", many}, set(got))
+            self.assertEqual(got["a word from someone"]["author"], "Person 301")
+        self.assertIn(" ".join("@Person %d" % n for n in range(20)) + " fyi", self.collect("")[0])      # 20 is not too many
+
+        # on the first day of a run names give way to the rest when the time is almost up; on a later day they do not
+        self.fake.messages.clear()
+        names = [" ".join("<@U0%03d>" % k for k in range(n, n + 20)) for n in (0, 20)]
+        for n, text in enumerate(names):
+            self.fake.say(text, ts=NOW - 5000 + n)
+        for n in range(5):
+            self.fake.say("from %d" % n, ts=NOW - 4000 + n, user="U03%02d" % n)
+        clock = self.slow(40)
+        got = self.collect(json.dumps({"from": NOW}))[0]
+        self.assertEqual((len(got), got["from 4"]["author"]), (7, "Person 304"))
+        self.fake.messages[1:] = []
+        self.fake.wrong = lambda tool, a: clock.__setitem__(0, clock[0] + 10)
+        with mock.patch.object(slack, "LIMIT", 300):
+            self.assertEqual(set(self.collect()[0]), {" ".join("@Person %d" % n for n in range(20))})
+
+        # more names than fit in the time: the source stops in time, and gets on with every run
+        self.fake.messages.clear()
+        for n in range(100):
+            self.fake.say(" ".join("<@U5%04d>" % k for k in range(n * 20, n * 20 + 20)), ts=NOW - 3 * DAY + n)
+        self.fake.say("urgent?", "D1", ts=NOW - 60, user="U3")
+        clock, position, read = self.slow(1.7), json.dumps({"from": NOW - 4 * DAY}), set()
+        for _ in range(4):
+            begun = clock[0]
+            got, position, meta = self.collect(position)
+            read |= set(got)
+            self.assertLess(clock[0] - begun, slack.LIMIT + 5)
+            if "incomplete" not in meta:
+                break
+        self.assertTrue(len(read) >= 101 and "urgent?" in read and "incomplete" not in meta, (len(read), meta))
+
+    def test_slack_renamed_channel_stays_left_out(self):
+        def busy(day, name):
+            self.fake.messages.clear()
+            for n in range(100):
+                self.fake.say("noise", "C8", NOW + day * DAY - 5000 + n)
+                self.fake.messages[-1]["channel"]["name"] = name if isinstance(name, str) else name[n % 2]
+            self.fake.say("mine", ts=NOW + day * DAY - 60)
+            del self.fake.calls[:]
+            got, self.position, _ = self.collect(self.position, NOW + day * DAY)
+            self.assertEqual(set(got), {"mine"})
+            return json.loads(self.position)["left_out"], len(self.fake.used("SLACK_SEARCH_MESSAGES"))
+        self.position = None
+        self.assertEqual(busy(0, "old-name")[0], {"C8": "old-name"})
+        with mock.patch.object(slack, "LEFT_OUT", 1):               # also when all places are taken
+            left_out, searches = busy(2, "new-name")
+            self.assertEqual(left_out, {"C8": "new-name"})
+            self.assertLess(searches, 8)                 # 12 without the new name
+        self.assertLess(busy(4, ("one-name", "another-name"))[1], 20)       # Slack does not agree with itself: no endless loop
+        busy(6, "new-name")
+        self.fake.conversations.append({"id": "C7", "name": "taken"})
+        for name in ("taken", "x from:me"):                         # the new name may not be used
+            self.assertEqual(busy(8, name)[0], {})
+            busy(8, "new-name")
+        for day, name in ((0, "new-name"), (1, "old-name"), (2, "new-name")):      # another name on every day read: the last one stays
+            for n in range(100):
+                self.fake.say("noise", "C8", NOW + (20 + day) * DAY - 9000 + n)
+                self.fake.messages[-1]["channel"]["name"] = name
+        del self.fake.calls[:]
+        self.position = self.collect(json.dumps({"from": NOW + 20 * DAY, "left_out": {"C8": "new-name"}}), NOW + 22 * DAY)[1]
+        self.assertEqual(json.loads(self.position)["left_out"], {"C8": "new-name"})
+        self.assertLess(len(self.fake.used("SLACK_SEARCH_MESSAGES")), 8)
 
     def test_slack_reads_archived_channels_too(self):
         self.fake.conversations.append({"id": "C2", "name": "project-x", "is_archived": True})

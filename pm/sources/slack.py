@@ -25,7 +25,8 @@ PAGE = 16                   # messages; Composio cuts off the answer to a much b
 PAGES = 100                 # Slack's search gives no page after this one
 LEFT_OUT = 30               # channels in one query
 SHIFTS = 2                  # times a day starts over because a message was deleted meanwhile
-MENTIONS = 100              # names to look up in one run, so that one message cannot take all the time
+MENTIONS = 20               # different people in one message; with more of them nobody is looked up for it
+RESERVE = 180               # seconds to finish a day in: enough for one call that is slow or limited
 CHANNEL, NAME = re.compile(r"[CDG][A-Z0-9]{1,30}"), re.compile(r"[a-z0-9_-]{1,80}")
 TS, USER = re.compile(r"[0-9]{1,12}\.[0-9]{1,6}"), re.compile(r"[UW][A-Z0-9]{1,30}")
 
@@ -51,6 +52,7 @@ def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tup
                 slack.read_day(day)
                 slack.read_older_threads()
                 records, done, unread = slack.records(), day, list(slack.unread.values())
+                slack.first_day = False
                 day += timedelta(days=1)
         except _TimeUp:
             if done is None:
@@ -114,7 +116,8 @@ class _Slack:
         self.unread = {}        # day or older thread -> (how many messages could not be read, whether that is all)
         self.fetched = set()    # older threads
         self.users = {}         # id -> (name, whether it is a bot); no name when Slack does not know him
-        self.mentions = MENTIONS
+        self.renamed = set()    # channels that got another name in left_out on the day that is read
+        self.first_day = True   # no day is complete yet: when the time runs out now, the next run starts here again
 
     def call(self, tool, arguments):
         left, again = TRIES, True
@@ -136,8 +139,11 @@ class _Slack:
             self.check_time(WAIT)
             sleep(WAIT)
 
+    def time_left(self):
+        return self.deadline - monotonic()
+
     def check_time(self, more):
-        if monotonic() + more >= self.deadline:
+        if more >= self.time_left():
             raise _TimeUp("took longer than %d minutes, so nothing was saved" % (LIMIT // 60))
 
     def pages(self, tool, arguments, name):
@@ -233,14 +239,20 @@ class _Slack:
 
     def read_day(self, day):
         """Remember all messages of a day, and count what could not be read: the last pages of a very busy day,
-        a message that is too big, a page that came up short."""
-        shifts, better = 0, False
+        a message that is too big, a page that came up short. It starts over only when there is time for that."""
+        shifts, better, self.renamed = 0, False, set()
         while True:
             seen, others, total, skipped, moved, again = set(), Counter(), None, 0, 0, False
+            before = self.time_left()
+
+            def enough():               # for all pages, at the speed of this reading
+                pages = min(total, 2 * PAGE * PAGES) / max(1, len(seen))
+                return self.time_left() > 1.2 * pages * (before - self.time_left()) + RESERVE
+            # one query for the whole reading, also when a channel is left out meanwhile: its pages would shift
+            query = " ".join(["on:%s" % day] + ["-in:#" + name for name in self.left_out.values()])
             for order in ("asc", "desc"):           # from the other end as well when the pages run out
                 start, size = 0, PAGE               # start is always a whole number of pages
                 while not again and start // size < PAGES and (total is None or start < total and len(seen) < total):
-                    query = " ".join(["on:%s" % day] + ["-in:#" + name for name in self.left_out.values()])
                     try:
                         got = self.call("SLACK_SEARCH_MESSAGES", {"query": query, "count": size, "page": start // size + 1,
                                                                   "sort": "timestamp", "sort_dir": order})["messages"]
@@ -252,12 +264,11 @@ class _Slack:
                     else:
                         if type(got["total"]) is not int:
                             raise ValueError("not a number")
-                        again = self.keep(got["matches"], seen, others)
-                        if total is not None and got["total"] < total:      # one was deleted, and the rest moved up
-                            if shifts < SHIFTS:
-                                shifts, again = shifts + 1, True
-                            moved += total - got["total"]
-                        total = got["total"]
+                        fewer = 0 if total is None else max(0, total - got["total"])
+                        moved, total = moved + fewer, got["total"]
+                        again = self.keep(got["matches"], seen, others) and enough()
+                        if fewer and shifts < SHIFTS and enough():      # one was deleted, and the rest moved up
+                            shifts, again = shifts + 1, True
                     start += size
                     while size < PAGE and start % (size * 2) == 0:
                         size *= 2
@@ -267,15 +278,15 @@ class _Slack:
                 continue
             unread = skipped if total is None else max(0, total - len(seen)) + moved
             # once more, when there were too many messages and busier channels can be left out
-            if self.prefer_busy(others) and unread and start // size >= PAGES and not better:
+            if self.prefer_busy(others) and unread and start // size >= PAGES and not better and enough():
                 better = True
                 continue
             self.unread[day] = unread, total is not None
             return
 
     def keep(self, matches, seen, others):
-        """Remember the messages that are mine to read. True when a channel of the others is left out from now
-        on: the pages of the new query are other ones. seen: what this query gave; others: messages per channel."""
+        """Remember the messages that are mine to read. True when another query would be better from now on.
+        seen: what this query gave; others: messages per channel."""
         page = Counter()
         for match in matches:
             channel, link = match["channel"], urllib.parse.urlsplit(match["permalink"])
@@ -294,6 +305,10 @@ class _Slack:
         others.update(page)
         for (cid, _), count in others.items():
             self.busy[cid] = max(count, self.busy.get(cid, 0))
+        for cid, name in page:      # once a day: Slack could give both names
+            if cid not in self.renamed and self.left_out.get(cid, name) != name:
+                self.renamed.add(cid)
+                del self.left_out[cid]          # leave_out decides about the new name
         return any([self.leave_out(cid, name) for (cid, name), _ in page.most_common()])
 
     def add(self, cid, chat, message):
@@ -335,6 +350,8 @@ class _Slack:
     def records(self):
         answered, threads = self.answered(), {(cid, m["thread"]) for (cid, _), m in self.found.items()}
         records = []
+        for m in self.found.values():
+            self.is_bot(m)                      # the authors first: the names in texts can do without
         for (cid, ts), m in self.found.items():
             if m["user"] in self.skip:
                 continue
@@ -352,22 +369,22 @@ class _Slack:
 
     def plain(self, text):
         """Slack's own markup as normal text."""
-        text = re.sub(r"<([^<>]*)>", lambda m: self.readable(*m.group(1).partition("|")[::2]), text)
+        many = len(set(re.findall(r"<@([^<>|]*)[|>]", text))) > MENTIONS
+        text = re.sub(r"<([^<>]*)>", lambda m: self.readable(*m.group(1).partition("|")[::2], many), text)
         return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").strip()
 
     def mentioned(self, uid):
-        """The name of someone in a text, or "" when Slack does not know him or too many were looked up."""
-        if uid not in self.users:
-            if not USER.fullmatch(uid) or self.mentions <= 0:
-                return ""
-            self.mentions -= 1
+        """The name of someone in a text, or "" when Slack does not know him. Also "" when the time is almost
+        up on the first day of a run: without that day every next run would stop here as well."""
+        if not USER.fullmatch(uid) or uid not in self.users and self.first_day and self.time_left() < RESERVE:
+            return ""
         return self.user(uid)[0]
 
-    def readable(self, what, label):
+    def readable(self, what, label, many):
         if what == "@" + self.me:           # with the id, so that the PM sees that it is the user
             return "@%s (%s)" % (self.user(self.me)[0], self.me)
         if what.startswith("@"):            # not the label first: Slack does not always give one
-            return "@" + (self.mentioned(what[1:]) or label or what[1:]).lstrip("@")
+            return "@" + (not many and self.mentioned(what[1:]) or label or what[1:]).lstrip("@")
         if what.startswith("#"):
             return "#" + (label or what[1:])
         if what.startswith("!"):            # <!here>, <!subteam^S1|@shop>, <!date^...|tomorrow>
