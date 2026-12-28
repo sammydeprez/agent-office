@@ -75,6 +75,8 @@ def _position(position, now):
     """(read from when, the channels the last run left out, how many messages those had in a day)"""
     try:
         last = json.loads(position)
+        if float(last["from"]) > now:       # the clock was wrong: nobody knows what was read
+            return now - FIRST, {}, {}
         # half of it each run, so that a channel that went quiet gives up its place
         busy = {cid: int(count) // 2 for cid, count in (last.get("busy") or {}).items()}
         return float(last["from"]), dict(last.get("left_out") or {}), busy
@@ -266,7 +268,7 @@ class _Slack:
                             raise ValueError("not a number")
                         fewer = 0 if total is None else max(0, total - got["total"])
                         moved, total = moved + fewer, got["total"]
-                        first = order == "asc" and start == 0       # starting over costs hardly more than going on
+                        first = order == "asc" and start < PAGE     # starting over costs hardly more than going on
                         again = self.keep(got["matches"], seen, others) and (first or enough())
                         if fewer and shifts < SHIFTS and enough():      # one was deleted, and the rest moved up
                             shifts, again = shifts + 1, True

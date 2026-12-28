@@ -1116,6 +1116,39 @@ class CustomerRunTest(unittest.TestCase):
         self.state = self.office()
         self.assertEqual(ticks((0, "07:48")), [])
 
+    def test_push_for_a_customer_that_cannot_be_loaded(self):
+        said, counts = "Follow-ups: the morning check did not work", "Follow-ups: 2 waiting on you, 1 new"
+        file = self.tmp / "state" / "customers" / "acme" / "customer.json"
+
+        def ticks(*times):              # what is said at these times, and then forgotten
+            self.state.notifier.pending = []
+            for day, hhmm in times:
+                self.tick(self.at(day, hhmm))
+            return self.state.notifier.pending
+        for wrong in ('{"name": "Acme",}', '{"name": "Acme"}'):
+            self.state.pm_runs = {}
+            file.write_text(wrong)
+            self.assertEqual(ticks((0, "07:29")), [])
+            self.assertEqual(ticks((0, "07:30"), (0, "07:31"), (0, "12:00")), [said])
+            self.state = self.office()                          # a restart does not say it again
+            self.assertEqual(ticks((0, "12:01")), [])
+            self.assertEqual(ticks((1, "07:29")), [])
+            self.assertEqual(ticks((1, "09:00"), (1, "09:01")), [said])
+            self.assertEqual(ticks((5, "09:00"), (6, "09:00")), [])
+        self.customer("globex")                                 # another one is checked as always
+        self.assertEqual(sorted(ticks((2, "07:30"), (2, "07:31"))), [counts, said])
+        self.customer("acme")                                   # repaired: it is checked the same morning
+        self.assertEqual(ticks((2, "08:00")), [counts])
+        file.write_text("{")                                    # broken after the check had worked
+        self.assertEqual(ticks((2, "08:01")), [])
+        self.state.pm_runs = {}                                 # also when this office did not see that check
+        run.run("globex", self.tmp / "state" / "customers", self.at(3, "07:31"), sources={"boards": lambda *a: ([], "", {})})
+        file.with_name("customer.json").write_text("{")
+        (self.tmp / "state" / "customers" / "globex" / "customer.json").write_text("{")
+        self.assertEqual(ticks((3, "07:40"), (3, "07:41")), [said])
+        with mock.patch.object(server.pm_run, "going_on", return_value=True):       # it broke during the check
+            self.assertEqual(ticks((4, "07:30")), [])
+
     def test_push_opens_the_followups_tab(self):
         server.CONFIG["notify"].update(link="https://office.example/", group_seconds=0, quiet=[], digest_at="", morning_at="")
         notifier, opened = server.Notifier(), []

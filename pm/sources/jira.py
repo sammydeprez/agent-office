@@ -3,7 +3,7 @@ import base64
 import re
 
 from pm import config
-from pm.http import SourceError, get_json
+from pm.http import CUT, SourceError, get_json
 from pm.sources import my_id, reading, setting, stamp
 
 DAY = 86400
@@ -15,6 +15,7 @@ MINE = "statusCategory != Done AND (assignee = currentUser() OR creator = curren
 # text ~ currentUser() finds mentions; commenting on a ticket normally makes one a watcher
 INVOLVED = ('updated >= "-%dm" AND (assignee = currentUser() OR reporter = currentUser() '
             "OR creator = currentUser() OR watcher = currentUser() OR text ~ currentUser())")
+TOO_DEEP = "(this comment could not be read, open it in Jira)"
 BLOCKS = ("paragraph", "heading", "codeBlock", "tableRow")
 
 
@@ -25,6 +26,8 @@ def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tup
         try:
             since = float(position) - OVERLAP
         except ValueError:
+            since = now - FIRST
+        if since > now - OVERLAP:       # the clock was wrong: nobody knows what was read
             since = now - FIRST
         tickets = {}
         for issue in jira.search(MINE):
@@ -144,18 +147,25 @@ class _Jira:
         cid, author = str(comment["id"]), comment.get("author") or {}
         if not re.fullmatch(r"[0-9]+", cid):
             raise ValueError("not a comment id")
+        try:
+            text = plain(comment.get("body"))
+        except RecursionError:
+            text = TOO_DEEP
         return {"source": "jira", "key": "%s/comment/%s" % (key, cid), "thread": key, "kind": "message",
                 "author": author.get("displayName") or "", "mine": author.get("accountId") == self.me,
                 "ts": stamp(comment["created"]), "link": "%s/browse/%s?focusedCommentId=%s" % (self.url, key, cid),
-                "text": plain(comment.get("body")), "data": {}}
+                "text": text, "data": {}}
 
 
 def plain(document):
-    """The text of an Atlassian Document Format document, one line per paragraph."""
+    """The text of an Atlassian Document Format document, one line per paragraph. RecursionError when it is
+    nested too deeply, also when http.parse_json had to cut it off."""
     parts = []
 
     def walk(node):
         kind, attrs = node.get("type"), node.get("attrs") or {}
+        if CUT in node or CUT in attrs:
+            raise RecursionError
         if kind == "text":
             parts.append(node.get("text", ""))
         elif kind == "hardBreak":

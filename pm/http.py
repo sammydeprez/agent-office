@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 
 TIMEOUT = 30
+DEEP, CUT = 200, "nested too deeply"        # levels of JSON that are kept, and the key of what replaces the rest
 FAILURES = {401: "refused the login", 403: "refused access", 429: "is limiting requests"}
 
 COMPOSIO = "https://connect.composio.dev"
@@ -20,7 +21,7 @@ COMPOSIO_TIMEOUT = 90
 EXECUTE = "COMPOSIO_MULTI_EXECUTE_TOOL"
 # The key opens every app that is connected in Composio, for writing too. This list is the only limit.
 ALLOWED_TOOLS = frozenset({
-    "SLACK_SEARCH_MESSAGES", "SLACK_LIST_CONVERSATIONS", "SLACK_FETCH_CONVERSATION_HISTORY",
+    "SLACK_SEARCH_MESSAGES", "SLACK_LIST_CONVERSATIONS",
     "SLACK_FETCH_MESSAGE_THREAD_FROM_A_CONVERSATION", "SLACK_RETRIEVE_DETAILED_USER_INFORMATION"})
 # the errors of Slack that may be named on the page
 KNOWN = re.compile(r"\b(invalid_auth|not_authed|account_inactive|token_revoked|token_expired|missing_scope|"
@@ -69,7 +70,29 @@ def _url(base, path, params):
 
 def get_json(base: str, path: str, params: dict, headers: dict) -> tuple:
     """(data, response headers). The path is fixed in the caller's code, apart from checked ids."""
-    return _request(_url(base, path, params), headers, None, json.loads, TIMEOUT)
+    return _request(_url(base, path, params), headers, None, parse_json, TIMEOUT)
+
+
+def parse_json(text):
+    """json.loads, but one part that is nested too deeply does not cost the whole answer: Python 3.9 gives up
+    at about 1,000 levels. Every object below DEEP levels then becomes {CUT: true}."""
+    try:
+        return json.loads(text)
+    except RecursionError:
+        pass
+    kept, depth, cut, done = [], 0, 0, 0         # cut: the depth where the cut started, 0 outside one
+    for found in re.finditer(r'"(?:[^"\\]|\\.)*"|[\[\]{}]', text):
+        what = found.group()
+        if what in ("{", "["):
+            depth += 1
+            if what == "{" and depth > DEEP and not cut:
+                cut = depth
+                kept += [text[done:found.start()], json.dumps({CUT: True})]
+        elif what in ("}", "]"):
+            if depth == cut:
+                cut, done = 0, found.end()
+            depth -= 1
+    return json.loads("".join(kept) + text[done:])
 
 
 def _request(url, headers, body, parse, timeout):

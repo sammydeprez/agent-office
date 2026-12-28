@@ -98,7 +98,8 @@ def _schema(drafts):
 def ask_claude(customer, payload, budget) -> tuple:
     """One call: (answer, cost), with None for a cost that is not known. The messages go in on standard
     input, because other programs on this computer can see the arguments of a command. See `dump` about
-    files; the variable is a second lock."""
+    files; the variable is a second lock. Settings for telemetry (OTEL_*) are not passed on: they could send the
+    messages to yet another place."""
     drafts = customer["level"] == "draft"
     system = PROMPT + (DRAFT if drafts else "")
     if any("discussion" in m for m in payload.get("new", ())):
@@ -107,10 +108,11 @@ def ask_claude(customer, payload, budget) -> tuple:
                "--setting-sources", "", "--no-session-persistence", "--max-budget-usd", "%.6f" % budget,
                "--output-format", "json", "--system-prompt", system,
                "--json-schema", json.dumps(_schema(drafts))]
+    env = {name: value for name, value in os.environ.items() if not name.startswith("OTEL_")}
     done, wrong, cost = None, "", None
     with tempfile.TemporaryDirectory() as empty:
         try:
-            done = subprocess.run(command, cwd=empty, env={**os.environ, "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"},
+            done = subprocess.run(command, cwd=empty, env={**env, "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"},
                                   input=dump(payload), capture_output=True, encoding="utf-8", errors="replace",
                                   timeout=TIMEOUT)
         except subprocess.TimeoutExpired:

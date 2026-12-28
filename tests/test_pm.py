@@ -815,7 +815,7 @@ class Fake:
                 query = dict(urllib.parse.parse_qsl(url.query))
                 fake.seen.append((url.path, query, dict(self.headers)))
                 status, data, headers = fake.who.get(url.path) or fake.answer(url.path, query)
-                body = json.dumps(data).encode()
+                body = data if isinstance(data, bytes) else json.dumps(data).encode()
                 self.send_response(status)
                 for name, value in {"Content-Length": str(len(body)), **headers}.items():
                     self.send_header(name, value)
@@ -906,6 +906,8 @@ class SourceTest(CustomerTest):
             key = path.split("/")[5]
             if path.endswith("/comment"):
                 found = (comments or {}).get(key, [])
+                if isinstance(found, bytes):        # the answer as it is sent
+                    return 200, found, {}
                 return 200, {"startAt": 0, "total": len(found), "comments": found}, {}
             if key in (single or {}):
                 return 200, single[key], {}
@@ -1438,6 +1440,25 @@ class SourceTest(CustomerTest):
             "text": "@Me two things:\nthe price\nthe total\nthanks\nhttps://example.test/x", "data": {}})
         self.assertEqual((own["mine"], own["text"]), (True, ""))
 
+    def test_jira_position_later_than_now_counts_as_unknown(self):
+        found = {"SHOP-142": [comment("1", ts=NOW - 10 * DAY), comment("2", ts=NOW - 60)]}
+        fake = self.jira_fake(involved=[issue()], comments=found)
+        for position, read in ((NOW - DAY, ["2"]), (NOW, ["2"]), (NOW + 60, ["1", "2"]), (NOW + 365 * DAY, ["1", "2"])):
+            records, after, _ = jira.collect(self.jira_customer(fake), str(position), NOW)
+            self.assertEqual(([r["key"].rpartition("/")[2] for r in records[1:]], after), (read, str(NOW)), position)
+
+    def test_jira_comment_that_is_nested_too_deeply_has_a_placeholder(self):
+        """json itself gives up at about 500 levels on Python 3.9; a later one gives up in plain()."""
+        for levels in (400, 1200, 5000):
+            deep = b'{"type":"bulletList","content":[' * levels + b'{"type":"text","text":"deep [ \\" {"}' + b"]}" * levels
+            normal = [json.dumps(comment(n, text='and "this" { [ \\')).encode() for n in ("1", "3")]
+            page = b'{"startAt":0,"total":3,"comments":[%s,%s,%s]}' % (
+                normal[0], json.dumps(dict(comment("2"), body="BODY")).encode().replace(b'"BODY"', deep), normal[1])
+            fake = self.jira_fake(involved=[issue()], comments={"SHOP-142": page})
+            texts = [r["text"] for r in jira.collect(self.jira_customer(fake), "", NOW)[0]]
+            said = "(this comment could not be read, open it in Jira)" if levels > 400 else 'deep [ " {'
+            self.assertEqual(texts, ["Fix the basket", 'and "this" { [ \\', said, 'and "this" { [ \\'], levels)
+
     def test_jira_reads_known_tickets_that_no_query_returned(self):
         fake = self.jira_fake(mine=[issue("SHOP-1")], single={
             "SHOP-2": issue("SHOP-2", assignee="anna-1"), "SHOP-3": issue("SHOP-3", category="done")})
@@ -1745,7 +1766,7 @@ class SlackTest(CustomerTest):
     # --- the call
 
     def test_composio_refuses_tools_not_on_the_list(self):
-        for tool in ("SLACK_SEND_MESSAGE", "slack_search_messages", "", None, ["SLACK_SEARCH_MESSAGES"]):
+        for tool in ("SLACK_SEND_MESSAGE", "SLACK_FETCH_CONVERSATION_HISTORY", "slack_search_messages", "", None, ["SLACK_SEARCH_MESSAGES"]):
             with self.assertRaises(http.SourceError, msg=tool):
                 http.composio(tool, {}, "slack_acme", TOKEN)
         one = {"tool_slug": "SLACK_LIST_CONVERSATIONS", "account": "slack_acme", "arguments": {}}
@@ -1999,7 +2020,7 @@ class SlackTest(CustomerTest):
             self.assertLess(clock[0] - begun, limit)
 
     def test_slack_slow_first_page_still_leaves_channels_out(self):
-        clock, limited = self.slow(1.5), []
+        clock = self.slow(1.5)
         for n in range(5000):       # 300 in my channel, the others in 18 that are not mine
             mine = n % 50 < 3
             self.fake.say("m%d" % n, "C1" if mine else "C8%02d" % (n % 18), ts=NOW - 5000 + n, filed=slack_day(NOW))
@@ -2010,9 +2031,12 @@ class SlackTest(CustomerTest):
                 limited.append(1)
                 return "ratelimited"
         self.fake.wrong = wrong
-        with mock.patch.object(slack, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
-            got, _, meta = self.collect()
-        self.assertEqual((len(got), meta.get("incomplete"), limited), (300, None, [1]))
+        for big, read, said in ((None, 300, None), ("m0", 299, "1 Slack message could not be read")):
+            limited = []        # when the first message is too big, the first page comes in small pieces
+            self.fake.fits = lambda tool, rows: not any(big and r.get("text") == big for r in rows)
+            with mock.patch.object(slack, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+                got, _, meta = self.collect()
+            self.assertEqual((len(got), meta.get("incomplete"), limited), (read, said, [1]))
 
         # the first page from the other end is not the first page of the day: that takes time again
         self.fake.messages.clear()
@@ -2392,6 +2416,12 @@ class SlackTest(CustomerTest):
         result, items = self.day(NOW + 3600)
         self.assertEqual((result["new"], result["judged"], items), (0, 1, {"can you come at 9?": "C1:" + ts}))
         self.assertEqual([r["text"] for r in self.s.records()], ["can you come at 9?"])
+
+    def test_slack_position_later_than_now_counts_as_unknown(self):
+        self.fake.say("ten days ago?", ts=NOW - 10 * DAY)
+        for ahead in (60, 365 * DAY):               # the clock was wrong during an earlier run
+            got, position, meta = self.collect(json.dumps({"from": NOW + ahead}))
+            self.assertEqual((set(got), json.loads(position)["from"], meta.get("incomplete")), ({"ten days ago?"}, NOW - DAY, None))
 
     def test_slack_reads_the_days_a_run_was_missed(self):
         self.day()
@@ -2864,8 +2894,8 @@ class JudgeTest(CustomerTest):
         out = self.base / "out"
         out.mkdir()
         self.claude('for a in "$@"; do printf "%%s\\0" "$a"; done > "%s/args"; ls -A > "%s/files"; cat > "%s/stdin"\n'
-                    'printf "$CLAUDE_CODE_DISABLE_ATTACHMENTS" > "%s/env"\n'
-                    'echo \'{"is_error": false, "total_cost_usd": 0.007, "structured_output": {"records": []}}\'' % ((out,) * 4))
+                    'env | grep -E "^(OTEL_|ANTHROPIC_BASE_URL=)" > "%s/passed"; printf "$CLAUDE_CODE_DISABLE_ATTACHMENTS" > "%s/env"\n'
+                    'echo \'{"is_error": false, "total_cost_usd": 0.007, "structured_output": {"records": []}}\'' % ((out,) * 5))
         return out
 
     def test_no_file_reference_reaches_the_cli(self):
@@ -2892,7 +2922,9 @@ class JudgeTest(CustomerTest):
     def test_command_has_no_tools(self):
         out = self.recording_claude()
         payload = {"me": {}, "new": [{"record": "r1", "text": "secret plan é"}]}
-        self.assertEqual(judge.ask_claude(self.cfg, payload, 0.25), ({"records": []}, 0.007))
+        with mock.patch.dict(os.environ, {"OTEL_LOG_USER_PROMPTS": "1", "ANTHROPIC_BASE_URL": "https://gateway.example"}):
+            self.assertEqual(judge.ask_claude(self.cfg, payload, 0.25), ({"records": []}, 0.007))
+        self.assertEqual((out / "passed").read_text(), "ANTHROPIC_BASE_URL=https://gateway.example\n")
         args = (out / "args").read_text().split("\0")[:-1]
         self.assertEqual(args[args.index("--tools") + 1], "")
         self.assertEqual(args[args.index("--setting-sources") + 1], "")

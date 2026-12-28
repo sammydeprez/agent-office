@@ -213,7 +213,7 @@ colours on top of a built-in one:
 ## Customers and follow-ups
 
 Do you work for several customers? Give each one a project manager. It reads that customer's
-tickets, merge requests and boards every weekday morning and keeps one list: **Waiting on
+tickets, merge requests, Slack messages and boards every weekday morning and keeps one list: **Waiting on
 you**, **You're waiting on**, **Still to do** and **New and changed**. Without customers the
 page looks as it always did. `python3 server.py demo` shows two made-up ones.
 
@@ -230,7 +230,9 @@ so they show under **All**. What you typed for a session stays with the customer
 In the **Follow-ups** tab, **Done**, **Not mine**, **Tomorrow** and **Pick a date** act at
 once and leave an **Undo** in place. **Show draft** opens a reply for you to copy: a draft is
 never sent, here or anywhere else. What a rule closed (you answered, or the ticket is
-finished) stays under **Closed for you** for 7 days. A question in a GitLab discussion also leaves
+finished) stays under **Closed for you** for 7 days. One new reply of yours in a chat closes all
+open questions there, so have a look at that list. A reply that the project manager had already
+read when it listed the question closes nothing. A question in a GitLab discussion also leaves
 the list when that discussion is resolved, unless you brought it back with **Undo**. The top
 of the tab says when the list was checked and what went wrong: a source that failed, a check that stopped, messages that are not
 judged yet, and what to do about it. An empty part says "Nothing here" only when everything
@@ -250,12 +252,13 @@ Put a `customer.json` in it:
 ```
 
 - `folders`: absolute paths. A session, repo or cost line in one of them belongs to this
-  customer; the longest match wins. A folder under your work root that no customer lists goes
+  customer; the longest match wins, also for the boards that are read. A folder under your work root that no customer lists goes
   by its own name (without `C-`), so one named exactly like a customer id counts for that
   customer.
 - `level`: `read` gives the list, `draft` adds draft replies. The default is `read`.
 - `run_at`: when the morning check starts, on weekdays. **Refresh** starts one at any time.
 - `budget_usd`: the most one check may spend on Claude. What did not fit waits for the next one.
+  What the checks cost is not in the spend per customer on the page.
 - `sources`: leave out what the customer does not use. For Jira Cloud, `team_query` (JQL) adds
   tickets of your team, and `sprint_field` (such as `customfield_10020`) names the field that
   holds the sprint. Boards need no settings: they are found in the folders.
@@ -286,7 +289,7 @@ A GitLab token needs only `read_api`.
   20 minutes. What does not fit follows at the next check, and the page says so.
 - Settings lists the channels a check found, each with a switch; one that is off is not read
   (`off` in `sources.slack`).
-- The Composio key can do more than read Slack. This code only ever asks for the five reading
+- The Composio key can do more than read Slack. This code only ever asks for the four reading
   tools in `ALLOWED_TOOLS` in `pm/http.py`.
 
 **What leaves your computer.**
@@ -295,10 +298,12 @@ A GitLab token needs only `read_api`.
   comments; earlier and later ones in the same thread, your own included; the names of their
   authors and when they were written; your account ids (`me`); and the summaries that are
   already on your list for that thread, with the name of the source. That call has no tools
-  and no connectors.
+  and no connectors. With `ANTHROPIC_BASE_URL` set where the office was started, that text goes to
+  that address instead.
 - Slack text also passes through Composio.
 - The push after the morning check holds counts only, also of sources that failed. When both
-  tries of a morning failed, it says that the check did not work.
+  tries of a morning failed, or a `customer.json` cannot be read, it says that the check did not
+  work.
 
 **Limits to know.**
 
