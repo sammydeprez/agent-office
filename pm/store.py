@@ -151,17 +151,19 @@ class Store:
     def add_item(self, part, summary, thread, records, draft="", by="pm", group="") -> int:
         """Put something on the list, and return its id. Not always a new item:
         - an open or snoozed item in the same part about one of these records is updated;
-        - an item on this thread that the user marked done or not mine stays closed when he has seen all
-          the records, and opens again when he has not (see _unseen)."""
+        - when the user marked something on this thread done or not mine and has seen all the records
+          (see _unseen), nothing changes;
+        - when he has not, his closed item opens again if it is in the same part or about one of these
+          records. Otherwise it stays closed and this is a new item."""
         fields = {"part": part, "summary": summary, "draft": draft, "group": group}
         with self.writing():
             ids = [self._record_id(r) for r in records]
             item_id = self._live_item(part, thread, ids)
             if item_id is None:
-                closed = self._closed_items(part, thread, ids)
+                closed, fits = self._closed_items(part, thread, ids)
                 if closed and not self._unseen(ids, closed):
                     return closed[0]["id"]
-                if closed:
+                if fits:
                     item_id, fields["state"] = closed[0]["id"], "open"
             if item_id is None:
                 self._check(by, fields)
@@ -230,12 +232,13 @@ class Store:
 
     def _closed_items(self, part, thread, record_ids):
         """What the user closed on this thread, the best match first: about one of these records, then in
-        the same part, then the latest."""
+        the same part, then the latest. Also whether that first one fits: it is one of the first two."""
         rows = self.db.execute("SELECT id, part, closed_at FROM items WHERE thread = ? AND state IN ('done', 'not_mine')",
                                (thread,)).fetchall()
         about = {i["id"] for i in rows for r in record_ids if self.db.execute(
             "SELECT 1 FROM item_records WHERE item_id = ? AND record_id = ?", (i["id"], r)).fetchone()}
-        return sorted(rows, key=lambda i: (i["id"] in about, i["part"] == part, i["closed_at"], i["id"]), reverse=True)
+        rows.sort(key=lambda i: (i["id"] in about, i["part"] == part, i["closed_at"], i["id"]), reverse=True)
+        return rows, bool(rows) and (rows[0]["id"] in about or rows[0]["part"] == part)
 
     def _unseen(self, record_ids, closed):
         """The records that are new to the user, given the items he closed. He has seen a record when it was

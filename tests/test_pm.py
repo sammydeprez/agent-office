@@ -216,6 +216,24 @@ class StoreTest(CustomerTest):
         self.assertEqual(self.add(rec("m2", ts=now - 7 * 3600), summary="The server is down"), i)
         self.assertEqual([x["summary"] for x in self.s.items(now)], ["The server is down"])
 
+    def test_comment_does_not_bring_back_a_closed_ticket(self):
+        now = time.time()
+        cases = {"earlier": rec("c1", ts=now - DAY), "newer": rec("c2", ts=now + 60),
+                 "own": rec("c3", ts=now + 60, mine=True), "board": rec("b1", source="boards", kind="board")}
+        for name, other in cases.items():
+            with self.subTest(name):
+                ticket, other = rec(name, name, source="jira", kind="ticket"), dict(other, thread=name)
+                todo = self.add(ticket, part="to_do", summary="Ticket")
+                self.s.act(todo, "not_mine")
+                closed = self.row(todo)
+                new = self.add(other, part="waiting_on_you")
+                self.assertNotEqual(new, todo)
+                self.assertEqual(self.add(ticket, part="to_do", summary="Ticket"), todo)
+                self.s.act(new, "done")
+                self.assertEqual(self.add(ticket, part="to_do", summary="Ticket"), todo)
+                self.assertEqual(self.row(todo), closed)
+                self.assertEqual(self.s.items(now), [])
+
     def test_two_done_items_on_one_thread_are_kept_apart(self):
         ticket = rec("A-1", "A-1", source="jira", kind="ticket", data={"status": "To do"})
         todo, news = self.add(ticket, part="to_do"), self.add(ticket, part="news")
