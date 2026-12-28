@@ -134,7 +134,7 @@ class _GitLab:
                   "author": mr["author"].get("name") or "", "mine": mine,
                   # not updated_at: that moves with my own notes too
                   "ts": max(others) if others else stamp(mr["created_at"]), "link": link, "text": mr["title"],
-                  "data": {"state": mr["state"], "mine": mine, "has_reviewer": bool(reviewers),
+                  "data": {"state": mr["state"], "created": stamp(mr["created_at"]), "mine": mine, "has_reviewer": bool(reviewers),
                            "reviewer_me": any(self.mine(r) for r in reviewers),
                            "open_notes_for_me": mine and unanswered,
                            # a reviewer who was there from the start has no such note

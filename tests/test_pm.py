@@ -1170,6 +1170,28 @@ class SourceTest(CustomerTest):
             for _ in range(2):
                 self.assertEqual(len(self.whole_run(fake, cid)[1]), 1, cid)
 
+    def test_answered_review_leaves_when_the_author_wrote_later(self):
+        for resolvable in (True, False):        # a reviewer from the start: GitLab has no note of the request
+            with self.subTest(resolvable=resolvable):
+                cid, discussions = "c%d" % resolvable, [{"notes": [note(1, ts=NOW - 900, resolvable=False, body="ready")]}]
+                fake = self.gitlab_fake(reviewer=[merge(author=2, reviewers=(1,))], discussions=discussions)
+                s, (item,) = self.whole_run(fake, cid)
+                s.act(item["id"], "snooze", NOW + 30 * DAY)
+                discussions.append({"notes": [note(2, ts=NOW - 850, resolvable=False, body="still ready")]})
+                self.assertEqual([i["state"] for i in self.whole_run(fake, cid)[1]], ["snoozed"])    # not answered
+                discussions += [{"notes": [note(3, author=1, ts=NOW - 800, resolvable=resolvable)]},
+                                {"notes": [note(4, ts=NOW - 700, resolvable=False, body="thanks")]}]
+                for _ in range(2):
+                    self.assertEqual(self.whole_run(fake, cid)[1], [])
+                s.act(item["id"], "reopen")     # Undo: only what I write after it counts
+                discussions.append({"notes": [note(5, author=1, ts=NOW - 600, resolvable=False)]})
+                for _ in range(2):
+                    self.assertEqual([i["id"] for i in self.whole_run(fake, cid)[1]], [item["id"]])
+                later = time.time() + 60
+                discussions += [{"notes": [note(6, author=1, ts=later, resolvable=False)]},
+                                {"notes": [note(7, ts=later + 60, resolvable=False)]}]
+                self.assertEqual(self.whole_run(fake, cid)[1], [])
+
     def test_undo_lasts_when_the_review_was_asked_again(self):
         request = {"notes": [note(1, 2, NOW - 900, system=True, resolvable=False, body="requested review from @me")]}
         discussions = [request, {"notes": [note(2, author=1, ts=NOW - 700, resolvable=False)]}]
@@ -1441,7 +1463,8 @@ class SourceTest(CustomerTest):
             "mine": True, "ts": NOW - 2 * DAY, "link": fake.url + "/acme/web/shop/-/merge_requests/7",
             "text": "Add the basket", "data": {"state": "opened", "mine": True, "reviewer_me": False,
                                                "has_reviewer": True, "open_notes_for_me": False,
-                                               "review_asked_at": None, "open_discussions": ["d0", "d3"]}})
+                                               "review_asked_at": None, "open_discussions": ["d0", "d3"],
+                                               "created": NOW - 5 * DAY}})
         # what others wrote in unresolved discussions, and what I wrote anywhere
         self.assertEqual([(r["key"][-7:], r["kind"], r["mine"], r["thread"]) for r in records[1:]], [
             ("/note/1", "message", False, "acme/web/shop!7"), ("/note/2", "message", True, "acme/web/shop!7"),

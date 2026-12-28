@@ -72,7 +72,9 @@ def _answered(store, item, gitlab_read):
            and r["data"]["state"] not in FINISHED for r in records):
         return False
     # a review is answered by a comment after the request, also when the author wrote something after that
-    requests = [r["data"].get("review_asked_at") for r in store.item_records(item["id"]) if r["kind"] == "mr"]
+    # without a note of the request I was a reviewer from the start; the record's own time moves on
+    requests = [r["data"].get("review_asked_at") or r["data"].get("created")
+                for r in store.item_records(item["id"]) if r["kind"] == "mr"]
     return any(r["ts"] > max(max(filter(None, requests), default=item["ts"]), reopened) for r in replies)
 
 
