@@ -1522,6 +1522,45 @@ class SourceTest(CustomerTest):
         path.write_text(text)
         return str(path)
 
+    def with_folders(self, *folders, cid="acme"):
+        self.customer(cid, folders=[str(f) for f in folders])
+        return config.load(cid, self.base)
+
+    def test_nested_folder_belongs_to_the_other_customer(self):
+        rows, w = "| Ticket | Status |\n|---|---|\n| %s | Doing |\n", self.base / "w"
+        ours = self.board("w/shop", rows % "SHOP-142")
+        theirs, back = self.board("w/globex/web", rows % "SECRET-7"), self.board("w/globex/acme", rows % "SHOP-7")
+        similar = self.board("w/globex-old", rows % "SHOP-8")
+        broken = self.board("w/globex/api", "no table")
+        (self.base / "link").symlink_to(w)
+        locked = w / "globex" / "locked"
+        locked.mkdir()
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+
+        def boards_of(customer):
+            records, _, meta = boards.collect(customer, "", NOW)
+            return {r["data"]["path"] for r in records}, [p["path"] for p in meta["board_problems"]]
+        self.with_folders(w / "globex", cid="globex")
+        self.assertEqual(boards_of(self.with_folders(w, w / "globex" / "acme")), ({ours, back, similar}, []))
+        through = {path.replace(str(w), str(self.base / "link")) for path in (ours, similar)}
+        self.assertEqual(boards_of(self.with_folders("%s/" % (self.base / "link"))), (through, []))      # the same through a link
+        locked.chmod(0o700)
+        self.with_folders(w, w / "globex" / "acme")
+        self.assertEqual(boards_of(config.load("globex", self.base)), ({theirs}, [broken]))
+        # and in a whole run: what Jira is asked for, and what is saved
+        self.customer(folders=[str(w)], sources={"jira": {}}, me={"jira": "me-1"})
+        asked = []
+
+        def tickets(customer, position, now, known=()):
+            asked.extend(known)
+            return [], str(now), {}
+        run.run("acme", self.base, NOW, {"boards": boards.collect, "jira": tickets})
+        self.assertEqual(set(asked), {"SHOP-142", "SHOP-8"})
+        s = store.Store(config.load("acme", self.base))
+        self.addCleanup(s.close)
+        self.assertNotIn("globex/", "\n".join(s.db.iterdump()))
+
     def test_board_rows_of_every_ticket_table_under_the_folders(self):
         top = self.board("work", "# Board\n\n| Ticket | Title | Jira status | State |\n|---|:--|---|---|\n"
                          "| [SHOP-142](https://jira.example.test/browse/SHOP-142) | a \\| b | Done | merged |\n"
@@ -1529,7 +1568,7 @@ class SourceTest(CustomerTest):
         deep = self.board("work/web", "| **Ticket** | Status |\n| --- | --- |\n| SHOP-7 follow-ups | **In review** |\n"
                           "```\n| Ticket | Status |\n|---|---|\n| SHOP-8 | Done |\n```\n")
         self.board("work/node_modules/x", "no table")
-        records, position, meta = boards.collect({"folders": [str(self.base / "work")]}, "", NOW)
+        records, position, meta = boards.collect(self.with_folders(self.base / "work"), "", NOW)
         self.assertEqual([(r["key"], r["data"]) for r in records], [
             ("SHOP-142", {"status": "Done", "path": top}), ("SHOP-7", {"status": "**In review**", "path": deep})])
         self.assertEqual((records[0]["source"], records[0]["kind"], records[0]["thread"]),
@@ -1542,7 +1581,7 @@ class SourceTest(CustomerTest):
     def test_board_without_status_table_is_an_error_not_empty(self):
         self.board("work", "| Ticket | Status |\n|---|---|\n| SHOP-1 | Done |\n")
         path = self.board("work/web", "| Ticket | Title |\n|---|---|\n| SHOP-2 | x |\n")
-        customer = {"folders": [str(self.base / "work")]}
+        customer = self.with_folders(self.base / "work")
         for content, error in ((b"| Ticket | Title |\n|---|---|\n", "no table with a Ticket and a Status column"),
                                (b"\xff\xfe broken", "cannot read the board")):
             Path(path).write_bytes(content)
@@ -1550,7 +1589,7 @@ class SourceTest(CustomerTest):
             self.assertEqual([r["key"] for r in records], ["SHOP-1"])      # the good board still counts
             self.assertEqual(meta, {"board_problems": [{"path": path, "error": error}]})
         with self.assertRaisesRegex(http.SourceError, "gone"):      # a folder that is not there
-            boards.collect({"folders": [str(self.base / "gone")]}, "", NOW)
+            boards.collect(self.with_folders(self.base / "gone"), "", NOW)
 
 
 class FakeSlack:

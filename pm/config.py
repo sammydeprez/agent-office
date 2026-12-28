@@ -97,6 +97,20 @@ def customers(base: Path = BASE) -> list:
     return load_all(base)[0]
 
 
+def listed_folders(configs: list) -> list:
+    """[(customer id, folder)] as written in each customer.json, and then where the links among them lead."""
+    return [(c["id"], os.path.normpath(f)) for key in ("folders", "real_folders") for c in configs for f in c.get(key, ())]
+
+
+def owner(path: str, configs: list) -> str:
+    """The id of the customer who lists the longest folder around this path, or "" when nobody lists one."""
+    best, found = -1, ""
+    for customer, folder in listed_folders(configs):
+        if (path == folder or path.startswith(folder.rstrip("/") + "/")) and len(folder) > best:
+            best, found = len(folder), customer
+    return found
+
+
 def secret(customer: str, name: str) -> str:
     check_id(customer)
     check_id(name, "secret name")

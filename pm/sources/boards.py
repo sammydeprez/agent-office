@@ -4,11 +4,13 @@ A row is a record of kind "board": key is the ticket key, data has "status" (the
 and "path" (the board file). The run makes the rows of rules.board_differences from these.
 
 A board that cannot be read, or has no such table, is named in meta "board_problems" as
-{"path", "error"}; the other boards still count.
+{"path", "error"}; the other boards still count. A folder that is another customer's, because he lists a
+longer one around it, is not even looked into.
 """
 import os
 import re
 
+from pm import config
 from pm.http import SourceError
 
 SKIP = ("node_modules", "vendor", "venv", "__pycache__")        # and every hidden folder
@@ -17,7 +19,7 @@ KEY = re.compile(r"\b[A-Z][A-Z0-9_]{0,19}-[0-9]{1,9}\b")
 
 def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tuple:
     records, problems = {}, []
-    for path in _boards(customer["folders"]):
+    for path in _boards(customer):
         try:
             with open(path, encoding="utf-8") as f:
                 text = f.read()
@@ -36,16 +38,25 @@ def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tup
     return list(records.values()), str(now), {"board_problems": problems}
 
 
-def _boards(folders):
-    """Every board under these folders, also one that is out of reach: reading it then says so.
+def _boards(customer):
+    """Every board under the folders of this customer, also one that is out of reach: reading it then says so.
     A folder that cannot be read is an error, not an empty one."""
     def fail(error):
         raise SourceError("cannot read the folder %s" % error.filename)
 
+    everyone = config.customers(customer["dir"].parent)
+
+    def his(path, folder, real):            # as written, and where a link in the listed folder leads
+        return all(config.owner(os.path.normpath(p), everyone) in ("", customer["id"])
+                   for p in (path, os.path.join(real, os.path.relpath(path, folder))))
+
     found = {}
-    for folder in folders:
+    for folder in customer["folders"]:
+        real = os.path.realpath(folder)
+        if not his(folder, folder, real):
+            continue
         for root, dirs, _ in os.walk(folder, onerror=fail):
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in SKIP)
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in SKIP and his(os.path.join(root, d), folder, real))
             path = os.path.join(root, ".agent-work", "board.md")
             try:
                 os.stat(path)

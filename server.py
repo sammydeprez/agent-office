@@ -312,19 +312,11 @@ def ticket_title(folder: Path) -> str:
     return ""
 
 
-def listed_folders(configs):
-    """[(customer id, folder)] as written in each customer.json, and then where the links among them lead."""
-    return [(c["id"], os.path.normpath(f)) for key in ("folders", "real_folders") for c in configs for f in c.get(key, ())]
-
-
 def customer_of(path: str, configs: list, root: Path) -> str:
     """Whose folder this is: the id of the customer who has the longest folder around it in his
     customer.json, else the name of the first folder under the root, without its "C-"."""
-    best, owner = -1, ""
-    for customer, folder in listed_folders(configs):
-        if (path == folder or path.startswith(folder.rstrip("/") + "/")) and len(folder) > best:
-            best, owner = len(folder), customer
-    if best >= 0:
+    owner = pm_config.owner(path, configs)
+    if owner:
         return owner
     try:
         first = (Path(path).relative_to(root).parts or ("",))[0]
@@ -441,7 +433,7 @@ def folders_named(rest, folder):
 def customer_of_coded(name, configs, root):
     """Whose session this is, by the name of its transcript folder. None when no customer lists a folder that
     it can be in, and "" when that is not certain: it fits folders of others too, or none that still exists."""
-    fits = [(name[len(coded(f)) + 1:], f) for _, f in listed_folders(configs) if (name + "-").startswith(coded(f) + "-")]
+    fits = [(name[len(coded(f)) + 1:], f) for _, f in pm_config.listed_folders(configs) if (name + "-").startswith(coded(f) + "-")]
     if not fits:
         return None
     owners = {customer_of(p, configs, root) for rest, f in fits + [(name[1:], "/")] for p in folders_named(rest, f)}
