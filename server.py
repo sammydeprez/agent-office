@@ -1963,7 +1963,7 @@ def make_handler(state: State, tailnet: Tailnet):
                            "application/manifest+json")
             elif path in ("/icons/icon-180.png", "/icons/icon-192.png", "/icons/icon-512.png"):
                 self._send(200, (HERE / path.lstrip("/")).read_bytes(), "image/png")
-            elif path in ("/office3d.js", "/vendor/three.module.min.js"):
+            elif path in ("/office3d.js", "/followups.js", "/vendor/three.module.min.js"):
                 self._send(200, (HERE / path.lstrip("/")).read_bytes(), "text/javascript; charset=utf-8")
             else:
                 self._send(404, b"not found", "text/plain")
@@ -2287,6 +2287,72 @@ DEMO_TICKETS = [
 ]
 
 
+# (part, group, who made it, source, key, author, hours ago, summary, draft)
+DEMO_FOLLOWUPS = [
+    ("waiting_on_you", "", "pm", "slack", "m1", "Anna", 20, "Anna asks when the faster checkout goes live",
+     "Hi Anna, the last review is done. I plan to put it live on [date]. Does that work for the campaign?"),
+    ("waiting_on_you", "", "pm", "jira", "SHOP-139", "Ben", 3,
+     "Ben asks why <img src=x onerror=alert(1)> shows up on the gift card page",
+     "Hi Ben, thanks for the report. That text was typed into the card's message field. I am looking into it."),
+    ("waiting_on_you", "", "rule", "gitlab", "acme/webshop!31", "Chris", 46, "acme/webshop!31: review asked. Round refunds per line", ""),
+    ("waiting_on_them", "", "pm", "slack", "m2", "Dana", 26, "Dana will send the texts for the gift card email", ""),
+    ("to_do", "", "pm", "slack", "m3", "Anna", 28, "You promised Anna a short demo of the new checkout", ""),
+    ("to_do", "in_progress", "rule", "jira", "SHOP-142", "Ben", 5, "SHOP-142: Faster checkout: one page instead of three", ""),
+    ("to_do", "sprint", "rule", "jira", "SHOP-150", "Ben", 50, "SHOP-150: Show the delivery day in the basket", ""),
+    ("to_do", "assigned", "rule", "jira", "SHOP-97", "Dana", 400, "SHOP-97: Remember the last used address", ""),
+    ("to_do", "assigned", "rule", "jira", "SHOP-101", "Ben", 300, "SHOP-101: Shorter confirmation email", ""),
+    ("to_do", "created", "rule", "jira", "SHOP-120", "Chris", 200, "SHOP-120: Search ignores accents", ""),
+    ("news", "", "rule", "jira", "SHOP-151", "Dana", 4, "SHOP-151 is new: Discount codes with an end date", ""),
+    ("news", "", "rule", "boards", "API-77", "", 2, "API-77: Done in Jira, in progress on the board", ""),
+    ("closed", "", "rule", "jira", "SHOP-131", "Ben", 9, "SHOP-131: Basket forgets the colour", ""),
+]
+
+
+def demo_customers(state):
+    """Two made-up customers with their lists. Nothing here asks a source or calls Claude: a run only waits
+    a moment and says that everything is as it was."""
+    now, day = time.time(), time.localtime()
+    morning = time.mktime(day[:3] + (7, 30, 0, 0, 0, -1))
+    before = lambda at, minute: time.mktime(time.localtime(at - 86400)[:3] + (7, minute, 0, 0, 0, -1))
+    if morning > now:
+        morning = before(morning, 30)
+    for cid, name, level, sources in (("acme", "Acme", "draft", {"jira": {}, "gitlab": {}, "slack": {"off": ["C2"]}}),
+                                      ("globex", "Globex", "read", {"jira": {}})):
+        folder = state.pm_base / cid
+        folder.mkdir(parents=True)
+        (folder / "customer.json").write_text(json.dumps(
+            {"name": name, "folders": [str(state.root / cid)], "level": level, "sources": sources}))
+        with contextlib.closing(Store(pm_config.load(cid, state.pm_base))) as store:
+            for source in ("boards", *sources):
+                store.source_ok(source, "", morning)
+            if cid == "globex":
+                store.add_run(morning, left=0, judge_error="")
+                continue
+            store.source_ok("gitlab", "", before(before(morning, 30), 30))
+            store.source_failed("gitlab", "GitLab refused the login (401)", before(morning, 31))
+            store.set_meta("slack_channels", [{"id": "C1", "name": "webshop"}, {"id": "C2", "name": "alerts"}, {"id": "C3", "name": "launch"}])
+            store.add_run(morning, left=2, judge_error="the budget ran out during a call")
+            for part, group, by, source, key, author, ago, summary, draft in DEMO_FOLLOWUPS:
+                record = {"source": source, "key": key, "thread": key, "kind": "message", "author": author, "mine": False,
+                          "ts": now - ago * 3600, "link": f"https://{source}.example/{urllib.parse.quote(key)}" if source != "boards" else "",
+                          "text": summary, "data": {}}
+                store.put(record)
+                item = store.add_item("to_do" if part == "closed" else part, summary, key, [record], draft=draft, by=by, group=group)
+                if part == "closed":
+                    store.update_item(item, "rule", state="closed")
+
+    def run(customer):
+        time.sleep(6)
+        with contextlib.closing(Store(pm_config.load(customer, state.pm_base))) as store:
+            last, sources = store.last_run(), store.sources()
+            for name in sources:
+                if not sources[name]["error"]:
+                    store.source_ok(name, "", time.time())
+            store.add_run(**{**last, "at": time.time()})
+        return {"error": "", "no_source": False}
+    state.pm_process, state.pm_due = run, lambda now: []
+
+
 def demo_state():
     """A State over made-up projects, tickets and sessions in a temporary folder: no Herdr,
     no notifications, none of your own data. Returns the state and a function that keeps it fresh."""
@@ -2303,6 +2369,7 @@ def demo_state():
         "# Board\n\n## Blocked\n\n- API-77 waits for the user: approve the new staging cluster\n")
     state = State(root, data_dir=tmp / "data", state_dir=tmp / "state")
     state.herdr = False
+    demo_customers(state)
     state.usage_file, state.cost_sources = tmp / "usage.json", [tmp / "cost.jsonl"]
     t0 = time.time()
     since_midnight = time.localtime(t0).tm_hour * 3600 + time.localtime(t0).tm_min * 60      # keep the sample events in today

@@ -819,6 +819,29 @@ class DemoTest(unittest.TestCase):
         self.assertEqual((states["Bo"], states["Remy"], states["Vera"], states["Cora"]), ("working", "working", "working", "blocked"))
         self.assertFalse(d["notify"]["enabled"])
 
+    def test_demo_has_customers_with_follow_ups(self):
+        old = dict(server.CONFIG["notify"])
+        self.addCleanup(lambda: server.CONFIG["notify"].update(old))
+        state = server.demo_state()[0]
+        d = state.get()
+        self.assertEqual(([c["id"] for c in d["customers"]], d["brokenCustomers"]), (["acme", "globex"], []))
+        self.assertEqual({ws["customer"] for ws in d["workspaces"]}, {"acme", "globex"})
+        self.assertEqual({r["customer"]: r["today"] for r in d["cost"]["byCustomer"]}, {"acme": 13.55, "globex": 2.3})
+        acme, globex = state.pm_followups("acme"), state.pm_followups("globex")
+        self.assertEqual([part for part, items in acme["parts"].items() if not items], [])
+        self.assertEqual({i["group"] for i in acme["parts"]["to_do"]}, {"", "in_progress", "sprint", "assigned", "created"})
+        self.assertEqual([s["name"] for s in acme["sources"] if s["error"]], ["gitlab"])
+        self.assertEqual([i["madeBy"] for i in acme["closedForYou"]], ["rule"])
+        self.assertTrue(any("<img src=x onerror=alert(1)>" in i["summary"] for i in acme["parts"]["waiting_on_you"]))
+        self.assertTrue(any(i["draft"] for i in acme["parts"]["waiting_on_you"]))
+        self.assertEqual({c["on"] for c in acme["channels"]}, {True, False})
+        self.assertEqual((globex["parts"]["waiting_on_you"], globex["left"], [s["error"] for s in globex["sources"]]), ([], 0, ["", ""]))
+        # the demo asks no source and makes no call to Claude, also not at 07:30
+        self.assertEqual(state.pm_due(time.mktime((2026, 12, 28, 9, 0, 0, 0, 0, -1))), [])
+        with mock.patch.object(server.time, "sleep"), mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError):
+            self.assertEqual(state.pm_process("acme")["error"], "")
+        self.assertGreater(state.pm_followups("acme")["checkedAt"], acme["checkedAt"])
+
 
 class CustomerRunTest(unittest.TestCase):
     """When the server starts a run for a customer. The run itself is a fake, except in one test."""
@@ -1184,6 +1207,9 @@ class HttpTest(OfficeOverHttp):
         status, page = self.call("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(self.state.token.encode(), page)
+        for script in ("/office3d.js", "/followups.js"):
+            status, body = self.call("GET", script)
+            self.assertEqual((status, b"export function" in body), (200, True), script)
 
     def test_foreign_host_is_refused(self):                      # DNS rebinding
         self.assertEqual(self.call("GET", "/api/state", host="evil.example")[0], 403)

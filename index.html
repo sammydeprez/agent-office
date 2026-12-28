@@ -57,7 +57,7 @@
   /* ---------- the 3D office ---------- */
   #board-list { margin-top: 14px; } #board-list summary { cursor: pointer; } #board-list[open] summary { margin-bottom: 8px; }
   .officerow { display: flex; gap: 12px; align-items: stretch; } .officerow .stage { flex: 1; min-width: 0; }
-  #office-side { width: 420px; flex: none; height: calc(100vh - 92px); min-height: 460px; overflow: auto; }
+  #office-side { width: 420px; flex: none; height: calc(100vh - 92px - var(--switch, 0px)); min-height: 460px; overflow: auto; }
   #office-side .panel:first-child { margin-top: 0; }
   /* on a phone nothing is stacked: the parts of a page become tabs, and questions stay in their own tab */
   .ptabs { display: none; gap: 6px; margin: 0 0 12px; overflow-x: auto; }
@@ -73,7 +73,7 @@
     .ptabs button, .fchip { flex: none; } #board .fchips { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; } #board .fchip { white-space: nowrap; flex: none; }
     .tabs { overflow-x: auto; max-width: 100%; } .tabs button { white-space: nowrap; flex: none; }
   }
-  .stage { position: relative; height: calc(100vh - 92px); min-height: 460px; border-radius: 18px; overflow: hidden;
+  .stage { position: relative; height: calc(100vh - 92px - var(--switch, 0px)); min-height: 460px; border-radius: 18px; overflow: hidden;
     background: var(--stage, radial-gradient(ellipse at 50% 55%, #33307a 0%, #26245c 55%, #1d1c48 100%)); border: 1px solid var(--line); }
   /* themes: chosen in Settings, kept in this browser */
   html[data-theme="bricks"] { --bg: #10203f; --card: #18305c; --line: #2b4a88; --muted: #a9bbe0; --present: #ffd23f;
@@ -136,6 +136,25 @@
     border-radius: 8px; padding: 7px 9px; margin-top: 7px; cursor: pointer; }
   .kcard b { display: block; font-size: 13px; } .kcard span { display: block; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .kcard small { display: block; color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+  /* customers: the switch above every view, and the follow-ups */
+  main.with-customers { --switch: 44px; }
+  .customers { display: flex; gap: 6px; margin: 0 0 12px; overflow-x: auto; padding: 2px; }
+  .customers .fchip { flex: none; font-size: 13.5px; padding: 4px 14px; background: transparent; }
+  .customers .fchip[aria-pressed="true"] { background: var(--ink); color: var(--bg); }
+  #followups { max-width: 1500px; margin: 0 auto; }
+  .fhead { display: flex; align-items: center; gap: 4px 14px; flex-wrap: wrap; } .fhead .btn { margin-left: auto; }
+  .fhead .src, .fitem .src, .panel > .src { color: var(--muted); font-size: 12px; }
+  .panel > .err { display: block; color: var(--blocked); font-size: 12px; font-weight: 600; }
+  .fitem { padding: 10px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; } .fitem:first-child { border-top: 0; }
+  .fitem .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 6px; } .fgone .row { margin-top: 0; } .fgone .row .src { flex: 1; min-width: 0; }
+  .fitem .err { color: var(--blocked); font-size: 12px; font-weight: 600; } a.btn { text-decoration: none; }
+  .fitem pre { margin: 8px 0 0; padding: 8px 10px; background: var(--bg); border-radius: 8px; font: inherit; white-space: pre-wrap; }
+  .fitem input[type="date"] { font: inherit; font-size: 16px; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
+  .fgroup { border-top: 1px solid var(--line); padding: 8px 0; } .fgroup summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+  .fchannel { padding: 8px 0; border-top: 1px solid var(--line); cursor: pointer; } .fchannel:first-child { border-top: 0; }
+  .fchannel input { width: 20px; height: 20px; flex: none; accent-color: var(--working); }
+  @media (max-width: 1000px) { .fother { display: none; } #followups .cols { gap: 0; } }
+  @media (max-width: 720px) { .customers .fchip { padding: 8px 16px; } }
   .hooklog { max-height: 420px; overflow: auto; } .hooklog table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   .hooklog td, .hooklog th { text-align: left; padding: 3px 8px 3px 0; border-top: 1px solid var(--line); white-space: nowrap; } .hooklog th { color: var(--muted); font-weight: 600; border-top: 0; }
   .hud, .stage .legend { z-index: 3; }      /* above the room, also where a theme draws scenery behind them */
@@ -248,6 +267,7 @@
   <div class="tabs" role="tablist">
     <button role="tab" id="tab-office" aria-controls="view-office" aria-selected="true">Office</button>
     <button role="tab" id="tab-needs" aria-controls="view-needs" aria-selected="false">Needs you<span class="count zero" id="needs-count">0</span></button>
+    <button role="tab" id="tab-followups" aria-controls="view-followups" aria-selected="false" hidden>Follow-ups<span class="count zero" id="followups-count" hidden></span></button>
     <button role="tab" id="tab-board" aria-controls="view-board" aria-selected="false">Board</button>
     <button role="tab" id="tab-today" aria-controls="view-today" aria-selected="false">Today</button>
     <button role="tab" id="tab-settings" aria-controls="view-settings" aria-selected="false">Settings</button>
@@ -256,7 +276,8 @@
   <div class="spend" id="spend" title="What today's sessions would cost at API prices. On a subscription you do not pay this."></div>
   <div class="meta"><div id="updated">loading…</div><div id="herdr" class="warn"></div></div>
 </header>
-<main>
+<main id="page">
+  <div class="customers" id="customers" role="group" aria-label="Customer" hidden></div>
   <div id="view-office" role="tabpanel" aria-labelledby="tab-office">
     <div class="officerow">
     <div class="stage" id="stage">
@@ -271,6 +292,7 @@
     </div>
     <div class="detail" id="detail" hidden></div>
   </div>
+  <div id="view-followups" role="tabpanel" aria-labelledby="tab-followups" hidden><div id="followups"></div></div>
   <div id="view-settings" role="tabpanel" aria-labelledby="tab-settings" hidden><div id="settings" style="max-width:860px"></div></div>
   <div id="view-board" role="tabpanel" aria-labelledby="tab-board" hidden><div id="board"></div>
     <details class="panel" id="board-list"><summary><b>Every report per ticket</b> <span class="hint">one chip per report, per repo</span></summary><div id="board-tickets"></div></details></div>
@@ -282,6 +304,7 @@
 </main>
 <script type="module">
 import { createOffice, THEMES } from "/office3d.js";
+import { createFollowups } from "/followups.js";
 const prefs = { get: (k, d) => { try { return localStorage.getItem("office." + k) || d; } catch (e) { return d; } },
                 set: (k, v) => { try { localStorage.setItem("office." + k, v); } catch (e) {} } };
 // the wanted theme may be one of your own from config.json, which is only known once the state arrives
@@ -323,6 +346,9 @@ async function post(path, body) {
     return await r.json();
   } catch (e) { return { ok: false, error: "Server not reachable" }; }
 }
+let allData = null;      // the state for everyone; lastData is what the page shows of it
+const followups = createFollowups({ h, item, ago, post, token: TOKEN, prefs, partTabs,
+  redraw: () => { boardSig = ""; draw(); }, onList: () => { if (office) office.setFrontDesk(followups.desk()); } });
 
 function deskBody(a, now) {
   const lines = a.now.slice(0, 6).map(e => h("li", {},
@@ -362,10 +388,10 @@ let office = null, officeFailed = false, selected = null, lastData = null;
 function select(name) { selected = selected === name ? null : name; if (office) office.setSelected(selected); if (lastData) renderOffice(lastData); }
 function renderOffice(d) {
   if (!office && !officeFailed) {
-    try { office = createOffice(document.getElementById("stage"), { theme: ownTheme ? ownTheme.base : theme, colors: ownTheme && ownTheme.room, smallTalk: () => prefs.get("talk", "on") === "on", onSelect: name => { if (name || selected) select(name || selected); } }); }
+    try { office = createOffice(document.getElementById("stage"), { theme: ownTheme ? ownTheme.base : theme, colors: ownTheme && ownTheme.room, smallTalk: () => prefs.get("talk", "on") === "on", onSelect: name => { if (name && name.startsWith("pm:")) show("followups"); else if (name || selected) select(name || selected); } }); }
     catch (e) { officeFailed = true; document.getElementById("stage").append(h("div", { class: "nogl" }, "This browser could not start 3D graphics (WebGL), so the office cannot be drawn. The Needs you view still works.")); }
   }
-  if (office) office.update(d);
+  if (office) { office.update(d); office.setFrontDesk(followups.desk()); }
   renderHud(d);
   const detail = document.getElementById("detail"), a = d.agents.find(x => x.name === selected);
   detail.hidden = !a;
@@ -444,7 +470,10 @@ function renderQuestions(d, host) {
     host.after(toldHost);
   }
   const open = d.questions.open, muted = new Set(d.targets.filter(t => t.muted).map(t => t.address));
-  for (const [id, c] of qCards) if (!open.some(q => q.id === id)) { c.card.remove(); qCards.delete(id); }
+  for (const [id, c] of qCards) if (!open.some(q => q.id === id)) {
+    c.card.remove();
+    if (!allData.questions.open.some(q => q.id === id)) qCards.delete(id);      // else another customer's: a half-typed answer stays
+  }
   for (const q of open) {
     let c = qCards.get(q.id);
     if (!c) { c = questionCard(q, d); qCards.set(q.id, c); }
@@ -558,7 +587,7 @@ function renderCompose(d) {
   if (sel.dataset.sig !== sig) {
     sel.replaceChildren(...d.targets.map(t => h("option", { value: t.address, ...(t.status === "blocked" ? { disabled: "" } : {}) },
       t.status === "blocked" ? `${t.label} (${t.address}): stopped on a prompt, answer that first` : `${t.label} (${t.address}, ${t.status})`)));
-    sel.dataset.sig = sig; if ([...sel.options].some(o => o.value === keep)) sel.value = keep;
+    sel.dataset.sig = sig; if ([...sel.options].some(o => o.value === keep)) sel.value = keep; else sel.onchange();
   }
   composeHost.hidden = !d.targets.length;
 }
@@ -576,23 +605,27 @@ function renderSide(d) {
   sideHost.on.hidden = !n.enabled; sideHost.off.hidden = !!n.enabled;
   sideHost.on.querySelector("code").textContent = n.topic || "";
   const top = d.workspaces.flatMap(ws => ws.tickets.map(t => ({ t, ws }))).filter(x => x.t.cost >= 0.5).sort((a, b) => b.t.cost - a.t.cost).slice(0, 6);
-  sideHost.spend.replaceChildren(h("h2", {}, "Spend by project"), h("p", { class: "hint" }, c.note || ""),
+  sideHost.spend.replaceChildren(h("h2", {}, "Spend by project"), h("p", { class: "hint" }, c.note || ""), ...onlyTotal(d, c.today != null, `${money(c.today || 0)} today · ${money(c.week || 0)} in 7 days`),
     ...(top.length ? [h("div", { class: "kv" }, h("b", {}, "Most expensive tickets, 7 days"),
       h("span", {}, top.map(x => `${x.t.id} ~${money(x.t.cost)}`).join(" · "))),
-      h("p", { class: "hint" }, `A session in a folder named after a ticket counts for that ticket; otherwise its spend goes to the tickets that were active in its folder at that moment, which is an estimate. ${money(c.unassigned || 0)} belongs to no ticket: coordination between tickets, and tickets older than 7 days.`)] : []),
+      h("p", { class: "hint" }, `A session in a folder named after a ticket counts for that ticket; otherwise its spend goes to the tickets that were active in its folder at that moment, which is an estimate.${d.only ? "" : ` ${money(c.unassigned || 0)} belongs to no ticket: coordination between tickets, and tickets older than 7 days.`}`)] : []),
     ...(c.byProject || []).map(r => h("div", { class: "kv" }, h("b", {}, r.project), h("span", {}, `${money(r.today)} today · ${money(r.week)} in 7 days`))),
-    ...((c.byProject || []).length ? [] : [h("div", { class: "empty" }, "No cost data yet.")]),
-    ...codexRows(d.codex));
+    ...((c.byProject || []).length ? [] : [h("div", { class: "empty" }, d.only && c.today != null ? "None of the largest projects is this customer's." : "No cost data yet.")]),
+    ...codexRows(d));
   const spend = document.getElementById("spend");
-  spend.replaceChildren(...(c.today != null ? [h("b", {}, money(c.today)), h("span", {}, " today at API prices")] : []));
+  spend.replaceChildren(...(c.today != null ? [h("b", {}, money(c.today)), h("span", {}, d.only ? ` today for ${d.only.name}, at API prices` : " today at API prices")] : []));
 }
 function tokens(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n); }
-function codexRows(x) {
+// the rows below it are the largest projects of everyone, so they can add up to less than this
+function onlyTotal(d, known, text) { return d.only && known ? [h("div", { class: "kv" }, h("b", {}, `${d.only.name}, all projects`), h("span", {}, text))] : []; }
+function codexRows(d) {
+  const x = d.codex;
   if (!x) return [];
   const limits = x.windows.map(w => `${w.label}: ${Math.max(0, Math.round(100 - w.usedPct))}% left${w.resetsAt ? ", " + resetText(w.resetsAt) : ""}`).join(" · ");
   return [h("h2", { style: "margin-top:18px" }, "Codex"),
     h("p", { class: "hint" }, "From Codex's own session logs: tokens, not money. A session counts for the day it last wrote."),
     ...(limits ? [h("div", { class: "kv" }, h("b", {}, "Plan limits"), h("span", {}, limits))] : []),
+    ...onlyTotal(d, true, `${tokens(x.today)} today · ${tokens(x.week)} in 7 days`),
     ...x.byProject.map(r => h("div", { class: "kv" }, h("b", {}, r.project), h("span", {}, `${tokens(r.today)} today · ${tokens(r.week)} in 7 days · ${r.sessions} session${r.sessions === 1 ? "" : "s"}`)))];
 }
 /* ---------- today ---------- */
@@ -610,11 +643,12 @@ function renderToday(d) {
   const tickets = new Set(t.events.filter(e => e.ticket).map(e => e.ticket));
   document.getElementById("today-left").replaceChildren(
     h("section", { class: "panel" }, h("h2", {}, "How today went"),
-      h("div", { class: "kv" }, h("b", {}, "Agents waited on you"), h("span", {}, w.count ? `${w.count} times, ${span(w.total)} in total, longest ${span(w.longest)}` : "not yet")),
+      d.only ? null : h("div", { class: "kv" }, h("b", {}, "Agents waited on you"), h("span", {}, w.count ? `${w.count} times, ${span(w.total)} in total, longest ${span(w.longest)}` : "not yet")),
       h("div", { class: "kv" }, h("b", {}, "Reports written"), h("span", {}, `${reports.length} on ${tickets.size} ticket${tickets.size === 1 ? "" : "s"}, ${reports.filter(e => e.status === "fail" || e.status === "blocked").length} failed or blocked`)),
       h("div", { class: "kv" }, h("b", {}, "Spend"), h("span", {}, d.cost && d.cost.today != null ? `$${d.cost.today.toFixed(2)} at API prices` : "no data")),
-      h("p", { class: "hint" }, "Reports are complete for today. Questions and waiting times are only counted while the office runs.")),
-    panel("Waiting on you, today", "Each question and how long it waited for an answer.", t.events.filter(e => e.kind === "asked" || e.kind === "answered").map(line)));
+      h("p", { class: "hint" }, d.only ? "Reports are complete for today. Waiting times, the last night and the last 7 days are counted for all customers together: choose All to see them."
+        : "Reports are complete for today. Questions and waiting times are only counted while the office runs.")));
+  if (!d.only) document.getElementById("today-left").append(panel("Waiting on you, today", "Each question and how long it waited for an answer.", t.events.filter(e => e.kind === "asked" || e.kind === "answered").map(line)));
   const n = d.night, wk = d.week || [], top = Math.max(1, ...wk.map(r => r.spend));
   const hm = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const night = !n ? [] : [h("section", { class: "panel" }, h("h2", {}, n.over ? "Last night" : "Tonight so far"),
@@ -632,7 +666,7 @@ function renderToday(d) {
         h("td", { class: "spendbar" }, h("i", { style: `width:${Math.round(100 * r.spend / top)}%` })),
         h("td", {}, String(r.reports)), h("td", {}, String(r.failed)),
         h("td", {}, r.waits ? `${r.waits} times, ${span(r.waited)}` : "–"))))));
-  document.getElementById("today-left").append(...night, week);
+  if (!d.only) document.getElementById("today-left").append(...night, week);
   document.getElementById("today-right").replaceChildren(
     panel("Timeline", "Newest first: briefs and reports as the agents write them.", t.events.filter(e => e.kind === "report" || e.kind === "brief").map(line)));
 }
@@ -645,7 +679,7 @@ const REPO_COLORS = ["#4f9cf0", "#f2a03d", "#b67ae6", "#35c486", "#ef6f9b", "#e2
 const inFilter = ws => !boardFilter || ws.path === boardFilter || ws.path.startsWith(boardFilter + "/") || boardFilter.startsWith(ws.path + "/");
 function setBoardFilter(path) { boardFilter = boardFilter === path ? "" : path; boardSig = ""; if (lastData) renderBoard(lastData); }
 function renderBoard(d) {
-  const color = new Map([...d.workspaces].sort((a, b) => a.path.localeCompare(b.path)).map((ws, i) => [ws.path, REPO_COLORS[i % REPO_COLORS.length]]));
+  const color = new Map([...allData.workspaces].sort((a, b) => a.path.localeCompare(b.path)).map((ws, i) => [ws.path, REPO_COLORS[i % REPO_COLORS.length]]));
   const reposOf = cwd => (cwd ? d.workspaces.filter(ws => ws.path === cwd || ws.path.startsWith(cwd + "/") || cwd.startsWith(ws.path + "/")) : []);
   const open = new Map(d.questions.open.map(q => [q.address, q]));
   const rows = (d.terminals || []).filter(t => !["sh", "bash", "zsh", "fish"].includes(t.agent)).map(t => {
@@ -755,7 +789,7 @@ function renderNeeds(d) {
   const board = [];
   for (const ws of d.workspaces) for (const n of ws.needs)
     board.push(item("board", n.text, `${where(ws)} · board section "${n.section}"`));
-  const warned = (d.warnings || []).map(w => item("fail", w, "over a line you set in config.json"));
+  const warned = (d.warnings || []).map(w => item("fail", w, "over a line you set in config.json" + (d.only ? ", all customers together" : "")));
   const look = (d.stuck || []).map(x => item("board", `${x.name} has been working for ${x.minutes} min on one turn`, `terminal ${x.address}`));
   for (const ws of d.workspaces) for (const t of ws.tickets) {
     const round = Math.max(0, ...t.reports.map(r => r.round || 0));
@@ -795,7 +829,7 @@ function renderNeeds(d) {
     ...(right.length ? right : [h("div", { class: "empty" }, "Nothing.")]));
 }
 
-const VIEWS = ["office", "needs", "board", "today", "settings"];
+const VIEWS = ["office", "needs", "followups", "board", "today", "settings"];
 function show(view) {
   for (const v of VIEWS) {
     document.getElementById("view-" + v).hidden = v !== view;
@@ -803,6 +837,7 @@ function show(view) {
   }
   history.replaceState(null, "", "#" + view);
   placeQuestions();
+  if (view !== "followups") followups.leave();
   if (office) office.setVisible(view === "office");
 }
 for (const v of VIEWS) document.getElementById("tab-" + v).onclick = () => show(v);      // every tab, also one added later
@@ -892,7 +927,12 @@ function renderTeam(d) {
 const updated = document.getElementById("updated");
 let lastUpdate = 0, stream = null;
 function apply(d) {
-  lastData = d; lastUpdate = Date.now();
+  allData = d; lastUpdate = Date.now();
+  draw();
+}
+function draw() {
+  const d = lastData = followups.update(allData);
+  if (document.getElementById("tab-followups").hidden && !document.getElementById("view-followups").hidden) show("office");      // no customers any more
   const sig = JSON.stringify(d.themes || []);
   if (sig !== themeSig) { themeSig = sig; applyTheme(d); renderSettings(d.themes || []); }
   renderOffice(d); renderUsage(d); renderNeeds(d); renderBoard(d); renderToday(d); renderTeam(d);
@@ -902,7 +942,7 @@ function apply(d) {
 }
 async function tick() {
   try { apply(await (await fetch("/api/state")).json()); }
-  catch (e) { updated.textContent = "Server not reachable"; updated.classList.add("warn"); }
+  catch (e) { updated.textContent = "Server not reachable"; updated.classList.add("warn"); followups.offline(); }
 }
 /* The server pushes the state: at once after every agent event, otherwise every 5 seconds.
    A hidden page closes the stream; a stream that goes quiet falls back to asking. */

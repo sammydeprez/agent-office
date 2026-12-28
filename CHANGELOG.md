@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Customers: a switch above the room shows one customer's sessions, questions, tickets and
+  spend on every tab, with that customer's project manager at the front desk.
+- Follow-ups tab: one list per customer of what waits on you, what you wait for, what is still
+  to do and what is new, from Jira, GitLab and the boards. Checked every weekday morning and on
+  Refresh, with draft replies to copy. Nothing is ever sent.
+- Settings lists a customer's Slack channels, each with a switch.
+- The demo has two made-up customers.
 - Small talk: agents on a break who stand close to each other chat in made-up words, with
   speech bubbles. Can be switched off in Settings.
 - Board tab: one line per session, and the tickets in columns by their newest report.

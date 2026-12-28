@@ -1,5 +1,5 @@
 // The isometric 3D office. Built with Three.js (vendor/three.module.min.js, MIT).
-// createOffice(container, { onSelect }) returns { update(data), setSelected(name), resize(), setVisible(on) }.
+// createOffice(container, { onSelect }) returns { update(data), setFrontDesk(pm), setSelected(name), resize(), setVisible(on) }.
 import * as THREE from "/vendor/three.module.min.js";
 
 const STATE_COLOR = { working: 0x35c486, recent: 0xf0b232, blocked: 0xf0564a, present: 0x6fa3d8, away: 0x8a8fa8 };
@@ -31,6 +31,8 @@ function makeSlots() {
     "Back office": [frontDesk(-7), frontDesk(-4.5), frontDesk(-2), frontDesk(0.5), frontDesk(3)],
   };
 }
+/* The project manager's desk, near the entrance. Only there while the page shows one customer. */
+const FRONT = { desk: [-7.6, 6.6], seat: V(-7.6, 5.85), via: [V(-8.7, 2.6), V(-8.7, 5.85)] };
 /* Break spots for agents with nothing running. */
 const BREAK = [
   { seat: V(7.2, 4.5), via: [V(5.9, 2.6), V(5.9, 5.3), V(7.2, 5.3)], face: 0, sit: true },      // sofa
@@ -579,6 +581,7 @@ export function createOffice(container, { onSelect, theme = "office", colors = n
     return [pts[0].clone(), 0];
   };
   const CAT_PATH = [V(-9.8, 6.6), V(4.4, 6.6), V(4.4, 2.6), V(-0.8, 2.6), V(-0.8, -2.2), V(-9.8, -2.2), V(-9.8, 2.2), V(-8.6, 2.6), V(-8.6, 6.6)];
+  const CAT_AROUND = [V(-9.8, 7.1), V(-5.9, 7.1), V(-5.9, 6.6), ...CAT_PATH.slice(1)];      // around the front desk
   const VAC_PATH = [V(10.4, -2.2), V(-10.2, -2.2), V(-10.2, -1.6), V(10.4, -1.6), V(10.4, 2.2), V(-0.8, 2.2), V(-0.8, 3), V(10.4, 3)];
 
   /* ---------- animation ---------- */
@@ -676,7 +679,7 @@ export function createOffice(container, { onSelect, theme = "office", colors = n
     if (fireflies && !reduceMotion) { fireflies.position.y = Math.sin(t * 0.6) * 0.25; fireflies.rotation.y = t * 0.02; fireflies.material.opacity = 0.6 + Math.sin(t * 2.3) * 0.3; }
     if (vac.userData.blob && !reduceMotion) vac.userData.blob.scale.set(1 + Math.sin(t * 5) * 0.06, 1 - Math.sin(t * 5) * 0.1, 1 + Math.sin(t * 5) * 0.06);
     if (!reduceMotion) {
-      const [cp, ch] = loop(t * 0.7, CAT_PATH); cat.position.copy(cp); cat.rotation.y = ch; tail.rotation.x = Math.sin(t * 3) * 0.5 - 0.4;
+      const [cp, ch] = loop(t * 0.7, front ? CAT_AROUND : CAT_PATH); cat.position.copy(cp); cat.rotation.y = ch; tail.rotation.x = Math.sin(t * 3) * 0.5 - 0.4;
       const [vp, vh] = loop(t * 0.45 + 11, VAC_PATH); vac.position.copy(vp); vac.rotation.y = vh;
       plants.forEach((l, i) => { l.rotation.z = Math.sin(t * 0.8 + i) * 0.04; });
       if (t - lastWander > 14) {         // now and then someone on a break strolls somewhere else
@@ -733,9 +736,28 @@ export function createOffice(container, { onSelect, theme = "office", colors = n
       el.append(p.bubble);               // the small-talk bubble lives outside the data, so a refresh keeps it
     }
   }
+  let front = null, frontFurn = null;
+  function setFrontDesk(pm) {            // { id, name, says, state }, or null for no front desk
+    if (front && (!pm || front.name !== pm.id)) {
+      scene.remove(front.g); front.g.traverse(o => { if (o.geometry) o.geometry.dispose(); });
+      people.delete(front.name); tagEls.get(front.name).remove(); tagEls.delete(front.name); delete desks[front.name];
+      room.remove(frontFurn.group, frontFurn.chair); front = null;      // removed, not hidden: a hidden desk can still be clicked
+    }
+    if (!pm) return;
+    if (!front) {
+      if (!frontFurn) frontFurn = deskAt(FRONT.desk);
+      for (const o of [frontFurn.group, frontFurn.chair]) { room.add(o); o.traverse(m => { m.userData.agent = pm.id; }); }
+      front = makeCharacter(pm.id, false); people.set(pm.id, front); desks[pm.id] = frontFurn;
+      const el = label("tag person"); tagEls.set(pm.id, el); el.addEventListener("click", () => onSelect && onSelect(pm.id));
+      sendTo(front, FRONT);
+    }
+    front.state = pm.state; front.ring.material.color.setHex(STATE_COLOR[pm.state]);
+    const el = tagEls.get(pm.id); el.className = "tag person " + pm.state;
+    setText(el, [["b", pm.name], ["span", pm.says]]);
+  }
   function setSelected(name) { selected = name; for (const [n, el] of tagEls) el.classList.toggle("sel", n === name); }
 
   new ResizeObserver(resize).observe(container);
   resize(); aim(); frame();
-  return { update, setSelected, resize, setVisible: v => { visible = v; if (v) { clockT.getDelta(); resize(); } } };
+  return { update, setFrontDesk, setSelected, resize, setVisible: v => { visible = v; if (v) { clockT.getDelta(); resize(); } } };
 }

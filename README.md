@@ -46,6 +46,9 @@ but cannot type into a terminal.
   lines that wait on you, and the question log. With **answer here** in the Office view the
   question cards sit beside the room, so you answer without leaving it.
 
+- **Follow-ups** (only when you have [customers](#customers-and-follow-ups)): what waits on
+  you, what you wait for, what is still to do and what is new for one customer, with a draft
+  reply to copy.
 - **Board**: every agent session on one line, the ones that need you first, and the tickets
   of the last 7 days in columns by their newest report: briefed, in progress, failed or
   blocked, passed, and quiet (no Status line and untouched for a day). Each repo has a
@@ -207,6 +210,80 @@ colours on top of a built-in one:
   `shelf`. `page` colours: `bg`, `card`, `line`, `ink`, `muted`, `accent`.
 - Every colour is `#rrggbb`; anything else is ignored. Restart the office after a change.
 
+## Customers and follow-ups
+
+Do you work for several customers? Give each one a project manager. It reads that customer's
+tickets, merge requests and boards every weekday morning and keeps one list: **Waiting on
+you**, **You're waiting on**, **Still to do** and **New and changed**. Without customers the
+page looks as it always did. `python3 server.py demo` shows two made-up ones.
+
+**The page.** A switch above the room picks **All** or one customer, and your browser
+remembers it. With a customer chosen, every tab shows only that customer's sessions,
+questions, tickets and spend, and the project manager sits at the front desk with the number
+of items that wait on you. Plan limits stay those of your whole plan. Waiting times, the last
+night and the last 7 days are only counted for all customers together, so they show under
+**All**. A question from another customer is not in the badge while one customer is chosen.
+
+In the **Follow-ups** tab, **Done**, **Not mine**, **Tomorrow** and **Pick a date** act at
+once and leave an **Undo** in place. **Show draft** opens a reply for you to copy: a draft is
+never sent, here or anywhere else. What a rule closed (you answered, or the ticket is
+finished) stays under **Closed for you** for 7 days. The top of the tab says when the list was
+checked and what went wrong: a source that failed, a check that stopped, messages that are not
+judged yet. An empty part says "Nothing here" only when everything was checked.
+
+**Setup.** Each customer has a private folder on this computer, outside every repo:
+`~/.agent-office/customers/<id>/`. The id is made of lower-case letters, digits and dashes.
+Put a `customer.json` in it:
+
+```json
+{ "name": "Acme", "folders": ["/Users/you/Work/acme", "/Users/you/worktrees/acme"],
+  "level": "draft", "run_at": "07:30", "budget_usd": 0.5,
+  "me": { "jira": "<your Jira account id>", "gitlab": "<your GitLab user id>" },
+  "sources": { "jira": { "url": "https://jira.example", "email": "you@acme.example" },
+               "gitlab": { "url": "https://gitlab.example" } } }
+```
+
+- `folders`: absolute paths. A session, repo or cost line in one of them belongs to this
+  customer; the longest match wins. A folder under your work root that no customer lists goes
+  by its own name (without `C-`), so one named exactly like a customer id counts for that
+  customer.
+- `level`: `read` gives the list, `draft` adds draft replies. The default is `read`.
+- `run_at`: when the morning check starts, on weekdays. **Refresh** starts one at any time.
+- `budget_usd`: the most one check may spend on Claude. What did not fit waits for the next one.
+- `sources`: leave out what the customer does not use. For Jira Cloud, `team_query` (JQL) adds
+  tickets of your team, and `sprint_field` (such as `customfield_10020`) names the field that
+  holds the sprint. Boards need no settings: they are found in the folders.
+
+Tokens never go into that file. They are in the macOS Keychain, so this part needs a Mac. The
+name is `agent-office-<id>-<source>`; the command asks for the token without showing it:
+
+```sh
+security add-generic-password -a "$USER" -s agent-office-acme-jira -w
+security add-generic-password -a "$USER" -s agent-office-acme-gitlab -w
+security add-generic-password -a "$USER" -s agent-office-acme-composio -w     # for Slack
+```
+
+A GitLab token needs only `read_api`. Slack is meant to be read through
+[Composio](https://composio.dev), but this version has no Slack source yet: a customer that
+lists `slack` sees it as failed. Settings lists the Slack channels a check found, each with a
+switch; one that is off is not read.
+
+**What leaves your computer.**
+
+- The new messages and comments go to Claude, through the `claude` command and your own
+  subscription, together with earlier messages in the same thread. That call has no tools and
+  no connectors.
+- Slack text will also pass through Composio.
+- The push after the morning check holds counts only.
+
+**Limits to know.**
+
+- The list is in `pm.db` in the customer's folder, readable by your Mac user only. Everything
+  that runs as the same user, your coding agents too, can read it. For a harder wall, give a
+  customer a Mac user or a computer of its own.
+- A draft never holds a link. Any name with a dot in it, such as `report.pdf`, therefore
+  becomes `[link]`, and you fill it in yourself.
+
 ## Phone
 
 **Notifications.** Pick a long random topic name, set `notify.ntfy_url` to
@@ -263,6 +340,8 @@ from the main computer only.
 - `hook.sh` only forwards events. It never blocks a session or changes what a tool does.
 - An answer goes to the terminal that asked. A message goes only to one of your own agent
   sessions. For a permission prompt the page sends single keys from a fixed list.
+- Follow-ups are served only with the page's token. They are never part of the overview that
+  the page fetches without one, and what other people wrote is shown as plain text.
 - `data/questions.jsonl` keeps the last 500 questions with the text that was on screen.
   It can hold anything your terminal showed; it is not in git.
 
