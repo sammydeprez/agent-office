@@ -109,7 +109,7 @@ def _run(customer, store, now, sources, ask, result):
     # the boards are on this computer, so they say nothing about the others
     configured = [n for n in names if n != "boards"] or names
     result["no_source"] = all(n in result["failed"] for n in configured)
-    rules.own_replies(store, now)
+    rules.own_replies(store, now, gitlab_read="gitlab" in collected)
     # without the tickets of today a board that is right could look wrong
     if "boards" in collected and "jira" in collected:
         _board_items(store, now, *collected["boards"][::2])

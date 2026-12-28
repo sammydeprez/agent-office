@@ -230,8 +230,9 @@ so they show under **All**. What you typed for a session stays with the customer
 In the **Follow-ups** tab, **Done**, **Not mine**, **Tomorrow** and **Pick a date** act at
 once and leave an **Undo** in place. **Show draft** opens a reply for you to copy: a draft is
 never sent, here or anywhere else. What a rule closed (you answered, or the ticket is
-finished) stays under **Closed for you** for 7 days. The top of the tab says when the list was
-checked and what went wrong: a source that failed, a check that stopped, messages that are not
+finished) stays under **Closed for you** for 7 days. A question in a GitLab discussion also leaves
+the list when that discussion is resolved, unless you brought it back with **Undo**. The top
+of the tab says when the list was checked and what went wrong: a source that failed, a check that stopped, messages that are not
 judged yet, and what to do about it. An empty part says "Nothing here" only when everything
 was checked since the last weekday morning. With **All** chosen the tab has one line per
 customer.

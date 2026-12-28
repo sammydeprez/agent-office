@@ -1203,6 +1203,107 @@ class SourceTest(CustomerTest):
         a.append(note(4, author=1, ts=NOW - 500))
         self.assertNotIn(question["id"], [i["id"] for i in self.whole_run(fake, ask=ask)[1]])
 
+    def listing(self, part="waiting_on_you"):
+        """A PM that puts every message on the list."""
+        def ask(customer, payload, budget):
+            return {"records": [{"record": m["record"], "part": part, "summary": m["text"]} for m in payload["new"]]}, 0.01
+        return ask
+
+    def by_pm(self, items):
+        return [i["summary"] for i in items if i["made_by"] == "pm"]
+
+    def test_resolved_without_a_reply_leaves_waiting_on_you(self):
+        for cid, merges in (("mine", {"author": [merge()]}), ("review", {"reviewer": [merge(author=2, reviewers=(1,))]})):
+            with self.subTest(cid):
+                discussions = [{"notes": [note(1, body="which date?")]}, {"notes": [note(2, body="old", resolved=True)]},
+                               {"notes": [note(3, author=2, resolvable=False, body="nice")]}]
+                fake = self.gitlab_fake(discussions=discussions, single={7: merge(state="merged")}, **merges)
+                s, live = self.whole_run(fake, cid, self.listing())
+                self.assertEqual(self.by_pm(live), ["which date?"])
+                self.assertIn("d0", s.record("gitlab", "acme/web/shop!7")["data"]["open_discussions"])
+                self.assertNotIn("d1", s.record("gitlab", "acme/web/shop!7")["data"]["open_discussions"])
+                discussions[0]["notes"] = [note(1, body="which date?", resolved=True)]
+                for _ in range(2):
+                    self.assertEqual(self.by_pm(self.whole_run(fake, cid, self.listing())[1]), [])
+                merged = gitlab.collect(self.gitlab_customer(self.gitlab_fake(single={7: merge(state="merged")})), "", NOW,
+                                        ("acme/web/shop!7",))[0]
+                self.assertNotIn("open_discussions", merged[0]["data"])
+
+    def test_only_the_resolved_discussion_counts(self):
+        a, b = [note(1, body="in A")], [note(2, body="in B"), note(3, body="in both")]
+        fake = self.gitlab_fake(author=[merge()], discussions=[{"notes": a}, {"notes": b}])
+        s, live = self.whole_run(fake, ask=self.listing())
+        self.assertEqual(self.by_pm(live), ["in A", "in B", "in both"])
+        s.update_item(live[-1]["id"], "pm", records=[s.record("gitlab", "acme/web/shop!7/note/1")])
+
+        def left():
+            return self.by_pm(self.whole_run(fake, ask=self.listing())[1])
+        a[:] = [note(1, body="in A", resolved=True)]
+        self.assertEqual(left(), ["in B", "in both"])
+        with mock.patch.object(self, "listing", lambda: None):          # the PM finds nothing in my answer
+            b.append(note(4, author=1, ts=NOW - 60, body="Friday"))     # one resolved and one answered
+            self.assertEqual(left(), [])
+
+    def test_resolved_closes_waiting_on_them(self):
+        a, b, plain = [note(1, author=1, body="in A")], [note(2, author=1, body="in B")], [note(3, author=1, resolvable=False, body="plain")]
+        fake = self.gitlab_fake(reviewer=[merge(author=2, reviewers=(1,))], discussions=[{"notes": n} for n in (a, b, plain)])
+        ask = self.listing("waiting_on_them")
+        s, live = self.whole_run(fake, ask=ask)
+        self.assertEqual(self.by_pm(live), ["in A", "in B", "plain"])
+        s.update_item(live[-2]["id"], "pm", records=[s.record("gitlab", "acme/web/shop!7/note/1")])     # B is about A too
+        to_do = s.add_item("to_do", "promised", live[0]["thread"], [s.record("gitlab", "acme/web/shop!7/note/1")])
+        a[:] = [note(1, author=1, body="in A", resolved=True)]
+        self.assertEqual(self.by_pm(self.whole_run(fake, ask=ask)[1]), ["in B", "plain", "promised"])
+        b[:] = [note(2, author=1, body="in B", resolved=True)]
+        for _ in range(2):          # a comment that cannot be resolved is not resolved
+            self.assertEqual(self.by_pm(self.whole_run(fake, ask=ask)[1]), ["plain", "promised"])
+        self.assertIn(to_do, [i["id"] for i in self.live(s)])
+
+    def test_undo_of_a_resolved_question_lasts(self):
+        for part, author in (("waiting_on_you", 2), ("waiting_on_them", 1)):
+            with self.subTest(part):
+                notes, cid = [note(1, author=author, body="which date?")], part.replace("_", "-")
+                opened, single = [merge(author=2, reviewers=(1,))], {}
+                fake = self.gitlab_fake(reviewer=opened, discussions=[{"notes": notes}], single=single)
+                ask = self.listing(part)
+                item, = [i["id"] for i in self.whole_run(fake, cid, ask)[1] if i["made_by"] == "pm"]
+                notes[:] = [note(1, author=author, body="which date?", resolved=True)]
+                s, live = self.whole_run(fake, cid, ask)
+                self.assertEqual(self.by_pm(live), [])
+                s.act(item, "reopen")
+                for _ in range(2):
+                    self.assertEqual(self.by_pm(self.whole_run(fake, cid, ask)[1]), ["which date?"])
+                if part == "waiting_on_you":
+                    notes.append(note(2, author=1, ts=time.time() + 60, resolved=True, body="Friday"))
+                else:
+                    single[7] = {**opened.pop(), "state": "merged"}
+                self.assertEqual(self.by_pm(self.whole_run(fake, cid, ask)[1]), [])
+
+    def test_failed_gitlab_closes_nothing(self):
+        notes = [note(1, body="which date?")]
+        fake = self.gitlab_fake(author=[merge()], discussions=[{"notes": notes}])
+        self.customer(me={"gitlab": 1}, sources={"gitlab": {"url": fake.url}})
+
+        def once(ask, source=gitlab.collect):
+            result = run.run("acme", self.base, NOW, {"gitlab": source}, ask)
+            s = store.Store(config.load("acme", self.base))
+            self.addCleanup(s.close)
+            return result["failed"], self.by_pm(i for i in s.items(math.inf) if i["state"] != "closed")
+
+        def down(*args):
+            raise http.SourceError("GitLab could not be reached")
+
+        def unsaved(*args):
+            records, position, meta = gitlab.collect(*args)
+            return records, position, {**meta, "x": {1}}                # a set is not JSON
+        # judged only in the run that saw it resolved, so the stored list already says so
+        self.assertEqual(once(lambda *args: ({"records": []}, 0.01)), ([], []))
+        notes[:] = [note(1, body="which date?", resolved=True)]
+        self.assertEqual(once(self.listing()), ([], ["which date?"]))
+        for source in (down, unsaved):
+            self.assertEqual(once(self.listing(), source), (["gitlab"], ["which date?"]))
+        self.assertEqual(once(self.listing()), ([], []))
+
     def test_items_show_their_discussion(self):
         discussions, asked = [{"notes": [note(1, body="which date?")]}], []
         fake = self.gitlab_fake(reviewer=[merge(author=2, reviewers=(1,))], discussions=discussions)
@@ -1340,7 +1441,7 @@ class SourceTest(CustomerTest):
             "mine": True, "ts": NOW - 2 * DAY, "link": fake.url + "/acme/web/shop/-/merge_requests/7",
             "text": "Add the basket", "data": {"state": "opened", "mine": True, "reviewer_me": False,
                                                "has_reviewer": True, "open_notes_for_me": False,
-                                               "review_asked_at": None}})
+                                               "review_asked_at": None, "open_discussions": ["d0", "d3"]}})
         # what others wrote in unresolved discussions, and what I wrote anywhere
         self.assertEqual([(r["key"][-7:], r["kind"], r["mine"], r["thread"]) for r in records[1:]], [
             ("/note/1", "message", False, "acme/web/shop!7"), ("/note/2", "message", True, "acme/web/shop!7"),

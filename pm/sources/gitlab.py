@@ -108,7 +108,7 @@ class _GitLab:
         link = self.link(key)
         discussions = self.pages(_path(key) + "/discussions", {}) if mr["state"] == "opened" else []
         mine, reviewers = self.mine(mr["author"]), mr.get("reviewers") or []
-        messages, others, requests, unanswered = [], [], [], False
+        messages, others, requests, unanswered, still_open = [], [], [], False, []
         for discussion in discussions:
             requests += [stamp(n["created_at"]) for n in discussion["notes"] if self.asks_my_review(n)]
             notes = [n for n in discussion["notes"] if not n["system"]]
@@ -118,6 +118,8 @@ class _GitLab:
             # what I wrote in a resolved one is an answer, but asks nothing any more
             kind = "reply" if resolvable and not unresolved else "message"
             unanswered = unanswered or (unresolved and not self.mine(notes[-1]["author"]))
+            if notes and kind == "message":     # also a comment that cannot be resolved: nobody says it is finished
+                still_open.append(discussion["id"])
             for note in notes:
                 if not (unresolved or self.mine(note["author"])):   # my reply counts also once resolved
                     continue
@@ -136,5 +138,6 @@ class _GitLab:
                            "reviewer_me": any(self.mine(r) for r in reviewers),
                            "open_notes_for_me": mine and unanswered,
                            # a reviewer who was there from the start has no such note
-                           "review_asked_at": max(requests) if requests else None}}
+                           "review_asked_at": max(requests) if requests else None,
+                           **({"open_discussions": sorted(still_open)} if mr["state"] == "opened" else {})}}
         return [record] + messages

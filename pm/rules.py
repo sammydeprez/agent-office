@@ -31,23 +31,42 @@ def _rule_items(store, thread):
     return [i for i in _live(store) if i["thread"] == thread and i["made_by"] == "rule"]
 
 
-def _answered(store, item):
-    if item["part"] != "waiting_on_you" or item["ts"] is None:
+def _discussions(store, item):
+    """{discussion: its notes that the item is about, oldest first}"""
+    about = {}
+    for r in store.item_records(item["id"]):
+        if r["data"].get("discussion"):
+            about.setdefault(r["data"]["discussion"], []).append(r)
+    return about
+
+
+def _resolved(store, item, discussions):
+    """Those of these discussions that the stored merge request no longer has among its open ones. Nothing
+    for an item that the user brought back: GitLab does not say whether that was before or after."""
+    request = store.record(item["source"], item["thread"])
+    still_open = request["data"].get("open_discussions") if request else None
+    if still_open is None or item["reopened_at"]:
+        return set()
+    return set(discussions) - set(still_open)
+
+
+def _answered(store, item, gitlab_read):
+    if item["part"] not in ("waiting_on_you", "waiting_on_them") or item["ts"] is None:
         return False
+    about = _discussions(store, item)
+    resolved = _resolved(store, item, about) if gitlab_read else set()
+    if item["part"] == "waiting_on_them":
+        return bool(about) and resolved == set(about)
     records = store.records(thread=item["thread"], source=item["source"])
     # a question in a chat can be answered in a thread under it: that thread has the key of the question
     under = {r["key"] for r in store.item_records(item["id"])} - {item["thread"]}
     records += [r for key in under for r in store.records(thread=key, source=item["source"])]
     replies = [r for r in records if r["kind"] in ("message", "reply") and r["mine"]]
     reopened = item["reopened_at"] or 0
-    about = {}
-    for r in store.item_records(item["id"]):        # oldest first
-        if r["data"].get("discussion"):
-            about.setdefault(r["data"]["discussion"], []).append(r)
     if about:       # each discussion where someone else wrote what the item is about needs its own answer
         asked = [d for d, notes in about.items() if not all(n["mine"] for n in notes)] or about
-        return all(any(r["data"].get("discussion") == d and r["ts"] > max(about[d][-1]["ts"], reopened)
-                       for r in replies) for d in asked)
+        return all(d in resolved or any(r["data"].get("discussion") == d and r["ts"] > max(about[d][-1]["ts"], reopened)
+                                        for r in replies) for d in asked)
     # open discussions on my merge request: the tracker says when those are answered, see merge_requests
     if any(r["kind"] == "mr" and r["data"]["mine"] and r["data"]["open_notes_for_me"]
            and r["data"]["state"] not in FINISHED for r in records):
@@ -57,9 +76,11 @@ def _answered(store, item):
     return any(r["ts"] > max(max(filter(None, requests), default=item["ts"]), reopened) for r in replies)
 
 
-def own_replies(store, now) -> list:
-    """Take out of "waiting_on_you" what the user has answered since. Returns the ids."""
-    return _close(store, [i for i in _live(store) if _answered(store, i)])
+def own_replies(store, now, gitlab_read=True) -> list:
+    """Take out of "waiting_on_you" what the user has answered since, and out of both waiting parts what was
+    resolved. Returns the ids. gitlab_read: whether this run saved what GitLab says; without that nothing
+    counts as resolved."""
+    return _close(store, [i for i in _live(store) if _answered(store, i, gitlab_read)])
 
 
 def _merge_outcome(data):
