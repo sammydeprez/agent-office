@@ -15,11 +15,14 @@ import threading
 import time
 import traceback
 import unittest
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from pm import config, judge, rules, store  # noqa: E402
+from pm import config, http, judge, rules, store  # noqa: E402
+from pm.sources import boards, gitlab, jira  # noqa: E402
 
 DAY = 86400
 
@@ -689,6 +692,319 @@ class RulesTest(CustomerTest):
         self.assertEqual(found, [
             {"key": "SHOP-1", "jira": "Done", "board": "In Progress", "path": "/w/acme/board.md"},
             {"key": "SHOP-2", "jira": "To Do", "board": "Done (Jira, read 2026-11-28)", "path": "/w/acme/board.md"}])
+
+
+class Fake:
+    """A local web server with made-up answers. answer(path, query) gives (status, data, headers)."""
+
+    def __init__(self, test, answer):
+        fake, self.answer, self.seen = self, answer, []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                url = urllib.parse.urlsplit(self.path)
+                query = dict(urllib.parse.parse_qsl(url.query))
+                fake.seen.append((url.path, query, dict(self.headers)))
+                status, data, headers = fake.answer(url.path, query)
+                body = json.dumps(data).encode()
+                self.send_response(status)
+                for name, value in {"Content-Length": str(len(body)), **headers}.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        test.addCleanup(server.server_close)
+        test.addCleanup(server.shutdown)
+        self.url = "http://127.0.0.1:%d" % server.server_address[1]
+
+    def paths(self):
+        return [path for path, _, _ in self.seen]
+
+
+TOKEN = "made-up-token-123"
+NOW = 1798450000.0          # 2026-12-28, some time in the morning
+
+
+def jira_time(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000+0000", time.gmtime(ts))
+
+
+def gitlab_time(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(ts))
+
+
+def issue(key="SHOP-142", summary="Fix the basket", category="new", assignee="me-1", sprints=(), updated=NOW):
+    return {"key": key, "fields": {
+        "summary": summary, "status": {"name": "To Do", "statusCategory": {"key": category}},
+        "priority": {"name": "Medium"}, "assignee": {"accountId": assignee, "displayName": "Me"} if assignee else None,
+        "creator": {"accountId": "anna-1", "displayName": "Anna"}, "reporter": None,
+        "created": jira_time(NOW - 5 * DAY), "updated": jira_time(updated),
+        "customfield_10020": [{"state": state} for state in sprints] or None}}
+
+
+def comment(cid, text="can you check this", author="anna-1", ts=NOW - 60):
+    return {"id": cid, "author": {"accountId": author, "displayName": author}, "created": jira_time(ts),
+            "updated": jira_time(ts), "body": {"type": "doc", "version": 1, "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": text}]}]}}
+
+
+def merge(iid=7, state="opened", author=1, reviewers=(2,), title="Add the basket"):
+    return {"iid": iid, "title": title, "state": state, "author": {"id": author, "name": "Me"},
+            "reviewers": [{"id": r} for r in reviewers], "references": {"full": "acme/web/shop!%d" % iid},
+            "created_at": gitlab_time(NOW - 5 * DAY), "updated_at": gitlab_time(NOW)}
+
+
+def note(nid, author=2, ts=NOW - DAY, system=False, resolvable=True, resolved=False, body="please rename this"):
+    return {"id": nid, "body": body, "author": {"id": author, "name": "Anna"}, "created_at": gitlab_time(ts),
+            "system": system, "resolvable": resolvable, "resolved": resolved}
+
+
+class SourceTest(CustomerTest):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(config, "secret", return_value=TOKEN)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def jira_customer(self, fake):
+        return {"id": "acme", "me": {"jira": "me-1"}, "folders": [], "sources": {"jira": {
+            "url": fake.url, "email": "me@example.test", "sprint_field": "customfield_10020",
+            "team_query": "project = SHOP AND labels = team"}}}
+
+    def gitlab_customer(self, fake):
+        return {"id": "acme", "me": {"gitlab": 1}, "folders": [], "sources": {"gitlab": {"url": fake.url}}}
+
+    def jira_fake(self, mine=(), team=(), involved=(), comments=None, single=None):
+        """Answers for the three searches, the comments of a ticket and one ticket on its own."""
+        def answer(path, query):
+            if path == "/rest/api/3/search/jql":
+                jql = query["jql"]
+                found = involved if jql.startswith("updated") else team if "labels" in jql else mine
+                return 200, {"issues": list(found), "isLast": True}, {}
+            key = path.split("/")[5]
+            if path.endswith("/comment"):
+                found = (comments or {}).get(key, [])
+                return 200, {"startAt": 0, "total": len(found), "comments": found}, {}
+            if key in (single or {}):
+                return 200, single[key], {}
+            return 404, {"errorMessages": ["Issue does not exist"]}, {}
+        return Fake(self, answer)
+
+    def gitlab_fake(self, author=(), reviewer=(), discussions=(), single=None):
+        def answer(path, query):
+            if path == "/api/v4/merge_requests":
+                return 200, list(author if "author_id" in query else reviewer), {"X-Next-Page": ""}
+            if path.endswith("/discussions"):
+                return 200, list(discussions), {"X-Next-Page": ""}
+            iid = int(path.rsplit("/", 1)[1])
+            if iid in (single or {}):
+                return 200, single[iid], {}
+            return 404, {"message": "404 Not found"}, {}
+        return Fake(self, answer)
+
+    def test_http_refuses_another_host_and_redirects(self):
+        other = Fake(self, lambda path, query: (200, {}, {}))
+        for target in (other.url + "/steal", "/elsewhere"):
+            fake = Fake(self, lambda path, query: (302, {}, {"Location": target}))
+            with self.assertRaises(http.SourceError):
+                http.get_json(fake.url, "/start", {}, {"PRIVATE-TOKEN": TOKEN})
+            self.assertEqual(fake.paths(), ["/start"])
+        for base, path in ((other.url, "@example.test/x"), ("http://example.test", "/x"), ("file:///etc", "/x")):
+            with self.assertRaises(http.SourceError, msg=base + path):
+                http.get_json(base, path, {}, {"PRIVATE-TOKEN": TOKEN})
+        self.assertEqual(other.seen, [])
+
+    def test_error_text_has_no_token(self):
+        fake = Fake(self, lambda path, query: (401, {"message": "bad token " + TOKEN}, {}))
+        for source, customer, name in ((jira, self.jira_customer(fake), "Jira"),
+                                       (gitlab, self.gitlab_customer(fake), "GitLab")):
+            with self.assertRaises(http.SourceError) as caught:
+                source.collect(customer, "", NOW)
+            self.assertEqual(str(caught.exception), name + " refused the login (401)")
+        for bad in (TOKEN + "\n", TOKEN + "\u20ac"):      # http.client would quote the value in its own error
+            try:
+                http.get_json(fake.url, "/x", {}, {"PRIVATE-TOKEN": bad})
+            except http.SourceError:
+                self.assertNotIn(TOKEN, traceback.format_exc())
+            else:
+                self.fail("no error")
+
+    def test_jira_follows_every_page(self):
+        broken = []
+
+        def answer(path, query):
+            if path == "/rest/api/3/search/jql":
+                if query["jql"].startswith("updated"):
+                    return 200, {"issues": [issue("SHOP-1")], "isLast": True}, {}
+                if "labels" in query["jql"]:
+                    return 200, {"issues": [], "isLast": True}, {}
+                if query.get("nextPageToken") != "p2":
+                    return 200, {"issues": [issue("SHOP-1")], "nextPageToken": "p2", "isLast": False}, {}
+                return (500, {}, {}) if broken else (200, {"issues": [issue("SHOP-2")], "isLast": True}, {})
+            start = int(query["startAt"])
+            return 200, {"startAt": start, "total": 2, "comments": [comment(str(10 + start))]}, {}
+
+        fake = Fake(self, answer)
+        records, position, meta = jira.collect(self.jira_customer(fake), "", NOW)
+        self.assertEqual(sorted(r["key"] for r in records),
+                         ["SHOP-1", "SHOP-1/comment/10", "SHOP-1/comment/11", "SHOP-2"])
+        self.assertEqual((float(position), meta), (NOW, {}))
+        searches = [q["jql"] for p, q, _ in fake.seen if p.endswith("/jql")]
+        self.assertIn('updated >= "-20161m"', searches[-1])         # 14 days on the first run
+        del fake.seen[:]
+        jira.collect(self.jira_customer(fake), str(NOW - DAY), NOW)
+        self.assertIn('updated >= "-1501m"', fake.seen[-3][1]["jql"])   # since the last run, and an hour
+        broken.append(1)                        # half an answer is no answer
+        with self.assertRaisesRegex(http.SourceError, r"^Jira .*\(500\)"):
+            jira.collect(self.jira_customer(fake), "", NOW)
+
+    def test_jira_ticket_times(self):
+        fake = self.jira_fake(mine=[issue(sprints=("closed", "active"), updated=NOW - 90)],
+                              team=[issue("SHOP-2", assignee=None, sprints=("closed",))])
+        first, second = jira.collect(self.jira_customer(fake), "", NOW)[0]
+        self.assertEqual(first, {
+            "source": "jira", "key": "SHOP-142", "thread": "SHOP-142", "kind": "ticket", "author": "Anna",
+            "mine": False, "ts": NOW - 90, "link": fake.url + "/browse/SHOP-142", "text": "Fix the basket",
+            "data": {"status": "To Do", "category": "new", "priority": "Medium", "in_sprint": True,
+                     "assignee": "me-1", "creator": "anna-1", "created": NOW - 5 * DAY}})
+        self.assertEqual((second["data"]["in_sprint"], second["data"]["assignee"]), (False, ""))
+        headers = fake.seen[0][2]
+        self.assertEqual(headers["Authorization"], "Basic bWVAZXhhbXBsZS50ZXN0Om1hZGUtdXAtdG9rZW4tMTIz")
+
+    def test_jira_comment_text_from_document_format(self):
+        body = {"type": "doc", "version": 1, "content": [
+            {"type": "paragraph", "content": [{"type": "mention", "attrs": {"id": "me-1", "text": "@Me"}},
+                                              {"type": "text", "text": " two things:"}]},
+            {"type": "bulletList", "content": [
+                {"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}]}
+                for text in ("the price", "the total")]},
+            {"type": "paragraph", "content": [{"type": "text", "text": "thanks"}, {"type": "hardBreak"},
+                                              {"type": "inlineCard", "attrs": {"url": "https://example.test/x"}}]}]}
+        mine = dict(comment("2", author="me-1"), body=None)
+        old = comment("3", ts=NOW - 20 * DAY)               # before the window: not collected
+        fake = self.jira_fake(involved=[issue()], comments={"SHOP-142": [dict(comment("1"), body=body), mine, old]})
+        _, message, own = jira.collect(self.jira_customer(fake), "", NOW)[0]
+        self.assertEqual(message, {
+            "source": "jira", "key": "SHOP-142/comment/1", "thread": "SHOP-142", "kind": "message",
+            "author": "anna-1", "mine": False, "ts": NOW - 60,
+            "link": fake.url + "/browse/SHOP-142?focusedCommentId=1",
+            "text": "@Me two things:\nthe price\nthe total\nthanks\nhttps://example.test/x", "data": {}})
+        self.assertEqual((own["mine"], own["text"]), (True, ""))
+
+    def test_jira_reads_known_tickets_that_no_query_returned(self):
+        fake = self.jira_fake(mine=[issue("SHOP-1")], single={
+            "SHOP-2": issue("SHOP-2", assignee="anna-1"), "SHOP-3": issue("SHOP-3", category="done")})
+        known = ("SHOP-1", "SHOP-2", "SHOP-3", "SHOP-4", "../../2/myself", "SHOP-5\n", "acme/web/shop!7",
+                 "/w/acme/board.md#SHOP-6")
+        records = jira.collect(self.jira_customer(fake), "", NOW, known)[0]
+        self.assertEqual({r["key"]: (r["data"]["assignee"], r["data"]["category"]) for r in records},
+                         {"SHOP-1": ("me-1", "new"), "SHOP-2": ("anna-1", "new"), "SHOP-3": ("me-1", "done")})
+        self.assertEqual([p for p in fake.paths() if "/issue/" in p],
+                         ["/rest/api/3/issue/SHOP-%d" % n for n in (2, 3, 4)])
+        fake = self.jira_fake(mine=[issue("SHOP-1/../../x")])
+        with self.assertRaises(http.SourceError):           # a key from an answer is checked too
+            jira.collect(self.jira_customer(fake), "", NOW)
+
+    def test_gitlab_follows_every_page(self):
+        broken = []
+
+        def answer(path, query):
+            page = int(query["page"])
+            if path == "/api/v4/merge_requests":
+                if "reviewer_id" in query:
+                    return 200, [merge(7)], {"X-Next-Page": ""}
+                if broken and page == 2:
+                    return 502, {}, {}
+                return 200, [merge(6 + page)], {"X-Next-Page": "2" if page == 1 else ""}
+            return 200, [{"notes": [note(100 * int(path.split("/")[-2]) + page)]}], {
+                "X-Next-Page": "2" if page == 1 else ""}
+
+        fake = Fake(self, answer)
+        records, position, meta = gitlab.collect(self.gitlab_customer(fake), "", NOW)
+        self.assertEqual(sorted(r["key"] for r in records), [
+            "acme/web/shop!7", "acme/web/shop!7/note/701", "acme/web/shop!7/note/702",
+            "acme/web/shop!8", "acme/web/shop!8/note/801", "acme/web/shop!8/note/802"])
+        self.assertEqual((float(position), meta), (NOW, {}))
+        self.assertIn("/api/v4/projects/acme%2Fweb%2Fshop/merge_requests/8/discussions", fake.paths())
+        self.assertEqual(fake.seen[0][2]["Private-Token"], TOKEN)
+        broken.append(1)
+        with self.assertRaisesRegex(http.SourceError, r"^GitLab .*\(502\)"):
+            gitlab.collect(self.gitlab_customer(fake), "", NOW)
+
+    def test_gitlab_time_ignores_my_own_notes(self):
+        discussions = [
+            {"notes": [note(1, ts=NOW - 3 * DAY), note(2, author=1, ts=NOW - 60)]},                 # I answered
+            {"notes": [note(3, ts=NOW - 2 * DAY, resolved=True)]},
+            {"notes": [note(4, ts=NOW - 30, system=True, resolvable=False, body="added 1 commit")]},
+            {"notes": [note(5, author=1, ts=NOW - 10, resolvable=False, body="ping")]}]
+        fake = self.gitlab_fake(author=[merge()], discussions=discussions)
+        records = gitlab.collect(self.gitlab_customer(fake), "", NOW)[0]
+        self.assertEqual(records[0], {
+            "source": "gitlab", "key": "acme/web/shop!7", "thread": "acme/web/shop!7", "kind": "mr", "author": "Me",
+            "mine": True, "ts": NOW - 2 * DAY, "link": fake.url + "/acme/web/shop/-/merge_requests/7",
+            "text": "Add the basket", "data": {"state": "opened", "mine": True, "reviewer_me": False,
+                                               "has_reviewer": True, "open_notes_for_me": False}})
+        # only what people wrote in unresolved discussions
+        self.assertEqual([(r["key"][-7:], r["kind"], r["mine"], r["thread"]) for r in records[1:]], [
+            ("/note/1", "message", False, "acme/web/shop!7"), ("/note/2", "message", True, "acme/web/shop!7")])
+        self.assertEqual((records[1]["text"], records[1]["ts"], records[1]["link"]), (
+            "please rename this", NOW - 3 * DAY, records[0]["link"] + "#note_1"))
+        discussions[0]["notes"].pop()           # now the last word there is not mine
+        record = gitlab.collect(self.gitlab_customer(fake), "", NOW)[0][0]
+        self.assertTrue(record["data"]["open_notes_for_me"])
+        fake = self.gitlab_fake(reviewer=[merge(author=2, reviewers=(1,))])
+        record, = gitlab.collect(self.gitlab_customer(fake), "", NOW)[0]
+        self.assertEqual((record["ts"], record["data"]["reviewer_me"], record["mine"]), (NOW - 5 * DAY, True, False))
+
+    def test_gitlab_reads_known_merge_requests_that_no_query_returned(self):
+        fake = self.gitlab_fake(author=[merge(7)], single={8: merge(8, state="merged")})
+        known = ("acme/web/shop!7", "acme/web/shop!8", "acme/web/shop!9", "acme/../shop!8", "acme/web/shop!8/x",
+                 "SHOP-1")
+        records = gitlab.collect(self.gitlab_customer(fake), "", NOW, known)[0]
+        self.assertEqual([(r["key"], r["data"]["state"]) for r in records],
+                         [("acme/web/shop!7", "opened"), ("acme/web/shop!8", "merged")])
+        self.assertEqual([p.split("%2Fshop/")[1] for p in fake.paths() if "/projects/" in p],
+                         ["merge_requests/8", "merge_requests/9", "merge_requests/7/discussions"])
+
+    def board(self, folder, text):
+        path = self.base / folder / ".agent-work" / "board.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return str(path)
+
+    def test_board_rows_of_every_ticket_table_under_the_folders(self):
+        top = self.board("work", "# Board\n\n| Ticket | Title | Jira status | State |\n|---|:--|---|---|\n"
+                         "| [SHOP-142](https://jira.example.test/browse/SHOP-142) | a \\| b | Done | merged |\n"
+                         "| - | no ticket | Done | |\n\nnotes\n\n| Item | State |\n|---|---|\n| SHOP-9 | x |\n")
+        deep = self.board("work/web", "| **Ticket** | Status |\n| --- | --- |\n| SHOP-7 follow-ups | **In review** |\n"
+                          "```\n| Ticket | Status |\n|---|---|\n| SHOP-8 | Done |\n```\n")
+        self.board("work/node_modules/x", "no table")
+        records, position, meta = boards.collect({"folders": [str(self.base / "work")]}, "", NOW)
+        self.assertEqual([(r["key"], r["data"]) for r in records], [
+            ("SHOP-142", {"status": "Done", "path": top}), ("SHOP-7", {"status": "**In review**", "path": deep})])
+        self.assertEqual((records[0]["source"], records[0]["kind"], records[0]["thread"]),
+                         ("boards", "board", top + "#SHOP-142"))
+        self.assertEqual((float(position), meta), (NOW, {}))
+        s = self.open()
+        for record in records:
+            self.assertEqual(s.put(record), "new")
+
+    def test_board_without_status_table_is_an_error_not_empty(self):
+        self.board("work", "| Ticket | Status |\n|---|---|\n| SHOP-1 | Done |\n")
+        path = self.board("work/web", "| Ticket | Title |\n|---|---|\n| SHOP-2 | x |\n")
+        customer = {"folders": [str(self.base / "work")]}
+        with self.assertRaisesRegex(http.SourceError, re.escape(path)):
+            boards.collect(customer, "", NOW)
+        Path(path).write_bytes(b"\xff\xfe broken")
+        with self.assertRaisesRegex(http.SourceError, re.escape(path)):
+            boards.collect(customer, "", NOW)
+        with self.assertRaisesRegex(http.SourceError, "gone"):      # a folder that is not there
+            boards.collect({"folders": [str(self.base / "gone")]}, "", NOW)
 
 
 class JudgeTest(CustomerTest):
