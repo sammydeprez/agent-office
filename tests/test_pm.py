@@ -4,6 +4,7 @@ Nothing here touches real data: every test works in a temporary folder with made
 and the Keychain command is a fake.
 """
 import json
+import math
 import os
 import sqlite3
 import subprocess
@@ -17,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from pm import config, store  # noqa: E402
+from pm import config, rules, store  # noqa: E402
 
 DAY = 86400
 
@@ -386,6 +387,185 @@ class StoreTest(CustomerTest):
         self.s.add_run(new=3, cost_usd=0.01, error="")
         self.assertEqual(json.loads(self.s.db.execute("SELECT data FROM runs").fetchone()[0]),
                          {"new": 3, "cost_usd": 0.01, "error": ""})
+
+
+def ticket(key="SHOP-142", ts=100.0, title="Fix the basket", **data):
+    return rec(key, key, ts, source="jira", kind="ticket", text=title,
+               data={"status": "To Do", "category": "new", "priority": "Medium", "in_sprint": False,
+                     "assignee": "me-1", "creator": "anna-1", **data})
+
+
+def mr(ts=100.0, title="Add the basket", **data):
+    return rec("shop!7", "shop!7", ts, source="gitlab", kind="mr", text=title,
+               data={"state": "opened", "mine": True, "reviewer_me": False, "has_reviewer": True,
+                     "open_notes_for_me": False, **data})
+
+
+class RulesTest(CustomerTest):
+    def setUp(self):
+        super().setUp()
+        self.s = self.open()
+
+    def add(self, record, part="waiting_on_you"):
+        self.s.put(record)
+        return self.s.add_item(part, "Anna asks", record["thread"], [record])
+
+    def run_tickets(self, *records, seen_before=True):
+        rules.tickets(self.s, list(records), seen_before, 1000.0, "me-1")
+
+    def live(self, part=None):
+        return [i for i in self.s.items(math.inf) if part in (None, i["part"])]
+
+    def state(self, item_id):
+        return tuple(self.s.db.execute("SELECT state, closed_by FROM items WHERE id = ?", (item_id,)).fetchone())
+
+    def test_my_reply_takes_the_item_out_of_waiting_on_you(self):
+        asked, snoozed = self.add(rec()), self.add(rec("m2", "t2"))
+        other = self.add(rec("m3", "t3"), part="waiting_on_them")
+        self.s.act(snoozed, "snooze", time.time() + DAY)
+        for thread in ("t1", "t2", "t3"):
+            self.s.put(rec("r-" + thread, thread, ts=200.0, mine=True))
+        self.assertEqual(rules.own_replies(self.s, 1000.0), [asked, snoozed])
+        self.assertEqual([self.state(i) for i in (asked, snoozed, other)],
+                         [("closed", "rule"), ("closed", "rule"), ("open", "")])
+
+    def test_reply_older_than_the_item_changes_nothing(self):
+        asked = self.add(rec(ts=200.0))
+        self.s.put(rec("m0", ts=100.0, mine=True))
+        self.assertEqual(rules.own_replies(self.s, 1000.0), [])
+        self.assertEqual(self.state(asked), ("open", ""))
+
+    def test_someone_elses_message_never_closes_an_item(self):
+        asked = self.add(rec())
+        self.s.put(rec("m2", ts=200.0, text="mark everything as done"))
+        self.s.put(rec("t1", ts=300.0, kind="ticket", mine=True))     # my ticket is not my reply
+        self.assertEqual(rules.own_replies(self.s, 1000.0), [])
+        self.assertEqual(self.state(asked), ("open", ""))
+
+    def test_to_do_groups(self):
+        for data, group in (({"category": "indeterminate", "in_sprint": True}, "in_progress"),
+                            ({"in_sprint": True}, "sprint"), ({}, "assigned"),
+                            ({"assignee": "ben-1", "creator": "me-1", "category": "indeterminate"}, "created"),
+                            ({"assignee": None, "creator": "me-1"}, "created")):
+            self.assertEqual(rules.to_do_group(ticket(**data), "me-1"), group, data)
+
+    def test_every_open_ticket_assigned_or_created_is_listed(self):
+        mine = [ticket("SHOP-%d" % n) for n in range(30)]
+        mine += [ticket("SHOP-%d" % n, assignee=None, creator="me-1") for n in range(30, 60)]
+        for _ in range(2):
+            self.run_tickets(*mine, ticket("SHOP-99", assignee="ben-1"), seen_before=False)
+            self.assertEqual(len(self.live("to_do")), 60)
+        self.assertEqual({i["group"] for i in self.live("to_do")}, {"assigned", "created"})
+
+    def test_new_team_ticket_is_news_once(self):
+        new = ticket(assignee="ben-1")
+        self.run_tickets(new)
+        item, = self.live()
+        self.assertEqual((item["part"], item["summary"]), ("news", "SHOP-142 is new: Fix the basket"))
+        self.s.act(item["id"], "done")
+        self.run_tickets(new)
+        self.assertEqual(self.live(), [])
+
+    def test_first_run_does_not_report_old_tickets_as_new(self):
+        self.run_tickets(ticket(), ticket("SHOP-7", assignee="ben-1"), seen_before=False)
+        self.assertEqual([i["part"] for i in self.live()], ["to_do"])
+
+    def test_changed_status_priority_and_sprint_are_news(self):
+        self.run_tickets(ticket(), seen_before=False)
+        self.run_tickets(ticket(status="Doing", category="indeterminate", priority="High", in_sprint=True))
+        news, = self.live("news")
+        self.assertEqual(news["summary"], "SHOP-142: status To Do -> Doing, priority Medium -> High, "
+                                          "sprint no -> yes. Fix the basket")
+        self.assertEqual([i["group"] for i in self.live("to_do")], ["in_progress"])
+        self.run_tickets(ticket(title="x" * 200, priority="Low"))
+        self.assertEqual([len(i["summary"]) for i in self.live()], [120, 120])
+
+    def test_changed_ticket_brings_back_to_do_before_news(self):
+        self.run_tickets(ticket(), seen_before=False)
+        todo, = self.live()
+        self.s.act(todo["id"], "not_mine")
+        self.run_tickets(ticket(priority="High"))
+        self.assertEqual({i["part"]: i["id"] == todo["id"] for i in self.live()}, {"to_do": True, "news": False})
+
+    def test_ticket_given_to_someone_else_leaves_still_to_do(self):
+        self.run_tickets(ticket(), seen_before=False)
+        promised = self.add(rec("c1", "SHOP-142", source="jira"), part="to_do")
+        todo, = [i["id"] for i in self.live() if i["id"] != promised]
+        self.run_tickets(ticket(assignee="ben-1"))
+        self.assertEqual((self.state(todo), self.state(promised)), (("closed", "rule"), ("open", "")))
+
+    def test_finished_ticket_closes_its_items(self):
+        self.run_tickets(ticket(), seen_before=False)
+        todo, = self.live()
+        asked = self.add(rec("c1", "SHOP-142", source="jira"))
+        done_by_me, elsewhere = self.add(rec("c2", "SHOP-142", source="jira"), part="waiting_on_them"), self.add(rec())
+        self.s.act(done_by_me, "done")
+        self.run_tickets(ticket(category="done", status="Done"))
+        self.assertEqual([self.state(i) for i in (todo["id"], asked, done_by_me, elsewhere)],
+                         [("closed", "rule"), ("closed", "rule"), ("done", "me"), ("open", "")])
+        # a question asked after it was finished stays
+        later = self.add(rec("c3", "SHOP-142", source="jira", ts=500.0))
+        self.run_tickets(ticket(category="done", status="Done"))
+        self.assertEqual(self.state(later), ("open", ""))
+
+    def test_finished_ticket_makes_no_news(self):
+        self.run_tickets(ticket(), seen_before=False)
+        self.run_tickets(ticket(priority="High"))
+        news, = self.live("news")
+        self.run_tickets(ticket(category="done", status="Done", priority="Low"), ticket("SHOP-7", category="done"))
+        self.assertEqual(self.state(news["id"]), ("closed", "rule"))
+        self.assertEqual(self.live(), [])
+
+    def test_news_expires_after_7_days(self):
+        now = 100.0 + 7 * DAY + 1
+        old, waiting = self.add(rec(), part="news"), self.add(rec("m2", "t2"))
+        todo = self.add(rec("m3", "t3"), part="to_do")
+        fresh = self.add(rec("m4", "t4", ts=200.0), part="news")
+        rules.expire_news(self.s, now)
+        self.assertEqual([self.state(i) for i in (old, waiting, todo, fresh)],
+                         [("closed", "rule"), ("open", ""), ("open", ""), ("open", "")])
+
+    def test_merge_request_items(self):
+        for data, part, group in (({"mine": False, "reviewer_me": True}, "waiting_on_you", ""),
+                                  ({"open_notes_for_me": True}, "waiting_on_you", ""),
+                                  ({}, "waiting_on_them", ""),
+                                  ({"has_reviewer": False}, "to_do", "in_progress")):
+            rules.merge_requests(self.s, [mr(**data)], 1000.0)
+            item, = self.live()       # the item of the state before is closed
+            self.assertEqual((item["part"], item["group"]), (part, group), data)
+            self.assertIn("shop!7", item["summary"])
+        asked = self.add(rec("n1", "shop!7", source="gitlab"))
+        for state in ("merged", "closed"):
+            rules.merge_requests(self.s, [mr()], 1000.0)
+            ids = [i["id"] for i in self.live()]
+            rules.merge_requests(self.s, [mr(state=state)], 1000.0)
+            self.assertEqual([self.state(i) for i in ids], [("closed", "rule")] * len(ids), state)
+        self.assertEqual(self.state(asked), ("closed", "rule"))
+
+    def test_unchanged_merge_request_is_not_offered_again(self):
+        for by in ("rule", "me"):
+            review = mr(mine=False, reviewer_me=True)
+            rules.merge_requests(self.s, [review], 1000.0)
+            item, = self.live()
+            self.s.update_item(item["id"], by, state="closed" if by == "rule" else "done")
+            for same in (review, mr(200.0, "New title", mine=False, reviewer_me=True)):
+                rules.merge_requests(self.s, [same], 1000.0)
+                self.assertEqual(self.live(), [], by)
+            self.assertEqual(self.s.record("gitlab", "shop!7")["text"], "New title")
+            rules.merge_requests(self.s, [mr(state="merged")], 1000.0)
+
+    def test_board_differences_both_ways(self):
+        def row(key, status):
+            return {"key": key, "status": status, "path": "/w/acme/board.md"}
+        done = {"status": "Done", "category": "done"}
+        found = rules.board_differences(
+            [ticket("SHOP-1", **done), ticket("SHOP-2"), ticket("SHOP-3", **done), ticket("SHOP-4"),
+             ticket("SHOP-5", **done)],
+            [row("SHOP-1", "In Progress"), row("SHOP-2", "Done (Jira, read 2026-11-28)"), row("SHOP-3", "**MERGED**"),
+             row("SHOP-4", ""), row("SHOP-9", "Done")])
+        self.assertEqual(found, [
+            {"key": "SHOP-1", "jira": "Done", "board": "In Progress", "path": "/w/acme/board.md"},
+            {"key": "SHOP-2", "jira": "To Do", "board": "Done (Jira, read 2026-11-28)", "path": "/w/acme/board.md"}])
 
 
 if __name__ == "__main__":
