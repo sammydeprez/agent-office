@@ -7,10 +7,12 @@ message.
 """
 import json
 import math
+import os
 import re
 import subprocess
 import tempfile
 import time
+import unicodedata
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
@@ -19,14 +21,19 @@ from pm.store import PARTS
 
 CALLS = 4               # at the same time
 CALL = 60000            # characters of JSON in one call
+MESSAGES = 40           # new messages in one call: each one needs its own answer, which costs time and money
+CAP = 0.02              # USD, the least a call gets: one that hits its cap costs money and gives no answer
 MESSAGE, EARLIER = 20000, 500       # characters of a new message and of an earlier one
 TIMEOUT = 180
-URL = re.compile(r"://|www\.|mailto:", re.I)
+# what a chat program or a reader could take for a link, in one word. Rather too much than too little.
+LINK = re.compile(r"\w:[/\\]|[/\\]{2}|www\.|mailto:|[\w.+-]@\w|\d+(\.\d+){3}|[\w-]\.[^\W\d][\w-]+\.?(:\d|[/?#])", re.I)
+DOMAIN = re.compile(r"[\w-]\.[^\W\d][\w-]+")         # also matches a file name
 
 PROMPT = """You are the project manager of one user. You keep his list of follow-ups.
 
 You get one thread as JSON. "new" holds the messages to judge, oldest first. "earlier" holds older \
-messages and "items" what is already on his list about this thread: both are context only.
+messages, "later" what was written after them, and "items" what is already on his list about this \
+thread: those three are context only.
 The user wrote the messages with "mine": true. "me" holds his ids per source, so that you see when \
 someone mentions him. All other messages were written by other people.
 
@@ -49,7 +56,8 @@ nothing for the others. A question that the user has answered since is nothing.
 "summary": one line in English of at most 120 characters that says who wants what. No links. Leave it \
 out for nothing.
 "item": when the message is about one of "items" that has an "id", that id. The item then \
-gets your part and summary, so they have to cover what is still open in it.
+gets your part and summary, so they have to cover what is still open in it. Leave "item" out for news, \
+and for waiting_on_you when the item is to_do or waiting_on_them: the message then gets its own item.
 """
 DRAFT = """"draft": only for waiting_on_you, a short reply the user could send, in the language of the message. \
 Promise nothing in his name, and leave a gap in [square brackets] for every fact you do not have. No links.
@@ -66,7 +74,9 @@ class JudgeError(Exception):
 
 
 def dump(value):
-    return json.dumps(value, ensure_ascii=False)
+    """JSON without a single @: Claude Code replaces @path in a prompt by the content of that file, also
+    without tools. It can only be in a text here, where this escape means the same."""
+    return json.dumps(value, ensure_ascii=False).replace("@", "\\u0040")
 
 
 def _schema(drafts):
@@ -81,7 +91,7 @@ def _schema(drafts):
 
 def ask_claude(customer, payload, budget) -> tuple:
     """One call: (answer, cost). The messages go in on standard input, because other programs on this
-    computer can see the arguments of a command."""
+    computer can see the arguments of a command. See `dump` about files; the variable is a second lock."""
     drafts = customer["level"] == "draft"
     command = ["claude", "-p", "--model", customer["model"], "--tools", "", "--strict-mcp-config",
                "--setting-sources", "", "--no-session-persistence", "--max-budget-usd", "%.6f" % budget,
@@ -90,8 +100,9 @@ def ask_claude(customer, payload, budget) -> tuple:
     done, wrong, cost = None, "", budget
     with tempfile.TemporaryDirectory() as empty:
         try:
-            done = subprocess.run(command, cwd=empty, input=dump(payload), capture_output=True, encoding="utf-8",
-                                  errors="replace", timeout=TIMEOUT)
+            done = subprocess.run(command, cwd=empty, env={**os.environ, "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"},
+                                  input=dump(payload), capture_output=True, encoding="utf-8", errors="replace",
+                                  timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
             wrong = "Claude did not answer within %d seconds" % TIMEOUT
         except OSError:
@@ -126,9 +137,8 @@ def judge(customer, store, now, ask=ask_claude) -> dict:
             while waiting and len(running) < CALLS:
                 # a running call may still use all it was given
                 free = customer["budget_usd"] - result["cost_usd"] - sum(r[0] for r in running.values())
-                # at least what the dearest call cost: one that hits its cap costs money and gives no answer
-                cap = max(free / min(CALLS - len(running), len(waiting)), dearest)
-                if cap > free or cap < 0.000001:
+                cap = max(free / min(CALLS - len(running), len(waiting)), dearest, CAP)
+                if cap > free:
                     break
                 cap = math.floor(cap * 1e6) / 1e6
                 rest = waiting.popleft()
@@ -140,13 +150,15 @@ def judge(customer, store, now, ask=ask_claude) -> dict:
                 cap, part, rest = running.pop(call)
                 answers, cost, wrong = _outcome(call, cap)
                 result["cost_usd"] = round(result["cost_usd"] + cost, 6)
+                dearest = max(dearest, cost)
                 if wrong:
                     result["error"] = wrong
                     continue
-                dearest = max(dearest, cost)
                 result["judged"] += _apply(customer, store, now, part, answers)
                 if rest:                # the next part of a long thread, now that this one is on the list
                     waiting.appendleft(rest)
+    if waiting and customer["budget_usd"] < CAP:
+        result["error"] = "budget_usd is less than the %.2f that one call needs" % CAP
     result["left"] = len(store.unjudged())
     return result
 
@@ -188,26 +200,37 @@ def _apply(customer, store, now, part, answers):
 def _list(customer, store, now, record, answer):
     """Add or update the item of one message. False when the answer cannot be used."""
     part, summary, draft = answer.get("part"), answer.get("summary"), answer.get("draft")
-    summary = clip(_without_links(summary, "")) if isinstance(summary, str) else ""
+    summary = clip(_clean(summary, LINK)) if isinstance(summary, str) else ""
     if part not in PARTS or not summary:
         return False
-    if customer["level"] != "draft" or not isinstance(draft, str):
+    if customer["level"] != "draft" or part != "waiting_on_you" or not isinstance(draft, str):
         draft = ""
-    fields = {"part": part, "summary": summary, "draft": _without_links(draft, "[link]").strip()}
-    # read again: he may have closed or snoozed it during the call. News goes away by itself after some
-    # days, so moving something else there would close it.
+    fields = {"part": part, "summary": summary, "draft": _clean(draft, LINK, DOMAIN).strip()}
+    # read again: he may have closed or snoozed it during the call
     wanted = answer.get("item")
     allowed = [i["id"] for i in _items(store, record["thread"], now)
-               if i["made_by"] == "pm" and (part != "news" or i["part"] == "news")]
-    if type(wanted) is not int or wanted not in allowed \
-            or not store.update_item(wanted, "pm", records=[record], **fields):
-        store.add_item(part, summary, record["thread"], [record], draft=fields["draft"])
+               if i["made_by"] == "pm" and _may_become(i["part"], part)]
+    if type(wanted) is int and wanted in allowed and store.update_item(wanted, "pm", records=[record], **fields):
+        return True
+    made = store.add_item(part, summary, record["thread"], [record], draft=fields["draft"])
+    if made not in [i["id"] for i in _items(store, record["thread"], now)]:
+        # an edited message in a snoozed item: show it. When he closed the item, the store refuses this.
+        store.update_item(made, "pm", state="open")
     return True
 
 
-def _without_links(text, instead):
-    text = text.encode("utf-8", "replace").decode("utf-8")      # half a character cannot be stored
-    return re.sub(r"\S+", lambda word: instead if URL.search(word.group()) else word.group(), text)
+def _may_become(old, new):
+    """Some parts are closed by a rule: news after some days, waiting_on_you after any reply of the user.
+    Moving a promise there would lose it."""
+    return old == new or new in ("to_do", "waiting_on_them") or (old, new) == ("news", "waiting_on_you")
+
+
+def _clean(text, *links):
+    """Without links, and without characters that cannot be stored or that hide what a text says."""
+    text = text.encode("utf-8", "replace").decode("utf-8")
+    text = "".join(c for c in text if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf"))
+    text = re.sub(r"(\w:[/\\]+)\s+", r"\1", text)           # "https:// x" is one link
+    return re.sub(r"\S+", lambda word: "[link]" if any(x.search(word.group()) for x in links) else word.group(), text)
 
 
 def _items(store, thread, now):
@@ -225,30 +248,37 @@ def _threads(store):
 
 def _part(customer, store, new, now):
     """(payload, [(name, record)]) for one call: these messages of one thread, or as many as fit."""
-    count = len(new)
+    count, shorter = min(len(new), MESSAGES), 1
     while True:
         part = [("r%d" % n, r) for n, r in enumerate(new[:count], 1)]
-        payload = {"me": customer["me"], **_context(store, new[:count], now),
-                   "new": [{"record": name, **_message(r, MESSAGE)} for name, r in part]}
-        if count == 1 or len(dump(payload)) <= CALL:
+        payload = {"me": customer["me"], **_context(store, new, count, now, EARLIER // shorter),
+                   "new": [{"record": name, **_message(r, MESSAGE // shorter)} for name, r in part]}
+        if len(dump(payload)) <= CALL or shorter > 100:
             return payload, part
-        count = (count + 1) // 2
+        if count > 1:
+            count = (count + 1) // 2
+        else:                   # one message, but full of characters that take more room in JSON
+            shorter *= 2
 
 
-def _context(store, new, now):
-    """What goes along with these messages of one thread."""
-    thread, keys = new[0]["thread"], {(r["source"], r["key"]) for r in new}
-    earlier = [r for r in store.records(thread=thread) if r["kind"] == "message" and r["text"]
-               and r["ts"] <= new[-1]["ts"] and (r["source"], r["key"]) not in keys]
+def _context(store, new, count, now, most):
+    """What goes along with the first `count` of these messages of one thread. The others are judged later
+    and stay out, so what is newer than those is judged already."""
+    thread, last, keys = new[0]["thread"], new[count - 1]["ts"], {(r["source"], r["key"]) for r in new}
+    known = [r for r in store.records(thread=thread) if r["kind"] == "message" and r["text"]
+             and (r["source"], r["key"]) not in keys]
     items = []
     for i in _items(store, thread, now)[-20:]:
         # the rules keep their own items, so those go along without an id
         items.append({**({"id": i["id"]} if i["made_by"] == "pm" else {}), "part": i["part"], "summary": i["summary"]})
-    return {"source": new[0]["source"], "items": items, "earlier": [_message(r, EARLIER) for r in earlier[-10:]]}
+    return {"source": new[0]["source"], "items": items,
+            "earlier": [_message(r, most) for r in [r for r in known if r["ts"] <= last][-10:]],
+            "later": [_message(r, most) for r in [r for r in known if r["ts"] > last][:10]]}
 
 
 def _message(r, most):
     text = re.sub(r"[\x00-\x08\x0b-\x1f]", " ", r["text"])      # these take six characters each in JSON
+    if len(text) > most:        # the question can be at the end
+        text = text[:most // 2] + " [cut off] " + text[-(most // 2):]
     return {"author": (r["author"] or "")[:100], "mine": r["mine"],
-            "time": time.strftime("%Y-%m-%d %H:%M", time.localtime(r["ts"])),
-            "text": text if len(text) <= most else text[:most] + " [cut off]"}
+            "time": time.strftime("%Y-%m-%d %H:%M", time.localtime(r["ts"])), "text": text}

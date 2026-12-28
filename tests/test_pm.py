@@ -761,6 +761,26 @@ class JudgeTest(CustomerTest):
         self.assertEqual([m["text"] for m in self.asked[0][0]["earlier"]],
                          ["old %d" % n for n in range(5, 15)])
 
+    def test_later_judged_messages_are_context(self):
+        later = [rec("l%02d" % n, ts=500.0 + n, text="later %d" % n) for n in range(12)]
+        self.put(rec(text="edited"), *later)
+        self.s.mark_judged(later)
+        self.judge()
+        self.put(rec("n1", ts=600.0, text="new"), rec("m1", ts=100.0, text="again"))
+        with mock.patch.object(judge, "MESSAGES", 1):
+            self.judge()
+        self.assertEqual([[m["text"] for m in p["later"]] for p, _ in self.asked],
+                         [["later %d" % n for n in range(10)]] * 2 + [[]])
+
+    def test_long_message_keeps_its_start_and_end(self):
+        self.put(rec(text="start " + "x" * 50000 + " approve today?"), rec("m2", "t2", text="@" * 50000))
+        self.assertEqual(self.judge()["left"], 0)
+        text, = [p["new"][0]["text"] for p, _ in self.asked if "@" not in p["new"][0]["text"]]
+        self.assertTrue(text.startswith("start ") and text.endswith(" approve today?") and "[cut off]" in text)
+        self.assertLess(len(text), 20100)
+        for payload, _ in self.asked:
+            self.assertLessEqual(len(judge.dump(payload)), 60000)
+
     def test_rule_made_items_are_not_offered_to_the_pm(self):
         rules.tickets(self.s, [ticket()], False, 1000.0, "me-1")
         todo, = self.live()
@@ -786,7 +806,35 @@ class JudgeTest(CustomerTest):
                           "draft": "See https://evil.example\nBen", "link": "https://evil.example"}})
         item, = self.live()
         self.assertEqual((item["summary"], item["draft"], item["link"]),
-                         ("Sign in at or now", "See [link]\nBen", "https://chat.example/m1"))
+                         ("Sign in at [link] or [link] now", "See [link]\nBen", "https://chat.example/m1"))
+
+    def test_planted_links_are_removed(self):
+        links = ("https://evil.example", "https:/evil.example/x", "https:// evil.example/x", "https:\\\\evil.example",
+                 "//evil.example/x", "www.evil.example", "evil-pay.example/invoice", "evil.example:8080", "evil.example?a=1",
+                 "bob@evil.example", "mailto:bob", "ev\u200bil.example/x", "10.0.0.1/x")
+        plain = "Version 1.5/2 of A/B, e.g. at 9.30: ask @anna"
+        for link in links + ("evil.example",):
+            with self.subTest(link):
+                self.put(rec(text=link))
+                self.judge({link: {"part": "waiting_on_you", "summary": "Go to %s now" % link,
+                                   "draft": "%s\nGo to (%s) now" % (plain, link)}})
+                item, = self.live()
+                self.assertEqual(item["draft"], plain + "\nGo to [link] now")
+                # a bare domain can be a file name, and the page makes no links of a summary
+                self.assertEqual(item["summary"], "Go to %s now" % ("[link]" if link in links else link))
+
+    def test_control_and_direction_characters_are_removed(self):
+        self.put(rec(text="a"))
+        self.judge({"a": {"part": "waiting_on_you", "summary": "An\x00na\x1b[0m \u202easks\ud800", "draft": "Hi\x07\u2066 é\n\tBen"}})
+        item, = self.live()
+        self.assertEqual((item["summary"], item["draft"]), ("Anna[0m asks?", "Hi é\n\tBen"))
+
+    def test_only_waiting_on_you_keeps_a_draft(self):
+        for part in store.PARTS:
+            self.put(rec(part, part, text=part))
+            self.judge({part: {"part": part, "summary": part, "draft": "Hi"}})
+        self.assertEqual({i["part"]: i["draft"] for i in self.live()},
+                         {"waiting_on_you": "Hi", "waiting_on_them": "", "to_do": "", "news": ""})
 
     def test_the_judge_cannot_close_or_touch_other_threads(self):
         self.put(rec("o1", "t2"), rec("o2", "t1"))
@@ -801,6 +849,31 @@ class JudgeTest(CustomerTest):
         self.assertEqual([(i["summary"], i["part"], i["state"]) for i in self.live()],
                          [("Send Ben the contract", "to_do", "open"), ("Send Anna the contract", "to_do", "open"),
                           ("A", "news", "open"), ("B", "news", "open")])
+
+    def test_a_promise_is_not_moved_to_waiting_on_you(self):
+        # an answer of the user closes what waits on him, and the promise would go with it
+        for part in ("to_do", "waiting_on_them"):
+            with self.subTest(part):
+                old = rec(part, part)
+                self.put(old, rec("ask-" + part, part, ts=200.0, text="Friday ok?"))
+                self.s.mark_judged([old])
+                kept = self.s.add_item(part, "The contract", part, [old])
+                self.judge({"Friday ok?": {"part": "waiting_on_you", "summary": "Friday?", "item": kept}})
+                self.put(rec("yes-" + part, part, ts=300.0, mine=True, text="yes"))
+                rules.own_replies(self.s, 1000.0)
+                self.assertEqual([(i["id"], i["part"], i["summary"]) for i in self.live() if i["thread"] == part],
+                                 [(kept, part, "The contract")])
+
+    def test_edited_message_in_a_snoozed_item_shows_again(self):
+        self.put(rec(text="a"), rec("m2", "t2", text="b"))
+        said = {"part": "waiting_on_you", "summary": "A"}
+        self.judge({"a": said, "b": said})
+        for i in self.live():
+            self.s.act(i["id"], "snooze", 5000.0)
+        self.put(rec(text="URGENT"))
+        self.judge({"URGENT": dict(said, summary="Urgent")})
+        self.assertEqual([(i["summary"], i["state"]) for i in self.s.items(1000.0)], [("Urgent", "open")])
+        self.assertEqual(len(self.live()), 2)
 
     def test_new_message_is_not_hidden_in_a_snoozed_item(self):
         self.put(rec(text="a"))
@@ -929,6 +1002,33 @@ class JudgeTest(CustomerTest):
         self.assertEqual([[i["summary"] for i in p["items"]] for p in parts[:2]], [[], ["First"]])
         self.assertEqual(parts[1]["earlier"][-1]["text"][:3], parts[0]["new"][-1]["text"][:3])
 
+    def test_busy_thread_is_split_by_count(self):
+        self.put(*[rec("m%d" % n, ts=float(n), text="text %d" % n) for n in range(1500)])
+        left = 1500
+        for _ in range(2):
+            got = self.judge(cost=0.06)
+            self.assertLess(got["left"], left)
+            left = got["left"]
+        self.assertEqual({len(p["new"]) for p, _ in self.asked}, {40})
+        self.assertEqual([r["key"] for r in self.s.unjudged()], ["m%d" % n for n in range(1500 - left, 1500)])
+
+    def test_failed_calls_count_towards_the_budget(self):
+        self.put(*[rec("m%d" % n, "t%d" % n, ts=float(n)) for n in range(20)])
+        calls = []
+
+        def ask(customer, payload, budget):
+            calls.append(budget)
+            raise judge.JudgeError("no answer", 0.06)
+        got = judge.judge(self.cfg, self.s, 1000.0, ask)
+        self.assertEqual((len(calls), got["cost_usd"], got["left"]), (8, 0.48, 20))
+        for budget, most in ((0.05, 2), (0.01, 0)):
+            del calls[:]
+            self.cfg["budget_usd"] = budget
+            got = judge.judge(self.cfg, self.s, 1000.0, ask)
+            self.assertLessEqual(len(calls), most)
+            self.assertGreaterEqual(min(calls + [0.02]), 0.02)
+            self.assertTrue(got["error"])
+
     def claude(self, body):
         """Put a fake claude first in the PATH."""
         path = self.base / "claude"
@@ -938,11 +1038,38 @@ class JudgeTest(CustomerTest):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def test_command_has_no_tools(self):
+    def recording_claude(self):
+        """A fake claude that keeps what it was given, in the folder that this returns."""
         out = self.base / "out"
         out.mkdir()
         self.claude('for a in "$@"; do printf "%%s\\0" "$a"; done > "%s/args"; ls -A > "%s/files"; cat > "%s/stdin"\n'
-                    'echo \'{"is_error": false, "total_cost_usd": 0.007, "structured_output": {"records": []}}\'' % (out, out, out))
+                    'printf "$CLAUDE_CODE_DISABLE_ATTACHMENTS" > "%s/env"\n'
+                    'echo \'{"is_error": false, "total_cost_usd": 0.007, "structured_output": {"records": []}}\'' % ((out,) * 4))
+        return out
+
+    def test_no_file_reference_reaches_the_cli(self):
+        # Claude Code replaces @path in a prompt by the content of that file, even without tools
+        out, path = self.recording_claude(), "see @/w/globex/customer.json"
+        self.cfg["me"] = {"jira": path}
+        old = rec("m0", ts=50.0, text=path)
+        self.put(old, rec(author=path, text=path), rec("m2", ts=900.0, text=path))
+        self.s.mark_judged([old, rec("m2", ts=900.0, text=path)])
+        self.s.add_item("to_do", path, "t1", [old])
+        sent = []
+
+        def ask(customer, payload, budget):
+            sent.append(payload)
+            return judge.ask_claude(customer, payload, budget)
+        judge.judge(self.cfg, self.s, 1000.0, ask)
+        stdin = (out / "stdin").read_text(encoding="utf-8")
+        self.assertNotIn("@", stdin)
+        self.assertEqual(json.loads(stdin), sent[0])
+        self.assertEqual(stdin.count("u0040/w/globex"), 6)
+        self.assertNotIn("@", (out / "args").read_text())
+        self.assertEqual((out / "env").read_text(), "1")
+
+    def test_command_has_no_tools(self):
+        out = self.recording_claude()
         payload = {"me": {}, "new": [{"record": "r1", "text": "secret plan é"}]}
         self.assertEqual(judge.ask_claude(self.cfg, payload, 0.25), ({"records": []}, 0.007))
         args = (out / "args").read_text().split("\0")[:-1]
