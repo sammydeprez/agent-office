@@ -625,9 +625,35 @@ class RulesTest(CustomerTest):
         self.s.put(rec("r2", ts=time.time() + 60, mine=True))
         self.assertEqual(rules.own_replies(self.s, now), [asked])
 
-    def test_question_answered_before_the_run_that_raises_it_closes(self):
-        self.s.put(rec("r1", ts=200.0, mine=True))
+    def test_reply_the_pm_had_read_does_not_close_the_question(self):
+        reply, now = rec("r1", ts=200.0, mine=True), time.time()
+        self.s.put(rec())
+        self.s.put(reply)
+        self.s.mark_read([rec(), reply])
         asked = self.add(rec())
+        self.assertEqual(rules.own_replies(self.s, now), [])
+        # its record changes later, and the PM reads it once more: still no new answer
+        for change in ({"text": "lunch at one?"}, {"text": "lunch at one?", "kind": "reply"}):
+            self.s.put({**reply, **change})
+            self.assertEqual(rules.own_replies(self.s, now), [], change)
+            self.s.mark_read([reply])
+            self.assertEqual(rules.own_replies(self.s, now), [], change)
+        # a reply it reads after it listed the question is one
+        self.s.put(rec("r2", ts=300.0, mine=True))
+        self.s.mark_read([rec("r2")])
+        self.assertEqual(rules.own_replies(self.s, now), [asked])
+
+    def test_reply_read_before_the_item_was_updated_closes_nothing(self):
+        asked, news = self.add(rec()), self.add(rec("m2", "t2"), part="news")
+        for thread in ("t1", "t2"):
+            self.s.put(rec("r-" + thread, thread, ts=300.0, mine=True))
+            self.s.mark_read([rec("r-" + thread)])
+        for item, key, thread in ((asked, "m3", "t1"), (news, "m4", "t2")):     # found late: older than my reply
+            self.s.put(rec(key, thread, ts=200.0))
+            self.s.update_item(item, "pm", records=[rec(key)], part="waiting_on_you")
+        self.assertEqual(rules.own_replies(self.s, time.time()), [])
+        self.s.act(asked, "snooze", time.time() + DAY)
+        self.s.put(rec("r3", ts=400.0, mine=True))
         self.assertEqual(rules.own_replies(self.s, time.time()), [asked])
 
     def test_second_open_discussion_keeps_the_merge_request(self):
@@ -1005,9 +1031,11 @@ class SourceTest(CustomerTest):
         self.assertEqual([i["part"] for i in self.live(s)], ["waiting_on_them"])
 
     def run_gitlab(self, s, fake):
-        """One run without the PM. Returns the records by the number of the note, the merge request as 0."""
+        """One run in which the PM reads the notes and lists nothing. Returns the records by the number of the
+        note, the merge request as 0."""
         records = gitlab.collect(self.gitlab_customer(fake), "", NOW, self.known(s))[0]
         self.run_rules(s, records)
+        s.mark_read([r for r in records if r["kind"] == "message"])
         return {int(r["key"].partition("/note/")[2] or 0): r for r in records}
 
     def ask_item(self, s, *records):
@@ -2916,6 +2944,101 @@ class RunTest(CustomerTest):
         self.assertEqual((result["waiting"], result["judged"], len(self.asked)), (0, 0, 1))
         self.assertEqual(self.seen["jira"], (str(self.now), ["SHOP-142"]))
         self.assertEqual(self.seen["gitlab"][1], ["shop!7"])
+
+    # one thread in each source, and what all its messages have
+    THREADS = (("slack", "D1", {}), ("jira", "SHOP-142", {}), ("gitlab", "shop!7", {"data": {"discussion": "d0"}}))
+
+    def talk(self, source, thread, more, **settings):
+        """A new customer with this source only. Returns a function that adds a message to what it collects."""
+        self.cid = "c%d" % len(list(self.base.iterdir()))
+        self.customer(self.cid, me={source: 1}, sources={source: {}}, **settings)
+        self.found = {source: []}
+
+        def say(key, ts, text, **own):
+            self.found[source].append(rec(key, thread, self.now + ts, source=source, text=text, **{**more, **own}))
+        return say
+
+    def questions(self, customer, payload, budget):
+        """A PM that lists every question of someone else."""
+        self.asked.append([m["text"] for m in payload["new"]])
+        return {"records": [{"record": m["record"], "summary": m["text"],
+                             "part": "waiting_on_you" if "?" in m["text"] and not m["mine"] else "nothing"}
+                            for m in payload["new"]]}, 0.01
+
+    def open_after(self, days):
+        """What is on the list after the run of that day, and how many wait on me by its result."""
+        result = self.run_once(days * DAY, self.cid, ask=self.questions)
+        self.assertEqual((result["error"], result["failed"]), ("", []))
+        listed = [i["summary"] for i in self.store(self.cid).items(math.inf) if i["state"] != "closed"]
+        self.assertEqual(result["waiting"], len(listed))
+        return listed
+
+    def test_message_the_pm_had_read_closes_nothing(self):
+        for source, thread, more in self.THREADS:
+            with self.subTest(source):
+                say = self.talk(source, thread, more)
+                say("m1", -7200, "Can you approve the budget?")
+                say("m2", -3600, "lunch at 12?", mine=True)
+                for day in range(3):
+                    self.assertEqual(self.open_after(day), ["Can you approve the budget?"], day)
+                self.found[source][1]["text"] = "lunch at one?"         # edited, which is no answer either
+                for day in (3, 4):
+                    self.assertEqual(self.open_after(day), ["Can you approve the budget?"], day)
+
+    def test_reply_the_pm_forgot_to_judge_closes_nothing(self):
+        say = self.talk(*self.THREADS[0])
+        say("m1", -7200, "Can you approve the budget?")
+        say("m2", -3600, "lunch at 12?", mine=True)
+
+        def forgets(customer, payload, budget):
+            answer, cost = self.questions(customer, payload, budget)
+            return {"records": [a for a, m in zip(answer["records"], payload["new"]) if not m["mine"]]}, cost
+        self.assertEqual(self.run_once(cid=self.cid, ask=forgets)["left"], 1)
+        for day in (1, 2):
+            self.assertEqual(self.open_after(day), ["Can you approve the budget?"], day)
+
+    def test_reply_not_judged_yet_still_closes(self):
+        for source, thread, more in self.THREADS:
+            for budget in (0.02, 0.5):          # it ran out after the first call, or that call was full
+                with self.subTest(source, budget=budget):
+                    say = self.talk(source, thread, more, budget_usd=budget)
+                    say("m1", -7200, "Can you approve the budget?")
+                    say("m2", -3600, "Approved", mine=True)
+                    del self.asked[:]
+                    with mock.patch.object(judge, "MESSAGES", 1):
+                        self.assertEqual(self.open_after(0), ["Can you approve the budget?"])
+                        self.assertEqual(len(self.asked), 1 if budget == 0.02 else 2)
+                        for day in (1, 2):
+                            self.assertEqual(self.open_after(day), [], day)
+
+    def test_threaded_answer_closes_whichever_thread_was_judged_first(self):
+        """The call about a chat does not hold the threads under it, so the PM had not read that answer."""
+        for more_in_chat in (False, True):          # the thread with the newest message is judged first
+            with self.subTest(more_in_chat=more_in_chat), mock.patch.object(judge, "CALLS", 1):
+                say = self.talk(*self.THREADS[0])
+                say("D1:1", -7200, "lunch?")
+                self.found["slack"].append(rec("D1:2", "D1:1", self.now - 3600, text="yes", mine=True))
+                if more_in_chat:
+                    say("D1:3", -60, "see you there")
+                del self.asked[:]
+                self.assertEqual(self.open_after(0), ["lunch?"])
+                self.assertEqual(self.asked[0] == ["yes"], not more_in_chat)
+                self.assertEqual(self.open_after(1), [])
+
+    def test_new_reply_closes_the_next_day(self):
+        for source, thread, more in self.THREADS:
+            with self.subTest(source):
+                say = self.talk(source, thread, more)
+                say("m1", -7200, "Can you approve the budget?")
+                say("m2", -3600, "good question, will look", mine=True)
+                self.assertEqual(self.open_after(0), ["Can you approve the budget?"])
+                say("m3", DAY - 60, "Approved", mine=True)
+                self.assertEqual(self.open_after(1), [])
+                self.found[source][0]["text"] = "Can you approve the new budget?"       # asked again
+                for day in (2, 3):
+                    self.assertEqual(self.open_after(day), ["Can you approve the new budget?"], day)
+                say("m4", 4 * DAY - 60, "That too", mine=True)
+                self.assertEqual(self.open_after(4), [])
 
     def test_only_a_later_run_calls_a_ticket_new(self):
         self.found["jira"] = [ticket(created=self.now)]

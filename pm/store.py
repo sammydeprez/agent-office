@@ -1,6 +1,7 @@
 """One customer's private SQLite file: what was collected, and the list made from it.
 
-Times are seconds since 1970, as in time.time(), also `until` of a snoozed item.
+Times are seconds since 1970, as in time.time(), also `until` of a snoozed item. `read_in` and `listed_in`
+are no times: they count the calls to the PM, see `mark_read`.
 """
 import hashlib
 import json
@@ -23,13 +24,13 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS records (
     id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL,
     author TEXT, mine INTEGER NOT NULL, ts REAL NOT NULL, link TEXT, text TEXT NOT NULL, data TEXT NOT NULL,
-    hash TEXT NOT NULL, changed_at REAL NOT NULL, judged_at REAL, UNIQUE (source, key));
+    hash TEXT NOT NULL, changed_at REAL NOT NULL, judged_at REAL, read_in INTEGER, UNIQUE (source, key));
 CREATE INDEX IF NOT EXISTS records_thread ON records (thread);
 CREATE TABLE IF NOT EXISTS items (
     id INTEGER PRIMARY KEY, part TEXT NOT NULL, "group" TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL,
     draft TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'open', until REAL,
     closed_by TEXT NOT NULL DEFAULT '', closed_at REAL, thread TEXT NOT NULL,
-    made_by TEXT NOT NULL, opened_at REAL NOT NULL, reopened_at REAL);
+    made_by TEXT NOT NULL, opened_at REAL NOT NULL, reopened_at REAL, listed_in INTEGER);
 CREATE INDEX IF NOT EXISTS items_thread ON items (thread);
 CREATE TABLE IF NOT EXISTS item_records (
     item_id INTEGER NOT NULL, record_id INTEGER NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (item_id, record_id));
@@ -185,6 +186,22 @@ class Store:
                 self.db.execute("UPDATE records SET judged_at = ? WHERE source = ? AND key = ? AND hash = ? "
                                 "AND judged_at IS NULL", (time.time(), r["source"], r["key"], digest(r)))
 
+    def mark_read(self, records: list) -> None:
+        """The PM read these in one call. Said before what it answers is saved, so that every item it lists
+        then gets the number of this call or of a later one. A record keeps its first number, also when it
+        changes or is read again: an old message of the user does not become a new answer."""
+        with self.transaction():
+            call = self.db.execute("SELECT COALESCE(MAX(read_in), 0) + 1 FROM records").fetchone()[0]
+            self.db.executemany("UPDATE records SET read_in = ? WHERE source = ? AND key = ? AND read_in IS NULL",
+                                [(call, r["source"], r["key"]) for r in records])
+
+    def read_before(self, item_id) -> set:
+        """(source, key) of the records on the thread of an item that the PM had read when it last listed that
+        item. Empty for an item of the rules. Another thread is never in the same call, so it is not in here."""
+        return {(r["source"], r["key"]) for r in self.db.execute(
+            "SELECT r.source, r.key FROM records r JOIN items i ON i.thread = r.thread "
+            "WHERE i.id = ? AND r.read_in <= i.listed_in", (item_id,))}
+
     # --- items
 
     def add_item(self, part, summary, thread, records, draft="", by="pm", group="") -> int:
@@ -214,7 +231,7 @@ class Store:
                 self._log(item_id, by, "added")
             else:
                 self._update(item_id, by, fields)
-            self._link(item_id, ids)
+            self._link(item_id, ids, by)
             return item_id
 
     def update_item(self, item_id, by, records=(), **fields) -> bool:
@@ -234,7 +251,7 @@ class Store:
                     return False
                 fields["state"] = "open"
             self._update(item_id, by, fields)
-            self._link(item_id, ids)
+            self._link(item_id, ids, by)
             return True
 
     def items(self, now) -> list:
@@ -301,10 +318,13 @@ class Store:
                        for i in closed if rec["changed_at"] <= i["closed_at"])
         return [r for r in record_ids if not seen(r)]
 
-    def _link(self, item_id, record_ids):
-        """Link records as they are now; the hash tells later whether they changed."""
+    def _link(self, item_id, record_ids, by):
+        """Link records as they are now; the hash tells later whether they changed. When the PM does this it
+        lists the item, knowing all it has read so far."""
         self.db.executemany("INSERT OR REPLACE INTO item_records SELECT ?, id, hash FROM records WHERE id = ?",
                             [(item_id, r) for r in record_ids])
+        if by == "pm" and record_ids:
+            self.db.execute("UPDATE items SET listed_in = (SELECT MAX(read_in) FROM records) WHERE id = ?", (item_id,))
 
     def _check(self, by, fields):
         until = fields.get("until")

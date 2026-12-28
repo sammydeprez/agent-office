@@ -194,6 +194,7 @@ def _apply(customer, store, now, part, answers):
         if isinstance(a, dict) and isinstance(a.get("record"), str):
             said.setdefault(a["record"], a)
     judged = 0
+    store.mark_read([record for _, record in part])         # also those without an answer
     for name, record in part:                   # oldest first, whatever the order of the answer
         a = said.get(name)
         if a is None:
@@ -231,7 +232,7 @@ def _list(customer, store, now, record, answer):
 
 
 def _may_become(old, new):
-    """Some parts are closed by a rule: news after some days, waiting_on_you after any reply of the user.
+    """Some parts are closed by a rule: news after some days, waiting_on_you after any new reply of the user.
     Moving a promise there would lose it."""
     return old == new or new in ("to_do", "waiting_on_them") or (old, new) == ("news", "waiting_on_you")
 
