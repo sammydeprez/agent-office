@@ -61,7 +61,8 @@ def _answered(store, item, gitlab_read):
     # a question in a chat can be answered in a thread under it: that thread has the key of the question
     under = {r["key"] for r in store.item_records(item["id"])} - {item["thread"]}
     records += [r for key in under for r in store.records(thread=key, source=item["source"])]
-    # what the PM had read when it listed the item is no answer to it, or it would not have listed it
+    # what the PM read up to and in the check that listed the item is no answer to it: a long chat takes more
+    # than one call, and a question that stays too long is better than one that leaves unanswered
     known = store.read_before(item["id"])
     replies = [r for r in records if r["kind"] in ("message", "reply") and r["mine"] and (r["source"], r["key"]) not in known]
     reopened = item["reopened_at"] or 0

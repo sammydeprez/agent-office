@@ -81,7 +81,7 @@ def parse_json(text):
     except RecursionError:
         pass
     kept, depth, cut, done = [], 0, 0, 0         # cut: the depth where the cut started, 0 outside one
-    for found in re.finditer(r'"(?:[^"\\]|\\.)*"|[\[\]{}]', text):
+    for found in re.finditer(r'"[^"\\]*(?:\\.[^"\\]*)*"|[\[\]{}]', text):
         what = found.group()
         if what in ("{", "["):
             depth += 1

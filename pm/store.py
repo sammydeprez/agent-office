@@ -1,7 +1,7 @@
 """One customer's private SQLite file: what was collected, and the list made from it.
 
 Times are seconds since 1970, as in time.time(), also `until` of a snoozed item. `read_in` and `listed_in`
-are no times: they count the calls to the PM, see `mark_read`.
+are no times but numbers of checks, see `start_check`.
 """
 import hashlib
 import json
@@ -186,18 +186,25 @@ class Store:
                 self.db.execute("UPDATE records SET judged_at = ? WHERE source = ? AND key = ? AND hash = ? "
                                 "AND judged_at IS NULL", (time.time(), r["source"], r["key"], digest(r)))
 
-    def mark_read(self, records: list) -> None:
-        """The PM read these in one call. Said before what it answers is saved, so that every item it lists
-        then gets the number of this call or of a later one. A record keeps its first number, also when it
-        changes or is read again: an old message of the user does not become a new answer."""
+    def start_check(self) -> int:
+        """The number of a new check: one round in which the PM judges what is new, in as many calls as that
+        takes. Saved at once, so that a check that stops halfway does not share its number with the next."""
         with self.transaction():
-            call = self.db.execute("SELECT COALESCE(MAX(read_in), 0) + 1 FROM records").fetchone()[0]
+            number = self.meta("check", 0) + 1
+            self.set_meta("check", number)
+        return number
+
+    def mark_read(self, records: list) -> None:
+        """The PM read these in this check. A record keeps its first number, also when it changes or is read
+        again: an old message of the user does not become a new answer."""
+        with self.transaction():
             self.db.executemany("UPDATE records SET read_in = ? WHERE source = ? AND key = ? AND read_in IS NULL",
-                                [(call, r["source"], r["key"]) for r in records])
+                                [(self.meta("check"), r["source"], r["key"]) for r in records])
 
     def read_before(self, item_id) -> set:
-        """(source, key) of the records on the thread of an item that the PM had read when it last listed that
-        item. Empty for an item of the rules. Another thread is never in the same call, so it is not in here."""
+        """(source, key) of the records on the thread of an item that the PM had read by the end of the check
+        in which it last listed that item. Empty for an item of the rules. An answer in another thread is not in
+        here: no call holds two threads, so the PM did not see that it belongs to this item."""
         return {(r["source"], r["key"]) for r in self.db.execute(
             "SELECT r.source, r.key FROM records r JOIN items i ON i.thread = r.thread "
             "WHERE i.id = ? AND r.read_in <= i.listed_in", (item_id,))}
@@ -320,11 +327,11 @@ class Store:
 
     def _link(self, item_id, record_ids, by):
         """Link records as they are now; the hash tells later whether they changed. When the PM does this it
-        lists the item, knowing all it has read so far."""
+        lists the item in this check."""
         self.db.executemany("INSERT OR REPLACE INTO item_records SELECT ?, id, hash FROM records WHERE id = ?",
                             [(item_id, r) for r in record_ids])
         if by == "pm" and record_ids:
-            self.db.execute("UPDATE items SET listed_in = (SELECT MAX(read_in) FROM records) WHERE id = ?", (item_id,))
+            self.db.execute("UPDATE items SET listed_in = ? WHERE id = ?", (self.meta("check"), item_id))
 
     def _check(self, by, fields):
         until = fields.get("until")

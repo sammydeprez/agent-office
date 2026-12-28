@@ -143,6 +143,7 @@ def judge(customer, store, now, ask=ask_claude) -> dict:
     not judged, for whatever reason, stays unjudged for the next run: `left` counts it.
     `ask` runs in other threads, so it must not use the store."""
     result = {"judged": 0, "left": 0, "cost_usd": 0.0, "error": ""}
+    store.start_check()
     waiting, running, dearest = deque(_threads(store)), {}, 0.0
     with ThreadPoolExecutor(CALLS) as pool:
         while True:

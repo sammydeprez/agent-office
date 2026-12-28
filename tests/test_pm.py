@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import traceback
+import tracemalloc
 import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -629,22 +630,27 @@ class RulesTest(CustomerTest):
         reply, now = rec("r1", ts=200.0, mine=True), time.time()
         self.s.put(rec())
         self.s.put(reply)
+        self.s.start_check()
         self.s.mark_read([rec(), reply])
         asked = self.add(rec())
         self.assertEqual(rules.own_replies(self.s, now), [])
         # its record changes later, and the PM reads it once more: still no new answer
         for change in ({"text": "lunch at one?"}, {"text": "lunch at one?", "kind": "reply"}):
             self.s.put({**reply, **change})
+            self.s.start_check()
             self.assertEqual(rules.own_replies(self.s, now), [], change)
             self.s.mark_read([reply])
             self.assertEqual(rules.own_replies(self.s, now), [], change)
-        # a reply it reads after it listed the question is one
+        # a reply it reads in a check after it listed the question is one
         self.s.put(rec("r2", ts=300.0, mine=True))
+        self.s.start_check()
         self.s.mark_read([rec("r2")])
         self.assertEqual(rules.own_replies(self.s, now), [asked])
 
     def test_reply_read_before_the_item_was_updated_closes_nothing(self):
+        self.s.start_check()
         asked, news = self.add(rec()), self.add(rec("m2", "t2"), part="news")
+        self.s.start_check()
         for thread in ("t1", "t2"):
             self.s.put(rec("r-" + thread, thread, ts=300.0, mine=True))
             self.s.mark_read([rec("r-" + thread)])
@@ -1037,6 +1043,7 @@ class SourceTest(CustomerTest):
         note, the merge request as 0."""
         records = gitlab.collect(self.gitlab_customer(fake), "", NOW, self.known(s))[0]
         self.run_rules(s, records)
+        s.start_check()
         s.mark_read([r for r in records if r["kind"] == "message"])
         return {int(r["key"].partition("/note/")[2] or 0): r for r in records}
 
@@ -1458,6 +1465,23 @@ class SourceTest(CustomerTest):
             texts = [r["text"] for r in jira.collect(self.jira_customer(fake), "", NOW)[0]]
             said = "(this comment could not be read, open it in Jira)" if levels > 400 else 'deep [ " {'
             self.assertEqual(texts, ["Fix the basket", 'and "this" { [ \\', said, 'and "this" { [ \\'], levels)
+
+    def test_long_string_beside_a_deep_part_costs_little_memory(self):
+        real, long = json.loads, ("x" * 998 + "\\n") * 20000         # 20 MB, with a line end now and then
+        text = '["%s", %s1%s]' % (long, '{"a":' * 300, "}" * 300)
+        calls = []
+
+        def loads(value):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RecursionError        # a later Python reads this depth without help
+            return real(value)
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        with mock.patch.object(http.json, "loads", loads):
+            got = http.parse_json(text)
+        self.assertLess(tracemalloc.get_traced_memory()[1], 200e6)
+        self.assertEqual((len(got[0]), http.CUT in json.dumps(got[1])), (999 * 20000, True))
 
     def test_jira_reads_known_tickets_that_no_query_returned(self):
         fake = self.jira_fake(mine=[issue("SHOP-1")], single={
@@ -3069,18 +3093,59 @@ class RunTest(CustomerTest):
             self.assertEqual(self.open_after(day), ["Can you approve the budget?"], day)
 
     def test_reply_not_judged_yet_still_closes(self):
+        """Not judged by any call of that check. What a later call of the same check read closes nothing."""
         for source, thread, more in self.THREADS:
-            for budget in (0.02, 0.5):          # it ran out after the first call, or that call was full
-                with self.subTest(source, budget=budget):
-                    say = self.talk(source, thread, more, budget_usd=budget)
+            for wrong, closes in (("budget", True), ("failed call", True), (None, False)):
+                with self.subTest(source, wrong=wrong):
+                    say = self.talk(source, thread, more, budget_usd=0.02 if wrong == "budget" else 0.5)
                     say("m1", -7200, "Can you approve the budget?")
                     say("m2", -3600, "Approved", mine=True)
-                    del self.asked[:]
+
+                    def ask(customer, payload, budget):
+                        if wrong and payload["new"][0]["mine"]:
+                            raise judge.JudgeError("Claude reported an error", 0.01)
+                        return self.questions(customer, payload, budget)
                     with mock.patch.object(judge, "MESSAGES", 1):
-                        self.assertEqual(self.open_after(0), ["Can you approve the budget?"])
-                        self.assertEqual(len(self.asked), 1 if budget == 0.02 else 2)
+                        self.assertEqual(self.run_once(cid=self.cid, ask=ask)["left"], 1 if wrong else 0)
                         for day in (1, 2):
-                            self.assertEqual(self.open_after(day), [], day)
+                            self.assertEqual(self.open_after(day), [] if closes else ["Can you approve the budget?"], day)
+                        say("m3", 3 * DAY - 60, "Really", mine=True)
+                        self.assertEqual(self.open_after(3), [])
+
+    def test_long_chat_keeps_its_questions(self):
+        """100 messages take three calls. Every message of someone else is a question, so each place has its turn."""
+        for first in range(5):              # every fifth message is mine
+            with self.subTest(first=first):
+                say = self.talk(*self.THREADS[0])
+                for n in range(100):
+                    mine = n % 5 == first
+                    say("m%d" % n, (n - 101) * 3600, "message %d%s" % (n, "" if mine else "?"), mine=mine)
+                del self.asked[:]
+                asked = self.open_after(0)
+                self.assertEqual((len(self.asked), len(asked)), (3, 80))
+                self.assertEqual(self.open_after(0.1), asked)           # a second check on the same day
+                self.assertEqual(self.open_after(1), asked)
+                say("new", 2 * DAY - 60, "all done", mine=True)
+                self.assertEqual(self.open_after(2), [])
+
+    def test_question_asked_again_is_not_closed_by_a_later_call(self):
+        say = self.talk(*self.THREADS[0])
+        say("m1", -7200, "Can you approve the budget?")
+        self.open_after(0)
+        self.found["slack"][0]["text"] = "Can you approve the new budget?"          # read before, so nothing new in that call
+        say("m2", DAY - 60, "lunch at 12?", mine=True)
+        with mock.patch.object(judge, "MESSAGES", 1):
+            for day in (1, 2):
+                self.assertEqual(self.open_after(day), ["Can you approve the new budget?"], day)
+
+    def test_stopped_check_does_not_share_its_number(self):
+        say = self.talk(*self.THREADS[0])
+        say("m1", -7200, "Can you approve the budget?")
+        with mock.patch.object(store.Store, "mark_judged", side_effect=RuntimeError), mock.patch.object(judge, "MESSAGES", 1):
+            self.assertIn("RuntimeError", self.run_once(cid=self.cid, ask=self.questions)["error"])
+        s = self.store(self.cid)
+        numbers = [s.start_check(), self.store(self.cid).start_check()]
+        self.assertEqual(numbers, [2, 3])
 
     def test_threaded_answer_closes_whichever_thread_was_judged_first(self):
         """The call about a chat does not hold the threads under it, so the PM had not read that answer."""
