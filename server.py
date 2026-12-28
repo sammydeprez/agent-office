@@ -12,12 +12,14 @@ Reads:
   - Herdr, when installed: `hc ls --json` (terminals and their status), `hc read` (their screens)
   - Claude Code hook events sent by hook.sh (sessions, subagents, "needs input")
   - the plan limits and session costs saved by usage-statusline.sh
+  - the follow-ups of each customer, from the private file that pm.run fills
 
-Writes only when you act in the page (an answer or a message to a terminal), plus
-data/questions.jsonl, the log of questions and answers.
+Writes only when you act in the page (an answer or a message to a terminal, a click on a
+follow-up), plus data/questions.jsonl, the log of questions and answers.
 """
 import argparse
 import calendar
+import contextlib
 import json
 import os
 import re
@@ -25,6 +27,7 @@ import secrets
 import shutil
 import signal
 import socket
+import sqlite3
 import urllib.parse
 import subprocess
 import sys
@@ -36,6 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from pm import config as pm_config, run as pm_run
+from pm.store import Store
 
 HERE = Path(__file__).resolve().parent
 
@@ -307,10 +311,27 @@ def ticket_title(folder: Path) -> str:
     return ""
 
 
-def scan_workspace(aw: Path, root: Path, now: float):
+def customer_of(path: str, configs: list, root: Path) -> str:
+    """Whose folder this is: the id of the customer who has the longest folder around it in his
+    customer.json, else the name of the first folder under the root, without its "C-"."""
+    best, owner = -1, ""
+    for c in configs:
+        for folder in map(os.path.normpath, c["folders"]):
+            if (path == folder or path.startswith(folder.rstrip("/") + "/")) and len(folder) > best:
+                best, owner = len(folder), c["id"]
+    if best >= 0:
+        return owner
+    try:
+        first = (Path(path).relative_to(root).parts or ("",))[0]
+    except ValueError:                 # outside the root
+        return ""
+    return first[2:] if first.startswith("C-") else first
+
+
+def scan_workspace(aw: Path, root: Path, now: float, configs=()):
     repo_dir = aw.parent
     rel = repo_dir.relative_to(root).parts
-    customer = rel[0][2:] if rel and rel[0].startswith("C-") else (rel[0] if rel else "")
+    customer = customer_of(str(repo_dir), configs, root)
     repo = rel[-1] if len(rel) > 1 else "(workspace)"
     board = aw / "board.md"
     ws = {
@@ -391,8 +412,8 @@ def read_usage(now, path=None):
     return {"windows": windows, "note": note, "asOf": data.get("asOf")}
 
 
-def read_costs(root: Path, now, sources=None):
-    """Spend per project, from cumulative per-session cost snapshots. Prices are API list prices."""
+def read_costs(root: Path, now, sources=None, configs=()):
+    """Spend per project and customer, from cumulative per-session cost snapshots. Prices are API list prices."""
     home = str(Path.home())
     sources = sources or [Path.home() / ".claude" / "metrics" / "costs.jsonl", STATE_DIR / "agent-office-cost.jsonl"]
     path = next((p for p in sources if p.is_file()), None)
@@ -414,6 +435,7 @@ def read_costs(root: Path, now, sources=None):
                         names[re.sub(r"[^A-Za-z0-9]", "-", f"{a.name}/{b.name}")] = f"{a.name}/{b.name}"
     except OSError:
         pass
+    coded = {re.sub(r"[^A-Za-z0-9]", "-", f) + "-": f for c in configs for f in map(os.path.normpath, c["folders"])}
     sessions, increments = {}, []
     try:
         with path.open("rb") as fh:
@@ -443,7 +465,13 @@ def read_costs(root: Path, now, sources=None):
             hit = max((k for k in names if project == k or project.startswith(k + "-")), key=len, default=None)
             project = names[hit] if hit else project
             folder_path = str(root / names[hit]) if hit else (str(root) if project == "(root)" else None)
-        s = sessions.setdefault(r.get("session_id"), {"project": project, "before_day": 0.0, "before_week": 0.0, "last": 0.0})
+        s = sessions.get(r.get("session_id"))
+        if s is None:
+            whose = folder_path or ""
+            if not r.get("cwd"):       # a customer's folder can be deeper than `names` goes, or outside the root
+                whose = max([whose] + [f for code, f in coded.items() if folder.startswith(code)], key=len)
+            s = sessions[r.get("session_id")] = {"project": project, "customer": customer_of(whose, configs, root),
+                                                 "before_day": 0.0, "before_week": 0.0, "last": 0.0}
         if ts < midnight:
             s["before_day"] = cost
         if ts < week_ago:
@@ -453,7 +481,8 @@ def read_costs(root: Path, now, sources=None):
         s["last"] = cost
     by = {}
     for s in sessions.values():
-        row = by.setdefault(s["project"], {"project": s["project"], "today": 0.0, "week": 0.0})
+        row = by.setdefault((s["project"], s["customer"] if configs else ""),
+                            {"project": s["project"], "customer": s["customer"], "today": 0.0, "week": 0.0})
         row["today"] += max(0.0, s["last"] - s["before_day"])
         row["week"] += max(0.0, s["last"] - s["before_week"])
     rows = sorted((r for r in by.values() if r["week"] >= 0.01), key=lambda r: -r["week"])
@@ -495,7 +524,7 @@ def codex_session(path):
     return _codex_cache[key]
 
 
-def read_codex(root: Path, now, sessions_dir=None):
+def read_codex(root: Path, now, sessions_dir=None, configs=()):
     """Codex's own figures: plan limits from its newest session, and tokens per project over
     the sessions of the last 7 days. A session counts for the day it last wrote."""
     base = sessions_dir or CODEX_SESSIONS
@@ -515,8 +544,11 @@ def read_codex(root: Path, now, sessions_dir=None):
     projects = {}
     for s in found:
         where = s["cwd"] or ""
+        customer = customer_of(where, configs, root)
         where = where[len(str(root)) + 1:] if where.startswith(str(root) + "/") else Path(where).name
-        row = projects.setdefault("/".join(where.split("/")[:2]) or "(other)", {"today": 0, "week": 0, "sessions": 0})
+        project = "/".join(where.split("/")[:2]) or "(other)"
+        row = projects.setdefault((project, customer if configs else ""),
+                                  {"project": project, "customer": customer, "today": 0, "week": 0, "sessions": 0})
         row["week"] += s["tokens"]
         row["sessions"] += 1
         if s["mtime"] >= midnight:
@@ -532,7 +564,7 @@ def read_codex(root: Path, now, sessions_dir=None):
         windows.append({"label": label, "usedPct": w["used_percent"], "resetsAt": w.get("resets_at")})
     return {"windows": windows, "asOf": newest["mtime"] if newest else None,
             "today": sum(r["today"] for r in projects.values()), "week": sum(r["week"] for r in projects.values()),
-            "byProject": sorted(({"project": k, **v} for k, v in projects.items()), key=lambda r: -r["week"])[:8]}
+            "byProject": sorted(projects.values(), key=lambda r: -r["week"])[:8]}
 
 
 def slug(text):
@@ -770,7 +802,8 @@ class Notifier:
                          f"{n['asked']} questions for you, ${n['spend']:.0f} at API prices.")
 
 
-def build_agents(workspaces, terminals, now, hooks=None):
+def build_agents(workspaces, terminals, now, hooks=None, customer=lambda cwd: ""):
+    """customer: whose folder a session works in."""
     agents = {
         r[1]: {"name": r[1], "role": r[2], "room": r[3], "robot": r[4], "state": "away", "now": [], "last": None}
         for r in ROSTER
@@ -817,7 +850,7 @@ def build_agents(workspaces, terminals, now, hooks=None):
         status = term.get("status") or "idle"
         a["now"].append({
             "ticket": m.group(2).upper() if (m and BY_NAME.get(m.group(1))) else (term.get("where") or term.get("address")),
-            "title": "", "repo": Path(term.get("cwd") or "").name, "customer": "",
+            "title": "", "repo": Path(term.get("cwd") or "").name, "customer": customer(term.get("cwd") or ""),
             "mtime": now, "status": status, "why": "", "via": "terminal",
             "address": term.get("address"),
         })
@@ -839,7 +872,7 @@ def build_agents(workspaces, terminals, now, hooks=None):
                     continue
                 a = agents.setdefault(name, {"name": name, "role": "guest", "room": "Back office", "robot": False,
                                              "state": "away", "now": [], "last": None})
-            a["now"].append({"ticket": Path(s["cwd"]).name or "session", "title": "", "repo": "", "customer": "",
+            a["now"].append({"ticket": Path(s["cwd"]).name or "session", "title": "", "repo": "", "customer": customer(s["cwd"]),
                              "mtime": sub["since"], "status": "working", "why": "", "via": "subagent"})
             if rank["working"] > rank[a["state"]]:
                 a["state"] = "working"
@@ -1200,6 +1233,23 @@ def pm_day(cfg, now):
     return time.strftime("%Y-%m-%d", day), time.strftime("%H:%M", day) >= cfg["run_at"]
 
 
+def pm_item(item, level):
+    """An item as the page gets it. A link comes from a source, so only a plain https one is passed on."""
+    link = item["link"] or ""
+    return {"id": item["id"], "part": item["part"], "summary": item["summary"], "draft": "" if level == "read" else item["draft"],
+            "link": link if link.startswith("https://") else None, "source": item["source"], "author": item["author"],
+            "at": item["ts"], "until": item["until"], "group": item["group"], "madeBy": item["made_by"]}
+
+
+def pm_channels(cfg, store):
+    """The Slack channels as the last run saw them, and whether each is read."""
+    slack = cfg["sources"].get("slack")
+    if not isinstance(slack, dict):
+        return []
+    off = slack.get("off") if isinstance(slack.get("off"), list) else []
+    return [{"id": c["id"], "name": c["name"], "on": c["id"] not in off} for c in store.meta("slack_channels", [])]
+
+
 class State:
     def __init__(self, root: Path, data_dir=None, state_dir=None):
         self.root = root
@@ -1222,6 +1272,7 @@ class State:
         self.config_path = HERE / "config.json" if state_dir is None else state_dir / "config.json"   # tests and the demo keep their own
         self.pm_base = pm_config.BASE if state_dir is None else state_dir / "customers"
         self.pm_lock, self.pm_running = threading.Lock(), set()
+        self.pm_seen, self.pm_known = None, ([], [])        # see pm_customers
         # customer -> {"tries": [[local date, start], ...] of scheduled runs, "done": local date of the last
         # good run, "error": {"at", "text"} of the last run that broke, until one works}
         saved = self.load_json("pm-runs.json", {})
@@ -1380,6 +1431,96 @@ class State:
         self.touch()
         return ok, msg
 
+    def pm_customers(self):
+        """pm_config.load_all, but the files are read again only when one of them changed. For get()."""
+        seen = []
+        for path in sorted(self.pm_base.glob("*/customer.json")):
+            try:
+                st = path.stat()
+                seen.append((str(path), st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino))
+            except OSError:
+                seen.append((str(path),))
+        if seen != self.pm_seen or self.pm_known[1]:        # what could not be read can work the next time
+            self.pm_known, self.pm_seen = pm_config.load_all(self.pm_base), seen
+        return self.pm_known
+
+    def pm_followups(self, customer):
+        """The list of one customer, for the page. Raises ConfigError when there is no such customer."""
+        cfg = pm_config.load(customer, self.pm_base)
+        now = time.time()
+        with self.pm_lock:
+            running, error = customer in self.pm_running, self.pm_runs.get(customer, {}).get("error")
+        with contextlib.closing(Store(cfg)) as store:
+            last, worked = store.last_run(), store.last_run(worked=True)
+            items, sources = store.items(now), store.sources()
+            problems, channels = store.meta("board_problems", []), pm_channels(cfg, store)
+        if error and worked and error["at"] < worked["at"] <= now:      # one started by hand: the office did not see it
+            error = None
+        listed = [i for i in items if i["state"] != "closed"]
+        names = ["boards"] + [n for n in cfg["sources"] if n != "boards"]
+        return {"customer": customer, "level": cfg["level"], "checkedAt": last.get("at"), "running": running,
+                "left": last.get("left", 0), "notJudged": last.get("judge_error", ""),
+                "lastError": {"at": error["at"], "text": error["text"]} if error else None, "boardProblems": problems,
+                "sources": [{"name": n, "okAt": s.get("ok_at"), "error": s.get("error", ""), "failedSince": s.get("failed_since")}
+                            for n, s in ((n, sources.get(n, {})) for n in names)],
+                "channels": channels,
+                "parts": {part: [pm_item(i, cfg["level"]) for i in listed if i["part"] == part]
+                          for part in ("waiting_on_you", "to_do", "waiting_on_them", "news")},
+                "closedForYou": [pm_item(i, cfg["level"]) for i in items if i["state"] == "closed"]}
+
+    def pm_act(self, customer, item, action, until):
+        """A click on an item: done, not_mine, snooze (until a time in seconds) or reopen."""
+        cfg = pm_config.load(customer, self.pm_base)
+        if type(item) is not int or not 0 < item < 2 ** 63 or not isinstance(action, str):
+            return False, "That is not an item and an action."
+        # the upper limit refuses milliseconds, which would hide the item for good
+        if action == "snooze" and (type(until) not in (int, float) or not 0 < until < 1e11):
+            return False, "Snooze needs a time, in seconds."
+        with contextlib.closing(Store(cfg)) as store:
+            if not store.act(item, action, until):
+                return False, "That is not possible for this item."
+        self.touch()
+        return True, ""
+
+    def pm_channel(self, customer, channel, on):
+        """Switches a Slack channel on or off for the next runs, in sources.slack.off of customer.json."""
+        if not isinstance(on, bool):
+            return False, "on must be true or false."
+        with self.pm_lock:             # two switches at the same time are both kept
+            cfg = pm_config.load(customer, self.pm_base)
+            with contextlib.closing(Store(cfg)) as store:
+                if not any(c["id"] == channel for c in pm_channels(cfg, store)):
+                    return False, "That channel is not known."
+            if not isinstance(cfg["sources"]["slack"].get("off", []), list):
+                return False, "sources.slack.off in customer.json is not a list; fix it by hand first."
+
+            def change(data):
+                slack = data["sources"]["slack"]
+                slack["off"] = [c for c in slack.get("off", []) if c != channel] + ([] if on else [channel])
+            ok, msg = write_config(cfg["dir"] / "customer.json", change)
+        if ok:
+            self.touch()
+        return ok, msg
+
+    def pm_worked(self, cfg, now):
+        """Whether the customer's own file has a run that counts for today and that this office did not
+        see end: it was restarted meanwhile, or the run was started by hand. Remembered, so that the
+        file is not opened again."""
+        if not (cfg["dir"] / "pm.db").is_file():
+            return False
+        try:
+            with contextlib.closing(Store(cfg)) as store:
+                last = store.last_run(worked=True)
+        except (OSError, ValueError, sqlite3.Error):       # the run says what is wrong
+            return False
+        today = pm_day(cfg, now)[0]
+        if not last or pm_day(cfg, last["at"]) != (today, True):
+            return False
+        with self.pm_lock:
+            self.pm_runs.setdefault(cfg["id"], {})["done"] = today
+            self.save_json("pm-runs.json", self.pm_runs)
+        return True
+
     def pm_due(self, now):
         """The customers whose morning run has to start: on weekdays from their run_at on, so also later
         that day when the computer was asleep, until a run has worked. A run that broke, or in which no
@@ -1394,7 +1535,8 @@ class State:
                 known, running = self.pm_runs.get(c["id"], {}), c["id"] in self.pm_running
             tries = [at for day, at in known.get("tries", []) if day == today]
             if started and not running and known.get("done") != today and \
-                    (not tries or len(tries) == 1 and not 0 <= now - tries[0] < 15 * 60):
+                    (not tries or len(tries) == 1 and not 0 <= now - tries[0] < 15 * 60) and \
+                    not self.pm_worked(c, now):
                 due.append(c["id"])
         return due
 
@@ -1553,7 +1695,9 @@ class State:
                 return self.cache
             if now - self.dirs_at > 60:
                 self.dirs, self.dirs_at = find_workspaces(self.root), now
-            workspaces = [scan_workspace(d, self.root, now) for d in self.dirs]
+            configs, broken = self.pm_customers()
+            whose = lambda cwd: customer_of(cwd or "", configs, self.root)
+            workspaces = [scan_workspace(d, self.root, now, configs) for d in self.dirs]
             self.hooks.prune(now)
             if self.herdr:
                 terminals, herdr_error = herdr_terminals()
@@ -1568,26 +1712,29 @@ class State:
             stuck = self.find_stuck(agent_terms, now)
             self.timeline.watch(workspaces, self.questions, now)
             self.notifier.tick(now, lambda: self.summary(workspaces, now), lambda: night_summary(self.timeline.events, read_costs(self.root, now, self.cost_sources).get("increments", []), now))
-            cost = read_costs(self.root, now, self.cost_sources)
+            cost = read_costs(self.root, now, self.cost_sources, configs)
             increments = cost.pop("increments", [])
             cost["unassigned"] = ticket_costs(increments, workspaces)
-            usage, codex = read_usage(now, self.usage_file), read_codex(self.root, now, self.codex_dir)
+            usage, codex = read_usage(now, self.usage_file), read_codex(self.root, now, self.codex_dir, configs)
             warnings = self.warn(cost, usage, codex, workspaces, now) + (self.hook_silence(agent_terms, now) if self.herdr else [])
             if terminals is not None:          # a mute ends with its terminal
                 self.muted &= {t["address"] for t in agent_terms} | {t["address"] for t in extra}
+            questions = {k: [{**q, "customer": whose(q.get("cwd"))} for q in v] for k, v in self.questions.listing().items()}
             self.cache = {
                 "now": now, "root": str(self.root), "herdrError": herdr_error,
                 "recentSeconds": RECENT_SECONDS,
                 "mode": {"herdr": self.herdr, "hooks": bool(self.hooks.sessions), "hookEvents": self.hooks.seen},
-                "terminals": terminals or [],
+                "customers": [{"id": c["id"], "name": c["name"], "folders": c["folders"]} for c in configs],
+                "brokenCustomers": broken,
+                "terminals": [{**t, "customer": whose(t.get("cwd"))} for t in terminals or []],
                 "targets": [{"address": t["address"], "label": t.get("name") or t.get("where") or t["address"],
-                             "status": t.get("status") or "idle", "cwd": t.get("cwd"), "child": bool(t.get("parent")),
+                             "status": t.get("status") or "idle", "cwd": t.get("cwd"), "customer": whose(t.get("cwd")), "child": bool(t.get("parent")),
                              "muted": t["address"] in self.muted} for t in agent_terms] if self.herdr else [],
                 "templates": CONFIG["start"].get("templates") or [], "themes": custom_themes(),
                 # with Herdr, Codex runs outside its terminals (codex exec) are still worth showing
                 "agents": build_agents(workspaces, (terminals or []) + extra + ([t for t in self.hooks.as_terminals()
                                        if t["agent"] in OTHER_TOOLS and t["status"] == "working" and not t["machine"]]
-                                       if self.herdr else []), now, self.hooks),
+                                       if self.herdr else []), now, self.hooks, *([whose] if configs else [])),
                 "workspaces": workspaces,
                 "usage": usage, "warnings": warnings,
                 "cost": cost,
@@ -1597,7 +1744,7 @@ class State:
                 "today": self.timeline.today(now),
                 "week": week_rows(self.timeline.events, increments, now),
                 "night": night_summary(self.timeline.events, increments, now),
-                "questions": self.questions.listing(),
+                "questions": questions,
                 "canFocus": shutil.which("herdr-app") is not None,
                 "roster": roster_listing(), "rooms": list(ROOMS), "rosterIsDefault": not CONFIG["roster"],
                 "canStart": bool(self.herdr and CONFIG["start"].get("argv")), "startWith": " ".join(CONFIG["start"].get("argv") or []),
@@ -1651,6 +1798,17 @@ def make_handler(state: State, tailnet: Tailnet):
             self.end_headers()
             self.wfile.write(body)
 
+        def followups(self, customer, answer):
+            """Sends what `answer` returns. An error never quotes the list."""
+            try:
+                pm_config.check_id(customer)           # before it is part of a path
+                code, out = 200, answer()
+            except pm_config.ConfigError:
+                code, out = 404, {"ok": False, "error": "That customer is not known, or its customer.json cannot be used."}
+            except Exception as e:
+                code, out = 500, {"ok": False, "error": f"That did not work ({type(e).__name__}). Try again."}
+            self._send(code, json.dumps(out).encode(), "application/json")
+
         def stream(self):
             """Server-sent events: the state at once, again right after every hook event, and
             otherwise every 5 seconds. Ends when the page goes away."""
@@ -1696,6 +1854,11 @@ def make_handler(state: State, tailnet: Tailnet):
                 q = urllib.parse.parse_qs(self.path.partition("?")[2])
                 found = state.ticket((q.get("ws") or [""])[0], (q.get("id") or [""])[0])
                 self._send(200 if found else 404, json.dumps(found or {"ok": False, "error": "No such ticket."}).encode(), "application/json")
+            elif path == "/api/followups":
+                if not secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token):
+                    return self._send(403, b'{"ok":false,"error":"forbidden"}', "application/json")
+                customer = (urllib.parse.parse_qs(self.path.partition("?")[2]).get("customer") or [""])[0]
+                self.followups(customer, lambda: state.pm_followups(customer))
             elif path in ("/", "/index.html"):
                 page = (HERE / "index.html").read_text().replace("__OFFICE_TOKEN__", state.token)
                 self._send(200, page.encode(), "text/html; charset=utf-8")
@@ -1739,6 +1902,12 @@ def make_handler(state: State, tailnet: Tailnet):
                 body["machine"] = machine if machine and machine.lower() != socket.gethostname().split(".")[0].lower() else None
                 state.hook(body)
                 return self._send(200, b'{"ok":true}', "application/json")
+            customer = body.get("customer")
+            change = {"/api/followups/act": lambda: state.pm_act(customer, body.get("item"), body.get("action"), body.get("until")),
+                      "/api/followups/refresh": lambda: pm_config.load(customer, state.pm_base) and state.pm_refresh(customer),
+                      "/api/followups/channel": lambda: state.pm_channel(customer, body.get("channel"), body.get("on"))}.get(path)
+            if change:
+                return self.followups(customer, lambda: dict(zip(("ok", "error"), change())))
             if path == "/api/message":
                 ok, msg = state.message(str(body.get("address", "")), body.get("text"))
             elif path == "/api/mute":

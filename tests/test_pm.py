@@ -420,6 +420,14 @@ class StoreTest(CustomerTest):
         self.assertEqual(json.loads(self.s.db.execute("SELECT data FROM runs").fetchone()[0]),
                          {"new": 3, "cost_usd": 0.01, "error": ""})
 
+    def test_last_run_is_the_last_complete_one(self):
+        self.assertEqual(self.s.last_run(), {})
+        self.s.add_run(5.0, error="", no_source=False, left=1)
+        self.s.add_run(6.0, error="", no_source=True, left=2)
+        self.s.add_run(7.0, error="the run failed (KeyError)", left=3)
+        self.assertEqual(self.s.last_run(), {"at": 6.0, "error": "", "no_source": True, "left": 2})
+        self.assertEqual(self.s.last_run(worked=True)["at"], 5.0)
+
 
 def ticket(key="SHOP-142", ts=100.0, title="Fix the basket", **data):
     return rec(key, key, ts, source="jira", kind="ticket", text=title,

@@ -49,7 +49,7 @@ def run(customer_id: str, base: Path = config.BASE, now: float = None, sources: 
                 _run(customer, store, now, SOURCES if sources is None else sources, ask or _ask, result)
             except Exception as e:
                 result["error"] = _failure(e)
-            store.add_run(**result)
+            store.add_run(now, **result)
         finally:
             store.close()
     except BlockingIOError:

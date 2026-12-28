@@ -48,7 +48,7 @@ def load(customer: str, base: Path = BASE) -> dict:
     folder = Path(base) / customer
     try:
         user = json.loads((folder / "customer.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RecursionError) as e:
         raise ConfigError("cannot read customer.json of %s: %s" % (customer, e))
     if not isinstance(user, dict):
         raise ConfigError("customer.json of %s must be an object" % customer)
@@ -59,15 +59,20 @@ def load(customer: str, base: Path = BASE) -> dict:
     return cfg
 
 
-def customers(base: Path = BASE) -> list:
-    """Every customer with valid settings, by name."""
-    found = []
+def load_all(base: Path = BASE) -> tuple:
+    """(every customer with valid settings, by name; {"id", "error"} of every other one, by id)"""
+    found, broken = [], []
     for path in Path(base).glob("*/customer.json"):
         try:
             found.append(load(path.parent.name, base))
-        except ConfigError:
-            continue
-    return sorted(found, key=lambda c: c["name"].lower())
+        except ConfigError as e:
+            broken.append({"id": path.parent.name, "error": str(e)})
+    return sorted(found, key=lambda c: c["name"].lower()), sorted(broken, key=lambda b: b["id"])
+
+
+def customers(base: Path = BASE) -> list:
+    """Every customer with valid settings, by name."""
+    return load_all(base)[0]
 
 
 def secret(customer: str, name: str) -> str:

@@ -91,9 +91,13 @@ class Store:
                 pass
         self.db = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
         self.db.row_factory = sqlite3.Row
-        self._use_wal()
-        self.db.execute("PRAGMA secure_delete=ON")      # purged text is overwritten, not only unlinked
-        self.db.executescript(SCHEMA)
+        try:
+            self._use_wal()
+            self.db.execute("PRAGMA secure_delete=ON")      # purged text is overwritten, not only unlinked
+            self.db.executescript(SCHEMA)
+        except BaseException:
+            self.db.close()
+            raise
 
     def _use_wal(self):
         """The server reads while a run writes. On a new file SQLite does not wait for another process
@@ -367,8 +371,18 @@ class Store:
         return {r["name"]: {k: r[k] for k in ("ok_at", "position", "error", "failed_since")}
                 for r in self.db.execute("SELECT * FROM sources ORDER BY name")}
 
-    def add_run(self, **fields) -> None:
-        self.db.execute("INSERT INTO runs (at, data) VALUES (?, ?)", (time.time(), json.dumps(fields)))
+    def add_run(self, at=None, **fields) -> None:
+        """at: when the run started."""
+        self.db.execute("INSERT INTO runs (at, data) VALUES (?, ?)", (time.time() if at is None else at, json.dumps(fields)))
+
+    def last_run(self, worked=False) -> dict:
+        """The last complete run: what add_run got, and "at". Empty when there is none.
+        worked: only a run in which a source worked."""
+        for row in self.db.execute("SELECT at, data FROM runs ORDER BY id DESC"):
+            run = json.loads(row["data"])
+            if not run.get("error") and not (worked and run.get("no_source")):
+                return {**run, "at": row["at"]}
+        return {}
 
     def purge(self, now) -> None:
         """Remove the text of what was closed 30 days ago, of messages that were judged 30 days ago and

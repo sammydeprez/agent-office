@@ -9,6 +9,8 @@ import contextlib
 import http.client
 import io
 import json
+import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -20,6 +22,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import server  # noqa: E402
+from pm import config, run, store  # noqa: E402
 
 
 def setUpModule():
@@ -339,7 +342,7 @@ class CodexTest(unittest.TestCase):
             log("b.jsonl", "/w/acme/shop", 500, 25.0)
             os.utime(base / "2026" / "a.jsonl", (now - 3 * 86400, now - 3 * 86400))
             out = server.read_codex(Path("/w"), now, base)
-            self.assertEqual(out["byProject"], [{"project": "acme/shop", "today": 500, "week": 1500, "sessions": 2}])
+            self.assertEqual(out["byProject"], [{"project": "acme/shop", "customer": "acme", "today": 500, "week": 1500, "sessions": 2}])
             self.assertEqual([(w["label"], w["usedPct"]) for w in out["windows"]], [("5 hours", 25.0)])   # newest; past reset dropped
             self.assertNotIn("secret", json.dumps(out))
             self.assertIsNone(server.read_codex(Path("/w"), now, base / "none"))
@@ -636,6 +639,32 @@ class CostTest(unittest.TestCase):
             self.assertAlmostEqual(by["acme/api"]["week"], 0.5)
             self.assertAlmostEqual(out["today"], 5.0)
 
+    def test_spend_goes_to_the_customer_of_the_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, now = Path(tmp) / "Work", time.time()
+            (root / "acme" / "shop").mkdir(parents=True)
+            (root / "worktrees" / "shop-1").mkdir(parents=True)
+            configs = [{"id": "acme", "folders": [str(root / "worktrees" / "shop-1"), "/elsewhere/acme/shop"]},
+                       {"id": "globex", "folders": ["/elsewhere/globex"]}]
+            cwds = [str(root / "worktrees" / "shop-1" / "src"), "/elsewhere/acme/shop", "/elsewhere/globex/shop", str(root / "acme" / "shop")]
+            want = [("acme/shop", "acme"), ("shop", "acme"), ("shop", "globex"), ("worktrees/shop-1", "acme")]
+            log = Path(tmp) / "cost.jsonl"
+
+            def rows(line, configs, cwds=cwds):
+                log.write_text("".join(json.dumps({"timestamp": now, "session_id": c, "estimated_cost_usd": 1.0, **line(c)}) + "\n" for c in cwds))
+                return sorted((r["project"], r["customer"]) for r in server.read_costs(root, now, [log], configs)["byProject"])
+            self.assertEqual(rows(lambda c: {"cwd": c}, configs), want)
+            self.assertEqual(rows(lambda c: {"cwd": c}, []), [("acme/shop", "acme"), ("shop", ""), ("worktrees/shop-1", "worktrees")])
+            # a log with only the name of the transcript folder
+            coded = lambda c: {"transcript_path": "/t/%s/x.jsonl" % re.sub(r"[^A-Za-z0-9]", "-", c)}
+            self.assertEqual(sorted(c for _, c in rows(coded, configs, cwds[:3])), ["acme", "acme", "globex"])
+            for c in cwds:
+                (Path(tmp) / "codex").mkdir(exist_ok=True)
+                (Path(tmp) / "codex" / (server.slug(c) + ".jsonl")).write_text(
+                    json.dumps({"type": "session_meta", "payload": {"cwd": c}}) + "\n")
+            self.assertEqual(sorted((r["project"], r["customer"]) for r in
+                                    server.read_codex(root, now, Path(tmp) / "codex", configs)["byProject"]), want)
+
     def test_ticket_estimate_follows_time_and_folder(self):
         t = lambda start, end: {"id": "x", "start": start, "mtime": end, "cost": 0.0}
         a, b, c = t(1000, 2000), t(1500, 3000), t(1000, 3000)
@@ -894,6 +923,26 @@ class CustomerRunTest(unittest.TestCase):
         for self.state in (self.state, self.office()):
             self.assertNotIn("error", self.state.pm_runs["acme"])
 
+    def test_restart_during_a_run_starts_no_second_one(self):
+        now, folder = self.at(0, "07:30"), self.tmp / "state" / "customers"
+        self.result = {"error": "the office stopped before the run did"}
+        for at, source, due in ((now - 60, True, ["acme"]), (now - 86400, True, ["acme"]), (now + 1, False, ["acme"]), (now + 1, True, [])):
+            self.state.pm_runs = {}
+            self.tick(now)
+            self.state = self.office()
+            collect = {"boards": lambda *a: ([], "", {}) if source else 1 / 0}
+            self.assertEqual(run.run("acme", folder, at, sources=collect)["no_source"], not source)
+            self.assertEqual(self.state.pm_due(self.at(0, "07:50")), due, (at - now, source))
+        with mock.patch.object(server, "Store", side_effect=AssertionError("opened again")):
+            self.assertEqual(self.state.pm_due(self.at(0, "12:00")), [])
+            self.assertEqual(self.office().pm_due(self.at(0, "12:00")), [])
+        self.assertEqual(self.state.pm_due(self.at(1, "07:30")), ["acme"])
+        self.state.pm_runs = {}
+        (folder / "acme" / "pm.db").write_text("damaged")       # the run itself will say so
+        for name in ("pm.db-wal", "pm.db-shm"):
+            (folder / "acme" / name).unlink(missing_ok=True)
+        self.assertEqual(self.state.pm_due(self.at(0, "12:00")), ["acme"])
+
     def test_refresh_starts_one_run_at_a_time_and_wakes_the_pages(self):
         going = threading.Event()
         self.state.pm_process = lambda customer: going.wait(30) and self.result
@@ -954,7 +1003,8 @@ class TailnetTest(unittest.TestCase):
         self.assertFalse(off.allows({"Host": "box.tail1234.ts.net", "Tailscale-User-Login": "owner@example.com"}))
 
 
-class HttpTest(unittest.TestCase):
+class OfficeOverHttp(unittest.TestCase):
+    """An office on a port of its own, shared by the tests of a class."""
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
@@ -986,6 +1036,8 @@ class HttpTest(unittest.TestCase):
         conn.close()
         return out
 
+
+class HttpTest(OfficeOverHttp):
     def test_local_get_is_allowed(self):
         self.assertEqual(self.call("GET", "/api/state")[0], 200)
         status, page = self.call("GET", "/")
@@ -1092,6 +1144,320 @@ class HttpTest(unittest.TestCase):
     def test_unknown_file_is_not_served(self):
         self.assertEqual(self.call("GET", "/server.py")[0], 404)
         self.assertEqual(self.call("GET", "/../config.json")[0], 404)
+
+
+class FollowupsTest(OfficeOverHttp):
+    """The list of a customer, over HTTP. No source is asked and no run is started."""
+    MARK = "zebra-crossing"
+
+    def setUp(self):
+        self.base = self.state.pm_base
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.state.cache, self.state.pm_runs = None, {}
+        self.state.pm_process = lambda customer: self.fail("a run was started")
+        self.customer("acme")
+
+    def customer(self, cid, **more):
+        (self.base / cid).mkdir(parents=True, exist_ok=True)
+        path = self.base / cid / "customer.json"
+        path.write_text(json.dumps({"name": cid.title(), "folders": ["/w/" + cid], "level": "draft", **more}))
+        return path
+
+    @contextlib.contextmanager
+    def store(self, cid="acme"):
+        with contextlib.closing(store.Store(config.load(cid, self.base))) as s:
+            yield s
+
+    def add(self, part="waiting_on_you", key="m1", cid="acme", link="https://chat.example/m1", **more):
+        with self.store(cid) as s:
+            r = {"source": "slack", "key": key, "thread": key, "kind": "message", "author": "Anna", "mine": False, "ts": 100.0,
+                 "link": link, "text": self.MARK, "data": {}}
+            s.put(r)
+            return s.add_item(part, "Anna asks " + self.MARK, key, [r], **{"draft": "Draft " + self.MARK, **more})
+
+    def get(self, cid="acme"):
+        status, body = self.call("GET", "/api/followups?customer=" + urllib.parse.quote(cid, safe=""), token=self.state.token)
+        return status, json.loads(body)
+
+    def post(self, what, **body):
+        status, out = self.call("POST", "/api/followups/" + what, {"customer": "acme", **body}, token=self.state.token)
+        return status, json.loads(out)
+
+    def fresh_state(self):
+        self.state.cache = None
+        return json.loads(self.call("GET", "/api/state")[1])
+
+    def test_followups_need_the_token(self):
+        item = self.add()
+        body = {"customer": "acme", "item": item, "action": "done", "channel": "C1", "on": False, "id": "x", "secret": "y", "keys": ["1"]}
+        with mock.patch.dict(server.CONFIG["notify"], actions=True):        # the notification buttons change nothing here
+            for token in (None, "wrong"):
+                self.assertEqual(self.call("GET", "/api/followups?customer=acme", token=token)[0], 403)
+                for what in ("act", "refresh", "channel"):
+                    self.assertEqual(self.call("POST", "/api/followups/" + what, body, token=token)[0], 403)
+        self.assertEqual(self.call("GET", "/api/followups?customer=acme", token=self.state.token, host="evil.example")[0], 403)
+        self.assertEqual(len(self.get()[1]["parts"]["waiting_on_you"]), 1)
+        self.assertEqual(self.call("POST", "/api/followups/send", body, token=self.state.token)[0], 404)
+
+    def test_state_and_events_hold_no_followups(self):
+        self.add()
+        self.assertIn(self.MARK, json.dumps(self.get()[1]))
+        with mock.patch.object(server, "Store", side_effect=AssertionError("the database was opened")):
+            self.state.cache = None
+            status, state = self.call("GET", "/api/state")
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            self.addCleanup(conn.close)
+            conn.request("GET", "/api/events", headers={"Host": f"127.0.0.1:{self.port}"})
+            res = conn.getresponse()            # kept: the stream closes with it
+            event = res.fp.readline()
+        self.assertEqual(status, 200)
+        for body in (state, event):
+            self.assertIn(b'"customers": [{"id": "acme", "name": "Acme", "folders": ["/w/acme"]}]', body)
+            self.assertNotIn(self.MARK.encode(), body)
+
+    def test_unknown_customer_is_404(self):
+        path = self.customer("broken", level="act")
+        for cid in ("globex", "../acme", "acme/../acme", "", "ACME!", "broken"):
+            status, out = self.get(cid)
+            self.assertEqual((status, out["ok"]), (404, False), cid)
+        for cid in ("globex", "../acme", None, 5, ["acme"], {"a": 1}, "broken"):
+            for what in ("act", "refresh", "channel"):
+                status, out = self.post(what, customer=cid, item=1, action="done", channel="C1", on=True)
+                self.assertEqual((status, out["ok"]), (404, False), cid)
+        self.assertEqual([p.name for p in path.parent.iterdir()], ["customer.json"])
+        self.assertFalse((self.base / "globex").exists())
+
+    def test_list_has_every_field_and_only_safe_links(self):
+        self.assertEqual(self.get(), (200, {
+            "customer": "acme", "level": "draft", "checkedAt": None, "running": False, "left": 0, "notJudged": "", "lastError": None,
+            "boardProblems": [], "sources": [{"name": "boards", "okAt": None, "error": "", "failedSince": None}], "channels": [],
+            "parts": {"waiting_on_you": [], "to_do": [], "waiting_on_them": [], "news": []}, "closedForYou": []}))
+        first, second = self.add(), self.add(key="m2", link="javascript:alert(1)")
+        ticket, closed = self.add("to_do", "m3", by="rule", group="In progress", link=None), self.add("news", "m4")
+        with self.store() as s:
+            s.update_item(closed, "rule", state="closed")
+        self.customer("globex")
+        self.add(key="m9", cid="globex")
+        out = self.get()[1]
+        self.assertEqual(out["parts"]["waiting_on_you"][0], {
+            "id": first, "part": "waiting_on_you", "summary": "Anna asks " + self.MARK, "draft": "Draft " + self.MARK,
+            "link": "https://chat.example/m1", "source": "slack", "author": "Anna", "at": 100.0, "until": None, "group": "", "madeBy": "pm"})
+        self.assertEqual([(i["id"], i["link"]) for i in out["parts"]["waiting_on_you"][1:]], [(second, None)])
+        self.assertEqual([(i["id"], i["link"], i["group"], i["madeBy"]) for i in out["parts"]["to_do"]], [(ticket, None, "In progress", "rule")])
+        self.assertEqual((out["parts"]["news"], [(i["id"], i["part"]) for i in out["closedForYou"]]), ([], [(closed, "news")]))
+        self.customer("acme", level="read")
+        self.assertNotIn("Draft", json.dumps(self.get()[1]))
+
+    def test_act_changes_the_item(self):
+        item, other = self.add(), self.add(key="m2")
+        self.customer("globex")
+        same_id = self.add(cid="globex")
+        self.assertEqual(same_id, item)
+
+        def row(cid="acme"):
+            with self.store(cid) as s:
+                return tuple(s.db.execute("SELECT state, until FROM items WHERE id = ?", (item,)).fetchone())
+        tomorrow = time.time() + 86400
+        for action, until, want in (("done", None, ("done", None)), ("reopen", None, ("open", None)), ("not_mine", None, ("not_mine", None)),
+                                    ("reopen", None, ("open", None)), ("snooze", tomorrow, ("snoozed", tomorrow))):
+            before = self.state.version
+            self.assertEqual(self.post("act", item=item, action=action, until=until), (200, {"ok": True, "error": ""}))
+            self.assertEqual(row(), want)
+            self.assertGreater(self.state.version, before)          # the pages know that they must fetch again
+        self.assertEqual([i["id"] for i in self.get()[1]["parts"]["waiting_on_you"]], [other])
+        before = self.state.version
+        for bad in ({"action": "delete"}, {"action": "send"}, {"action": None}, {"action": ["done"]}, {"action": "snooze"},
+                    {"action": "snooze", "until": "2026-12-29"}, {"action": "snooze", "until": True}, {"action": "snooze", "until": 10 ** 400},
+                    {"action": "snooze", "until": tomorrow * 1000}, {"action": "snooze", "until": float("nan")},
+                    {"action": "done", "item": 999}, {"action": "done", "item": True}, {"action": "done", "item": str(item)},
+                    {"action": "done", "item": 10 ** 30}, {"action": "done", "item": None}):
+            status, out = self.post("act", **{"item": item, **bad})
+            self.assertEqual((status, out["ok"], bool(out["error"])), (200, False, True), bad)
+        self.assertEqual((row(), self.state.version), (("snoozed", tomorrow), before))
+        self.assertEqual(row("globex"), ("open", None))
+
+    def test_act_during_a_run(self):
+        item, writing, go_on = self.add(), threading.Event(), threading.Event()
+
+        def write():
+            with self.store() as s, s.transaction():        # as a run that saves what a source returned
+                s.set_meta("x", 1)
+                writing.set()
+                go_on.wait(1)
+        run_ = threading.Thread(target=write)
+        run_.start()
+        self.addCleanup(run_.join)
+        self.assertTrue(writing.wait(10))
+        started = time.monotonic()
+        self.assertEqual(self.get()[0], 200)
+        self.assertLess(time.monotonic() - started, 0.9)            # reading does not wait
+        self.assertEqual(self.post("act", item=item, action="done")[1], {"ok": True, "error": ""})
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.get()[1]["parts"]["waiting_on_you"], [])
+
+    def test_damaged_list_is_an_answer_without_details(self):
+        (self.base / "acme" / "pm.db").write_text(self.MARK * 100)
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            for status, out in (self.get(), self.post("act", item=1, action="done")):
+                self.assertEqual((status, out["ok"]), (500, False))
+                self.assertNotIn(self.MARK, out["error"])
+        self.assertEqual(log.getvalue(), "")
+
+    def test_refresh_starts_a_run(self):
+        going = threading.Event()
+        self.state.pm_process = lambda customer: going.wait(30) and {"error": "", "no_source": False}
+        self.assertEqual(self.post("refresh"), (200, {"ok": True, "error": ""}))
+        self.assertTrue(self.get()[1]["running"])
+        self.assertFalse(self.post("refresh")[1]["ok"])
+        going.set()
+        deadline = time.monotonic() + 30
+        while self.get()[1]["running"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(self.get()[1]["running"])
+
+    def test_followups_show_why_a_run_failed(self):
+        def broken(*_):
+            raise run.SourceError("gitlab refused the token")
+        board = {"path": "/w/acme/.agent-work/board.md", "error": "cannot read the board"}
+        good = {"boards": lambda *a: ([], "", {"board_problems": [board]}), "jira": lambda *a: ([], "", {})}
+        self.customer("acme", sources={"jira": {}, "gitlab": {}}, budget_usd=0.01)
+        with self.store() as s:
+            s.put({"source": "jira", "key": "SHOP-142/1", "thread": "SHOP-142", "kind": "message", "author": "Anna", "mine": False,
+                   "ts": 1.0, "link": None, "text": self.MARK, "data": {}})
+            s.source_failed("slack", "removed from customer.json", 5.0)
+        t0 = time.time() - 1000
+        self.assertEqual(run.run("acme", self.base, t0, sources={**good, "gitlab": broken})["error"], "")
+        killed = {"at": t0 + 10, "text": "the run took longer than 30 minutes and was stopped"}
+        self.state.pm_runs["acme"] = {"error": dict(killed)}
+        out = self.get()[1]
+        self.assertEqual(out["lastError"], killed)
+        self.assertEqual((out["checkedAt"], out["left"]), (t0, 1))
+        self.assertIn("budget_usd", out["notJudged"])
+        self.assertEqual(out["boardProblems"], [board])
+        self.assertEqual(out["sources"], [{"name": "boards", "okAt": t0, "error": "", "failedSince": None},
+                                          {"name": "jira", "okAt": t0, "error": "", "failedSince": None},
+                                          {"name": "gitlab", "okAt": None, "error": "gitlab refused the token", "failedSince": t0}])
+        # a crash is no complete run, and a run without a working source is not one that worked
+        with mock.patch.object(run, "_run", side_effect=KeyError(self.MARK)):
+            run.run("acme", self.base, t0 + 20)
+        self.assertEqual((self.get()[1]["checkedAt"], self.get()[1]["lastError"]), (t0, killed))
+        run.run("acme", self.base, t0 + 30, sources={"boards": good["boards"], "jira": broken, "gitlab": broken})
+        self.assertEqual((self.get()[1]["checkedAt"], self.get()[1]["lastError"]), (t0 + 30, killed))
+        run.run("acme", self.base, time.time() + 9999, sources=good)        # the clock was wrong for a moment
+        self.assertEqual(self.get()[1]["lastError"], killed)
+        run.run("acme", self.base, t0 + 40, sources=good)                   # by hand: the office did not see it
+        self.assertIsNone(self.get()[1]["lastError"])
+
+    def test_channel_switch_is_saved(self):
+        channels = [{"id": "C%d" % n, "name": "channel-%d" % n} for n in range(8)]
+        slack = {"workspace_url": "https://chat.example/", "off": ["C0"]}
+        path = self.customer("acme", sources={"slack": slack, "jira": {"url": "x"}}, extra={"kept": "\u00e9"})
+        with self.store() as s:
+            s.set_meta("slack_channels", channels)
+        before = json.loads(path.read_text())
+        self.assertEqual(self.get()[1]["channels"], [{**c, "on": c["id"] != "C0"} for c in channels])
+        with mock.patch.object(Path, "write_text", autospec=True, side_effect=self.slow_write(Path.write_text)):
+            together = [threading.Thread(target=self.post, args=("channel",), kwargs={"channel": c["id"], "on": False}) for c in channels]
+            [t.start() for t in together]
+            while any(t.is_alive() for t in together):
+                json.loads(path.read_text())                         # never half a file
+            [t.join() for t in together]
+        saved = json.loads(path.read_text())
+        self.assertEqual(sorted(saved["sources"]["slack"].pop("off")), [c["id"] for c in channels])
+        before["sources"]["slack"].pop("off")
+        self.assertEqual(saved, before)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.post("channel", channel="C3", on=True)[1], {"ok": True, "error": ""})
+        self.assertEqual([c["id"] for c in self.get()[1]["channels"] if c["on"]], ["C3"])
+        text = path.read_text()
+        for bad in ({"channel": "C99", "on": False}, {"channel": None, "on": False}, {"channel": ["C3"], "on": False}, {"channel": "C3"},
+                    {"channel": "C3", "on": "no"}):
+            self.assertFalse(self.post("channel", **bad)[1]["ok"], bad)
+        self.assertEqual(path.read_text(), text)
+        for broken in ('{"name": "Acme", ', json.dumps({**before, "level": "act"})):
+            path.write_text(broken)
+            self.assertEqual(self.post("channel", channel="C3", on=False)[0], 404)
+            self.assertEqual(path.read_text(), broken)
+        odd = json.dumps({**before, "sources": {"slack": {"off": "C3"}}})
+        path.write_text(odd)
+        self.assertFalse(self.post("channel", channel="C3", on=False)[1]["ok"])
+        self.assertEqual((path.read_text(), self.get()[0]), (odd, 200))
+        self.customer("acme")                                        # no Slack any more
+        self.assertEqual(self.get()[1]["channels"], [])
+
+    @staticmethod
+    def slow_write(real):
+        def write(path, *a, **k):
+            time.sleep(0.02)
+            return real(path, *a, **k)
+        return write
+
+    def test_broken_customer_is_named_in_the_state(self):
+        for cid, content in (("cut-off", '{"name": '), ("deep", "[" * 200_000), ("level", '{"name": "L", "folders": [], "level": "act"}'),
+                             ("Wrong Name", "{}")):
+            (self.base / cid).mkdir()
+            (self.base / cid / "customer.json").write_text(content)
+        state = self.fresh_state()
+        self.assertEqual([c["id"] for c in state["customers"]], ["acme"])
+        self.assertEqual([b["id"] for b in state["brokenCustomers"]], ["Wrong Name", "cut-off", "deep", "level"])
+        self.assertTrue(all(b["error"] for b in state["brokenCustomers"]))
+        self.assertIn("level must be", state["brokenCustomers"][3]["error"])
+        for cid in ("cut-off", "deep", "level", "Wrong Name"):
+            shutil.rmtree(self.base / cid)
+        self.assertEqual(self.fresh_state()["brokenCustomers"], [])
+        with mock.patch.object(server.pm_config, "load", side_effect=AssertionError("read again")):
+            self.assertEqual(len(self.fresh_state()["customers"]), 1)          # nothing changed, so nothing is read
+        self.customer("acme", name="Acme Shops")
+        self.assertEqual(self.fresh_state()["customers"][0]["name"], "Acme Shops")
+
+    def sessions(self, *cwds):
+        self.state.hooks = server.Hooks()
+        for n, cwd in enumerate(cwds):
+            self.state.hook({"session_id": "s%d" % n, "hook_event_name": "PermissionRequest", "cwd": cwd})
+            self.state.hook({"session_id": "s%d" % n, "hook_event_name": "SubagentStart", "agent_id": "a", "agent_type": "guest%d" % n, "cwd": cwd})
+
+    def test_customer_folders_win_over_the_folder_name(self):
+        root = self.state.root
+        configs = [{"id": "acme", "folders": [str(root / "C-Acme"), str(root / "worktrees" / "shop-1") + "/"]},
+                   {"id": "globex", "folders": [str(root / "C-Acme" / "portal")]}]
+        for path, want in ((root / "C-Acme" / "shop", "acme"), (root / "worktrees" / "shop-1", "acme"),
+                           (root / "worktrees" / "shop-1" / "src", "acme"), (root / "worktrees" / "shop-12", "worktrees"),
+                           (root / "C-Acme" / "portal" / "x", "globex"), (root / "C-Initech" / "x", "Initech"),
+                           (root / "solo", "solo"), (root, ""), ("/elsewhere", ""), ("", "")):
+            self.assertEqual(server.customer_of(str(path), configs, root), want, path)
+        self.customer("acme", folders=configs[0]["folders"])
+        work = root / "worktrees" / "shop-1" / ".agent-work"
+        work.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, root / "worktrees")
+        self.state.dirs, self.state.dirs_at = [work], time.time()
+        self.addCleanup(setattr, self.state, "dirs_at", 0.0)
+        self.sessions(str(work.parent), "/elsewhere")
+        state = self.fresh_state()
+        self.assertEqual([w["customer"] for w in state["workspaces"]], ["acme"])
+        self.assertEqual([t["customer"] for t in state["terminals"]], ["acme", ""])
+        self.assertEqual({q["cwd"]: q["customer"] for q in state["questions"]["open"]}, {str(work.parent): "acme", "/elsewhere": ""})
+        now = {(e["via"], e["customer"]) for a in state["agents"] for e in a["now"]}
+        self.assertEqual(now, {("terminal", "acme"), ("terminal", ""), ("subagent", "acme"), ("subagent", "")})
+        self.state.herdr = True                                      # with Herdr there are targets too
+        self.addCleanup(setattr, self.state, "herdr", False)
+        herdr = [{"address": "t1", "agent": "claude-code", "cwd": str(work.parent), "status": "working"}, {"address": "t2", "agent": "codex", "cwd": None}]
+        with mock.patch.object(server, "herdr_terminals", return_value=(herdr, None)):
+            self.assertEqual([t["customer"] for t in self.fresh_state()["targets"]], ["acme", ""])
+
+    def test_without_customers_nothing_changes(self):
+        shutil.rmtree(self.base)
+        work = self.state.root / "C-Initech" / "api" / ".agent-work"
+        work.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, self.state.root / "C-Initech")
+        self.state.dirs, self.state.dirs_at = [work], time.time()
+        self.addCleanup(setattr, self.state, "dirs_at", 0.0)
+        self.sessions(str(work.parent))
+        state = self.fresh_state()
+        self.assertEqual((state["customers"], state["brokenCustomers"]), ([], []))
+        self.assertEqual([(w["customer"], w["repo"]) for w in state["workspaces"]], [("Initech", "api")])
+        self.assertEqual({e["customer"] for a in state["agents"] for e in a["now"]}, {""})
+        self.assertFalse(self.base.exists())
 
 
 if __name__ == "__main__":
