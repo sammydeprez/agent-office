@@ -23,12 +23,13 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS records (
     id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL,
     author TEXT, mine INTEGER NOT NULL, ts REAL NOT NULL, link TEXT, text TEXT NOT NULL, data TEXT NOT NULL,
-    hash TEXT NOT NULL, judged_at REAL, UNIQUE (source, key));
+    hash TEXT NOT NULL, changed_at REAL NOT NULL, judged_at REAL, UNIQUE (source, key));
 CREATE INDEX IF NOT EXISTS records_thread ON records (thread);
 CREATE TABLE IF NOT EXISTS items (
     id INTEGER PRIMARY KEY, part TEXT NOT NULL, "group" TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL,
     draft TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'open', until REAL,
-    closed_by TEXT NOT NULL DEFAULT '', closed_at REAL, thread TEXT NOT NULL);
+    closed_by TEXT NOT NULL DEFAULT '', closed_at REAL, thread TEXT NOT NULL,
+    made_by TEXT NOT NULL, opened_at REAL NOT NULL, reopened_at REAL);
 CREATE INDEX IF NOT EXISTS items_thread ON items (thread);
 CREATE TABLE IF NOT EXISTS item_records (
     item_id INTEGER NOT NULL, record_id INTEGER NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (item_id, record_id));
@@ -45,6 +46,11 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 def digest(record):
     """Changes when the text or the data of a record changes. It outlives the text."""
     return hashlib.sha256(json.dumps([record["text"], record["data"]], sort_keys=True).encode()).hexdigest()
+
+
+def maker(by):
+    """The rules and the PM each have their own items: "rule" or "pm"."""
+    return "rule" if by == "rule" else "pm"
 
 
 def as_record(row):
@@ -94,9 +100,12 @@ class Store:
         self.db.close()
 
     @contextmanager
-    def writing(self):
+    def transaction(self):
         """One transaction that has the write lock from its first read: a click in the page and a run
-        cannot both decide on the same old state."""
+        cannot both decide on the same old state. Inside another one it is part of that one."""
+        if self.db.in_transaction:
+            yield
+            return
         self.db.execute("BEGIN IMMEDIATE")
         try:
             yield
@@ -112,13 +121,13 @@ class Store:
         values = [record[k] for k in RECORD]
         values[RECORD.index("mine")] = int(bool(record["mine"]))
         values[RECORD.index("data")] = json.dumps(record["data"])
-        values += [new, None]            # new text is not judged yet
-        with self.writing():
+        values += [new, time.time(), None]            # new text is not judged yet
+        with self.transaction():
             old = self.db.execute("SELECT id, hash FROM records WHERE source = ? AND key = ?",
                                   (record["source"], record["key"])).fetchone()
             if old and old["hash"] == new:
                 return "same"
-            columns = RECORD + ("hash", "judged_at")
+            columns = RECORD + ("hash", "changed_at", "judged_at")
             if old:
                 self.db.execute("UPDATE records SET %s WHERE id = ?" % ", ".join(c + " = ?" for c in columns),
                                 values + [old["id"]])
@@ -141,7 +150,7 @@ class Store:
             "SELECT * FROM records WHERE kind = 'message' AND judged_at IS NULL ORDER BY ts, id")]
 
     def mark_judged(self, records: list) -> None:
-        with self.writing():
+        with self.transaction():
             for r in records:       # the hash: a message edited since it was read has to be judged again
                 self.db.execute("UPDATE records SET judged_at = ? WHERE source = ? AND key = ? AND hash = ? "
                                 "AND judged_at IS NULL", (time.time(), r["source"], r["key"], digest(r)))
@@ -149,18 +158,19 @@ class Store:
     # --- items
 
     def add_item(self, part, summary, thread, records, draft="", by="pm", group="") -> int:
-        """Put something on the list, and return its id. Not always a new item:
+        """Put something on the list, and return its id. The rules (by="rule") and the PM never see each
+        other's items here. Not always a new item:
         - an open or snoozed item in the same part about one of these records is updated;
         - when the user marked something on this thread done or not mine and has seen all the records
           (see _unseen), nothing changes;
         - when he has not, his closed item opens again if it is in the same part or about one of these
           records. Otherwise it stays closed and this is a new item."""
         fields = {"part": part, "summary": summary, "draft": draft, "group": group}
-        with self.writing():
+        with self.transaction():
             ids = [self._record_id(r) for r in records]
-            item_id = self._live_item(part, thread, ids)
+            item_id = self._live_item(part, thread, ids, maker(by))
             if item_id is None:
-                closed, fits = self._closed_items(part, thread, ids)
+                closed, fits = self._closed_items(part, thread, ids, maker(by))
                 if closed and not self._unseen(ids, closed):
                     return closed[0]["id"]
                 if fits:
@@ -168,8 +178,9 @@ class Store:
             if item_id is None:
                 self._check(by, fields)
                 item_id = self.db.execute(
-                    'INSERT INTO items (part, summary, draft, "group", thread) VALUES (?, ?, ?, ?, ?)',
-                    (part, summary, draft, group, thread)).lastrowid
+                    'INSERT INTO items (part, summary, draft, "group", thread, made_by, opened_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    (part, summary, draft, group, thread, maker(by), time.time())).lastrowid
                 self._log(item_id, by, "added")
             else:
                 self._update(item_id, by, fields)
@@ -177,12 +188,17 @@ class Store:
             return item_id
 
     def update_item(self, item_id, by, records=(), **fields) -> bool:
-        """Change an item and link the records to it. What the user marked done or not mine is his: for
+        """Change an item and link the records to it. The rules and the PM cannot change each other's
+        items; only closing by a rule works on both. What the user marked done or not mine is his: for
         anyone else this does nothing and returns False, unless a record is new to him. Then the item opens
         again with these fields. A change that would close it is always refused."""
-        with self.writing():
+        with self.transaction():
             ids = [self._record_id(r) for r in records]
-            item = self.db.execute("SELECT id, state, closed_at FROM items WHERE id = ?", (item_id,)).fetchone()
+            item = self.db.execute("SELECT id, state, closed_at, made_by FROM items WHERE id = ?",
+                                   (item_id,)).fetchone()
+            closes = by == "rule" and fields == {"state": "closed"} and not ids
+            if item and by != "me" and item["made_by"] != maker(by) and not closes:
+                return False
             if item and by != "me" and item["state"] in ("done", "not_mine"):
                 if fields.get("state") in CLOSED or not self._unseen(ids, [item]):
                     return False
@@ -195,7 +211,7 @@ class Store:
         """Open items, snoozed ones that are due, and what a rule closed in the last 7 days."""
         return [dict(r) for r in self.db.execute("""
             SELECT i.id, i.part, i."group", i.summary, i.draft, i.state, i.until, i.closed_by, i.closed_at, i.thread,
-                   r.source, r.author, r.ts, r.link
+                   i.made_by, i.opened_at, i.reopened_at, r.source, r.author, r.ts, r.link
             FROM items i LEFT JOIN records r ON r.id = (
                 SELECT n.id FROM records n JOIN item_records l ON l.record_id = n.id
                 WHERE l.item_id = i.id ORDER BY n.ts DESC, n.id DESC LIMIT 1)
@@ -222,19 +238,19 @@ class Store:
             raise ValueError("record %s %s is not in the store" % (record["source"], record["key"]))
         return row["id"]
 
-    def _live_item(self, part, thread, record_ids):
+    def _live_item(self, part, thread, record_ids, made_by):
         for row in self.db.execute("SELECT l.item_id, l.record_id FROM items i JOIN item_records l ON l.item_id = i.id "
-                                   "WHERE i.thread = ? AND i.part = ? AND i.state IN ('open', 'snoozed') ORDER BY i.id",
-                                   (thread, part)):
+                                   "WHERE i.thread = ? AND i.part = ? AND i.made_by = ? "
+                                   "AND i.state IN ('open', 'snoozed') ORDER BY i.id", (thread, part, made_by)):
             if row["record_id"] in record_ids:
                 return row["item_id"]
         return None
 
-    def _closed_items(self, part, thread, record_ids):
+    def _closed_items(self, part, thread, record_ids, made_by):
         """What the user closed on this thread, the best match first: about one of these records, then in
         the same part, then the latest. Also whether that first one fits: it is one of the first two."""
-        rows = self.db.execute("SELECT id, part, closed_at FROM items WHERE thread = ? AND state IN ('done', 'not_mine')",
-                               (thread,)).fetchall()
+        rows = self.db.execute("SELECT id, part, closed_at FROM items WHERE thread = ? AND made_by = ? "
+                               "AND state IN ('done', 'not_mine')", (thread, made_by)).fetchall()
         about = {i["id"] for i in rows for r in record_ids if self.db.execute(
             "SELECT 1 FROM item_records WHERE item_id = ? AND record_id = ?", (i["id"], r)).fetchone()}
         rows.sort(key=lambda i: (i["id"] in about, i["part"] == part, i["closed_at"], i["id"]), reverse=True)
@@ -242,14 +258,17 @@ class Store:
 
     def _unseen(self, record_ids, closed):
         """The records that are new to the user, given the items he closed. He has seen a record when it was
-        linked to such an item, or judged before he closed one, and it has not changed since. Its own time
+        linked to such an item or judged before he closed one, and it has not changed since, not even back
+        to what it was. Its own time
         says nothing: a message can be sent before the click and collected after it."""
         def seen(record_id):
-            rec = self.db.execute("SELECT hash, judged_at FROM records WHERE id = ?", (record_id,)).fetchone()
+            rec = self.db.execute("SELECT hash, changed_at, judged_at FROM records WHERE id = ?",
+                                  (record_id,)).fetchone()
             if rec["judged_at"] is not None and any(rec["judged_at"] < i["closed_at"] for i in closed):
                 return True         # judged_at is cleared when the record changes
             return any(self.db.execute("SELECT 1 FROM item_records WHERE item_id = ? AND record_id = ? AND hash = ?",
-                                       (i["id"], record_id, rec["hash"])).fetchone() for i in closed)
+                                       (i["id"], record_id, rec["hash"])).fetchone()
+                       for i in closed if rec["changed_at"] <= i["closed_at"])
         return [r for r in record_ids if not seen(r)]
 
     def _link(self, item_id, record_ids):
@@ -288,6 +307,10 @@ class Store:
             changed.update(closed_by=by if closing else "", closed_at=time.time() if closing else None)
             if changed["state"] != "snoozed":
                 changed["until"] = None
+            if changed["state"] == "open":
+                changed["opened_at"] = time.time()
+                if by == "me":
+                    changed["reopened_at"] = changed["opened_at"]
         self.db.execute("UPDATE items SET %s WHERE id = ?" % ", ".join('"%s" = ?' % k for k in changed),
                         list(changed.values()) + [item_id])
         self._log(item_id, by, change)
@@ -309,7 +332,7 @@ class Store:
         self.db.execute("INSERT OR REPLACE INTO sources (name, ok_at, position) VALUES (?, ?, ?)", (name, now, position))
 
     def source_failed(self, name, error, now) -> None:
-        with self.writing():
+        with self.transaction():
             self.db.execute("INSERT OR IGNORE INTO sources (name) VALUES (?)", (name,))
             self.db.execute("UPDATE sources SET error = ?, failed_since = COALESCE(failed_since, ?) WHERE name = ?",
                             (error, now, name))
@@ -326,7 +349,7 @@ class Store:
         never became an item. The record and its hash stay, so that it is not collected again. Text that
         another item still needs, or that is not judged yet, stays too."""
         before = now - 30 * DAY
-        with self.writing():
+        with self.transaction():
             self.db.execute("UPDATE items SET draft = '' WHERE closed_at <= ? AND draft != ''", (before,))
             self.db.execute("""
                 UPDATE records SET text = '' WHERE text != '' AND (kind != 'message' OR judged_at IS NOT NULL)

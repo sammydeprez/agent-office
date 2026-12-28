@@ -26,14 +26,25 @@ def _close(store, items):
     return [i["id"] for i in items if store.update_item(i["id"], "rule", state="closed")]
 
 
+def _rule_items(store, thread):
+    """The live items the rules made on this thread."""
+    return [i for i in _live(store) if i["thread"] == thread and i["made_by"] == "rule"]
+
+
+def _answered(store, item):
+    if item["part"] != "waiting_on_you" or item["ts"] is None:
+        return False
+    records = store.records(thread=item["thread"], source=item["source"])
+    # open discussions on my merge request: the tracker says when those are answered, see merge_requests
+    if any(r["kind"] == "mr" and r["data"]["mine"] and r["data"]["open_notes_for_me"] for r in records):
+        return False
+    since = max(item["ts"], item["reopened_at"] or 0)
+    return any(r["kind"] == "message" and r["mine"] and r["ts"] > since for r in records)
+
+
 def own_replies(store, now) -> list:
     """Take out of "waiting_on_you" what the user has answered since. Returns the ids."""
-    answered = [
-        item for item in _live(store)
-        if item["part"] == "waiting_on_you" and item["ts"] is not None
-        and any(r["kind"] == "message" and r["mine"] and r["ts"] > item["ts"]
-                for r in store.records(thread=item["thread"], source=item["source"]))]
-    return _close(store, answered)
+    return _close(store, [i for i in _live(store) if _answered(store, i)])
 
 
 def _merge_outcome(data):
@@ -53,21 +64,24 @@ def merge_requests(store, records, now) -> None:
     """An item is offered only when the outcome changes: a rule that closed one does not hold back a
     new one, so offering it every run would bring it back every run."""
     for r in records:
-        old = store.record(r["source"], r["key"])
-        store.put(r)
-        before = _merge_outcome(old["data"]) if old else None
-        after = _merge_outcome(r["data"])
-        items = [i for i in _live(store) if i["thread"] == r["thread"]]
-        if r["data"]["state"] in FINISHED:
-            if not old or old["data"]["state"] not in FINISHED:
-                _close(store, items)
-        elif before != after:
-            if before:          # only the item made here: it links to the merge request itself
-                _close(store, [i for i in items if i["part"] == before[0] and i["link"] == old["link"]])
-            if after:
-                part, group, say = after
-                store.add_item(part, clip("%s: %s. %s" % (r["key"], say, r["text"])), r["thread"], [r],
-                               by="rule", group=group)
+        with store.transaction():
+            _merge_request(store, r)
+
+
+def _merge_request(store, r):
+    old = store.record(r["source"], r["key"])
+    store.put(r)
+    before = _merge_outcome(old["data"]) if old else None
+    after = _merge_outcome(r["data"])
+    if r["data"]["state"] in FINISHED:
+        if not old or old["data"]["state"] not in FINISHED:
+            _close(store, [i for i in _live(store) if i["thread"] == r["thread"]])
+    elif before != after:
+        _close(store, _rule_items(store, r["thread"]))
+        if after:
+            part, group, say = after
+            store.add_item(part, clip("%s: %s. %s" % (r["key"], say, r["text"])), r["thread"], [r],
+                           by="rule", group=group)
 
 
 def to_do_group(ticket: dict, me: str) -> str:
@@ -93,30 +107,47 @@ def _changes(old, new):
 def tickets(store, records, seen_before, now, me) -> None:
     """seen_before: an earlier run has read the tickets, so an unknown one is new."""
     for r in records:
-        old = store.record(r["source"], r["key"])
-        store.put(r)
-        data, key = r["data"], r["key"]
-        items = [i for i in _live(store) if i["thread"] == r["thread"]]
-        if data["category"] == "done":
-            # only when it gets finished: what is asked about it later stays
-            if not old or old["data"]["category"] != "done":
-                _close(store, items)
-            continue
-        # to_do before news: see Store.add_item
-        if me in (data["assignee"], data["creator"]):
-            store.add_item("to_do", clip("%s: %s" % (key, r["text"])), r["thread"], [r], by="rule",
-                           group=to_do_group(r, me))
-        elif old and me in (old["data"]["assignee"], old["data"]["creator"]):
-            _close(store, [i for i in items if i["part"] == "to_do" and i["link"] == old["link"]])
-        news = ""
-        if old:
-            changes = _changes(old["data"], data)
-            if changes:
-                news = "%s: %s. %s" % (key, changes, r["text"])
-        elif seen_before:
-            news = "%s is new: %s" % (key, r["text"])
-        if news:
-            store.add_item("news", clip(news), r["thread"], [r], by="rule")
+        with store.transaction():
+            _ticket(store, r, seen_before, now, me)
+
+
+def _ticket(store, r, seen_before, now, me):
+    old = store.record(r["source"], r["key"])
+    store.put(r)
+    data = r["data"]
+    if data["category"] == "done":
+        # only when it gets finished: what is asked about it later stays
+        if not old or old["data"]["category"] != "done":
+            _close(store, [i for i in _live(store) if i["thread"] == r["thread"]])
+        return
+    # to_do before news: see Store.add_item
+    if me in (data["assignee"], data["creator"]):
+        store.add_item("to_do", clip("%s: %s" % (r["key"], r["text"])), r["thread"], [r], by="rule",
+                       group=to_do_group(r, me))
+    elif old and me in (old["data"]["assignee"], old["data"]["creator"]):
+        _close(store, [i for i in _rule_items(store, r["thread"]) if i["part"] == "to_do"])
+    news = _news(store, r, old, seen_before, now, me)
+    if news:
+        store.add_item("news", clip(news), r["thread"], [r], by="rule")
+
+
+def _news(store, r, old, seen_before, now, me):
+    """What to say under "news", or an empty string."""
+    data, key, title = r["data"], r["key"], r["text"]
+    if not old:
+        if not seen_before:
+            return ""
+        if data["created"] >= now - 14 * DAY:
+            return "%s is new: %s" % (key, title)
+        return "%s is now assigned to you: %s" % (key, title) if data["assignee"] == me else ""
+    changes = _changes(old["data"], data)
+    if not changes:
+        return ""
+    unread = [i["summary"] for i in _rule_items(store, r["thread"]) if i["part"] == "news"]
+    if not unread:
+        return "%s: %s. %s" % (key, changes, title)
+    # the newest first: what does not fit is cut off at the end
+    return "%s: %s; %s" % (key, changes, unread[0][len(key):].lstrip(": "))
 
 
 def board_differences(tickets: list, rows: list) -> list:
@@ -127,13 +158,14 @@ def board_differences(tickets: list, rows: list) -> list:
         data = known.get(row["key"])
         if data is None:
             continue
-        word = re.match(r"\W*([a-z]*)", row["status"].lower()).group(1)
+        word = re.match(r"[^a-z]*([a-z]*)", row["status"].lower()).group(1)
         if (word in FINISHED) != (data["category"] == "done"):
             found.append({"key": row["key"], "jira": data["status"], "board": row["status"], "path": row["path"]})
     return found
 
 
 def expire_news(store, now) -> None:
-    """News is closed 7 days after the last activity on it."""
-    _close(store, [i for i in _live(store)
-                   if i["part"] == "news" and i["ts"] is not None and i["ts"] < now - 7 * DAY])
+    """News is closed 7 days after the last activity on it, after it was last opened, and after the date
+    it was snoozed to."""
+    _close(store, [i for i in _live(store) if i["part"] == "news"
+                   and max(i["ts"] or 0, i["opened_at"], i["until"] or 0) < now - 7 * DAY])

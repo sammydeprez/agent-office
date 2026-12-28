@@ -171,7 +171,10 @@ class StoreTest(CustomerTest):
 
     def test_item_shows_its_newest_record(self):
         i = self.add(rec("m2", ts=200.0, author="Ben"), rec("m1"), draft="Hi", group="sprint")
-        self.assertEqual(self.s.items(300.0), [{
+        item, = self.s.items(300.0)
+        self.assertAlmostEqual(item.pop("opened_at"), time.time(), delta=60)
+        self.assertEqual([item], [{
+            "made_by": "pm", "reopened_at": None,
             "id": i, "part": "waiting_on_you", "group": "sprint", "summary": "Anna asks", "draft": "Hi",
             "state": "open", "until": None, "closed_by": "", "closed_at": None, "thread": "t1",
             "source": "slack", "author": "Ben", "ts": 200.0, "link": "https://chat.example/m2"}])
@@ -392,7 +395,7 @@ class StoreTest(CustomerTest):
 def ticket(key="SHOP-142", ts=100.0, title="Fix the basket", **data):
     return rec(key, key, ts, source="jira", kind="ticket", text=title,
                data={"status": "To Do", "category": "new", "priority": "Medium", "in_sprint": False,
-                     "assignee": "me-1", "creator": "anna-1", **data})
+                     "assignee": "me-1", "creator": "anna-1", "created": 900.0, **data})
 
 
 def mr(ts=100.0, title="Add the basket", **data):
@@ -517,13 +520,132 @@ class RulesTest(CustomerTest):
         self.assertEqual(self.live(), [])
 
     def test_news_expires_after_7_days(self):
-        now = 100.0 + 7 * DAY + 1
+        now = time.time()
         old, waiting = self.add(rec(), part="news"), self.add(rec("m2", "t2"))
         todo = self.add(rec("m3", "t3"), part="to_do")
-        fresh = self.add(rec("m4", "t4", ts=200.0), part="news")
-        rules.expire_news(self.s, now)
+        fresh = self.add(rec("m4", "t4", ts=now + DAY), part="news")
+        rules.expire_news(self.s, now + 6 * DAY)
+        self.assertEqual(len(self.live()), 4)
+        rules.expire_news(self.s, now + 7 * DAY + 60)
         self.assertEqual([self.state(i) for i in (old, waiting, todo, fresh)],
                          [("closed", "rule"), ("open", ""), ("open", ""), ("open", "")])
+
+    def test_late_news_and_snoozed_news(self):
+        now = time.time()
+        late = self.add(rec(ts=now - 10 * DAY), part="news")
+        snoozed = self.add(rec("m2", "t2", ts=now), part="news")
+        self.s.act(snoozed, "snooze", now + 10 * DAY)
+        rules.expire_news(self.s, now + 6 * DAY)
+        self.assertEqual(self.state(late), ("open", ""))
+        rules.expire_news(self.s, now + 9 * DAY)
+        self.assertEqual([self.state(i)[0] for i in (late, snoozed)], ["closed", "snoozed"])
+        rules.expire_news(self.s, now + 16 * DAY)
+        self.assertEqual(self.state(snoozed), ("snoozed", ""))
+        rules.expire_news(self.s, now + 17 * DAY + 60)
+        self.assertEqual(self.state(snoozed), ("closed", "rule"))
+
+    def test_undo_lasts(self):
+        now = time.time()
+        asked = self.add(rec())
+        news = self.add(rec("m2", "t2"), part="news")
+        self.s.put(rec("r1", ts=200.0, mine=True))
+        self.assertEqual(rules.own_replies(self.s, now), [asked])
+        rules.expire_news(self.s, now + 8 * DAY)
+        for i in (asked, news):
+            self.assertEqual(self.state(i), ("closed", "rule"))
+            self.s.act(i, "reopen")
+        self.assertEqual(rules.own_replies(self.s, now), [])
+        rules.expire_news(self.s, now + 6 * DAY)
+        self.assertEqual([self.state(i) for i in (asked, news)], [("open", "")] * 2)
+        rules.expire_news(self.s, time.time() + 7 * DAY + 60)
+        self.assertEqual(self.state(news), ("closed", "rule"))
+        self.s.put(rec("r2", ts=time.time() + 60, mine=True))
+        self.assertEqual(rules.own_replies(self.s, now), [asked])
+
+    def test_question_answered_before_the_run_that_raises_it_closes(self):
+        self.s.put(rec("r1", ts=200.0, mine=True))
+        asked = self.add(rec())
+        self.assertEqual(rules.own_replies(self.s, time.time()), [asked])
+
+    def test_second_open_discussion_keeps_the_merge_request(self):
+        rules.merge_requests(self.s, [mr(open_notes_for_me=True)], 1000.0)
+        rules.merge_requests(self.s, [dict(mr(mine=False, reviewer_me=True), key="shop!8", thread="shop!8")], 1000.0)
+        for thread in ("shop!7", "shop!8"):
+            self.s.put(rec("n-" + thread, thread, 200.0, source="gitlab", mine=True))
+        kept, review = [i["id"] for i in self.live()]
+        self.assertEqual(rules.own_replies(self.s, 1000.0), [review])
+        self.assertEqual(self.state(kept), ("open", ""))
+
+    def test_rule_items_and_pm_items_never_mix(self):
+        self.run_tickets(ticket(), seen_before=False)
+        todo, = self.live()
+        record = self.s.record("jira", "SHOP-142")
+        promised = self.s.add_item("to_do", "Promised Anna the export", "SHOP-142", [record], draft="Hi")
+        self.assertNotEqual(promised, todo["id"])
+        self.assertFalse(self.s.update_item(todo["id"], "pm", summary="Changed"))
+        self.assertFalse(self.s.update_item(todo["id"], "pm", state="closed"))
+        self.assertFalse(self.s.update_item(promised, "rule", summary="Changed"))
+        for _ in range(2):
+            self.run_tickets(ticket())
+        self.assertEqual({(i["made_by"], i["summary"], i["draft"]) for i in self.live()},
+                         {("rule", "SHOP-142: Fix the basket", ""), ("pm", "Promised Anna the export", "Hi")})
+        self.assertTrue(self.s.update_item(promised, "rule", state="closed"))      # closing works on both
+        self.s.act(todo["id"], "done")
+        comment = rec("c1", "SHOP-142", source="jira")
+        self.s.put(comment)
+        again = self.s.add_item("to_do", "Another promise", "SHOP-142", [record, comment])
+        self.assertNotIn(again, (todo["id"], promised))
+        self.assertEqual(self.state(todo["id"]), ("done", "me"))
+
+    def test_ticket_that_changes_and_changes_back_returns(self):
+        done = ticket(category="done", status="Done")
+        self.run_tickets(ticket(), seen_before=False)
+        self.s.act(self.live()[0]["id"], "done")
+        self.run_tickets(done)
+        self.run_tickets(ticket())
+        self.assertEqual([i["part"] for i in self.live()].count("to_do"), 1)
+
+        other = ticket("SHOP-7")
+        doing = ticket("SHOP-7", status="Doing")
+        self.run_tickets(other, seen_before=False)
+        self.run_tickets(doing)
+        self.s.act([i for i in self.live("news") if i["thread"] == "SHOP-7"][0]["id"], "done")
+        self.run_tickets(ticket("SHOP-7", status="Doing", assignee="ben-1"))
+        self.run_tickets(doing)
+        self.assertEqual([i["part"] for i in self.live() if i["thread"] == "SHOP-7"], ["to_do"])
+
+    def test_unknown_ticket_wording(self):
+        now, old = 100 * DAY, 100 * DAY - 15 * DAY
+        rules.tickets(self.s, [ticket("SHOP-1", assignee="ben-1", created=now - 13 * DAY),
+                               ticket("SHOP-2", created=old), ticket("SHOP-3", assignee="ben-1", created=old)],
+                      True, now, "me-1")
+        self.assertEqual(sorted(i["summary"] for i in self.live("news")),
+                         ["SHOP-1 is new: Fix the basket", "SHOP-2 is now assigned to you: Fix the basket"])
+
+    def test_unread_news_keeps_its_earlier_text(self):
+        self.run_tickets(ticket(assignee="ben-1"))
+        self.run_tickets(ticket(assignee="ben-1", priority="High"))
+        news, = self.live()
+        self.assertEqual(news["summary"], "SHOP-142: priority Medium -> High; is new: Fix the basket")
+        self.run_tickets(ticket(assignee="ben-1", priority="High", status="x" * 200))
+        item, = self.live()
+        self.assertEqual((item["id"], len(item["summary"])), (news["id"], 120))
+
+    def test_stopped_run_repeats_the_ticket(self):
+        with mock.patch.object(self.s, "add_item", side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.run_tickets(ticket())
+            with self.assertRaises(OSError):
+                rules.merge_requests(self.s, [mr()], 1000.0)
+        self.assertEqual(self.s.records(), [])
+        self.run_tickets(ticket())
+        rules.merge_requests(self.s, [mr()], 1000.0)
+        with mock.patch.object(self.s, "update_item", side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.run_tickets(ticket(category="done", status="Done"))
+        self.assertEqual(self.s.record("jira", "SHOP-142"), ticket())
+        self.run_tickets(ticket(category="done", status="Done"))
+        self.assertEqual([i["thread"] for i in self.live()], ["shop!7"])
 
     def test_merge_request_items(self):
         for data, part, group in (({"mine": False, "reviewer_me": True}, "waiting_on_you", ""),
@@ -561,7 +683,7 @@ class RulesTest(CustomerTest):
         found = rules.board_differences(
             [ticket("SHOP-1", **done), ticket("SHOP-2"), ticket("SHOP-3", **done), ticket("SHOP-4"),
              ticket("SHOP-5", **done)],
-            [row("SHOP-1", "In Progress"), row("SHOP-2", "Done (Jira, read 2026-11-28)"), row("SHOP-3", "**MERGED**"),
+            [row("SHOP-1", "In Progress"), row("SHOP-2", "Done (Jira, read 2026-11-28)"), row("SHOP-3", "**MERGED**"), row("SHOP-5", "_Done_"),
              row("SHOP-4", ""), row("SHOP-9", "Done")])
         self.assertEqual(found, [
             {"key": "SHOP-1", "jira": "Done", "board": "In Progress", "path": "/w/acme/board.md"},
