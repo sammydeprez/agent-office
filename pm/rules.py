@@ -35,11 +35,20 @@ def _answered(store, item):
     if item["part"] != "waiting_on_you" or item["ts"] is None:
         return False
     records = store.records(thread=item["thread"], source=item["source"])
+    replies = [r for r in records if r["kind"] in ("message", "reply") and r["mine"]]
+    reopened = item["reopened_at"] or 0
+    about = {}
+    for r in store.item_records(item["id"]):        # oldest first
+        if r["data"].get("discussion"):
+            about.setdefault(r["data"]["discussion"], []).append(r)
+    if about:       # each discussion where someone else wrote what the item is about needs its own answer
+        asked = [d for d, notes in about.items() if not all(n["mine"] for n in notes)] or about
+        return all(any(r["data"].get("discussion") == d and r["ts"] > max(about[d][-1]["ts"], reopened)
+                       for r in replies) for d in asked)
     # open discussions on my merge request: the tracker says when those are answered, see merge_requests
     if any(r["kind"] == "mr" and r["data"]["mine"] and r["data"]["open_notes_for_me"] for r in records):
         return False
-    since = max(item["ts"], item["reopened_at"] or 0)
-    return any(r["kind"] == "message" and r["mine"] and r["ts"] > since for r in records)
+    return any(r["ts"] > max(item["ts"], reopened) for r in replies)
 
 
 def own_replies(store, now) -> list:

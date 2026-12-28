@@ -123,9 +123,13 @@ class Store:
         values[RECORD.index("data")] = json.dumps(record["data"])
         values += [new, time.time(), None]            # new text is not judged yet
         with self.transaction():
-            old = self.db.execute("SELECT id, hash FROM records WHERE source = ? AND key = ?",
+            old = self.db.execute("SELECT id, hash, kind FROM records WHERE source = ? AND key = ?",
                                   (record["source"], record["key"])).fetchone()
             if old and old["hash"] == new:
+                if old["kind"] != record["kind"]:       # a discussion was resolved or reopened
+                    # with the text: a purged reply can have to be judged now
+                    self.db.execute("UPDATE records SET kind = ?, text = ? WHERE id = ?",
+                                    (record["kind"], record["text"], old["id"]))
                 return "same"
             columns = RECORD + ("hash", "changed_at", "judged_at")
             if old:
@@ -145,7 +149,14 @@ class Store:
             "SELECT * FROM records WHERE (?1 IS NULL OR thread = ?1) AND (?2 IS NULL OR source = ?2) ORDER BY ts, id",
             (thread, source))]
 
+    def item_records(self, item_id) -> list:
+        """What an item is about."""
+        return [as_record(r) for r in self.db.execute(
+            "SELECT r.* FROM records r JOIN item_records l ON l.record_id = r.id WHERE l.item_id = ? "
+            "ORDER BY r.ts, r.id", (item_id,))]
+
     def unjudged(self) -> list:
+        """Only messages: a "reply" counts as an answer of the user, and there is nothing to judge in it."""
         return [as_record(r) for r in self.db.execute(
             "SELECT * FROM records WHERE kind = 'message' AND judged_at IS NULL ORDER BY ts, id")]
 
@@ -345,14 +356,15 @@ class Store:
         self.db.execute("INSERT INTO runs (at, data) VALUES (?, ?)", (time.time(), json.dumps(fields)))
 
     def purge(self, now) -> None:
-        """Remove the text of what was closed 30 days ago, and of messages that were judged 30 days ago and
-        never became an item. The record and its hash stay, so that it is not collected again. Text that
-        another item still needs, or that is not judged yet, stays too."""
+        """Remove the text of what was closed 30 days ago, of messages that were judged 30 days ago and
+        never became an item, and of replies collected 30 days ago. The record and its hash stay, so that it
+        is not collected again. Text that another item still needs, or that is not judged yet, stays too."""
         before = now - 30 * DAY
         with self.transaction():
             self.db.execute("UPDATE items SET draft = '' WHERE closed_at <= ? AND draft != ''", (before,))
             self.db.execute("""
                 UPDATE records SET text = '' WHERE text != '' AND (kind != 'message' OR judged_at IS NOT NULL)
-                AND (id IN (SELECT record_id FROM item_records) OR judged_at <= ?)
+                AND (id IN (SELECT record_id FROM item_records) OR judged_at <= ?
+                     OR (kind = 'reply' AND changed_at <= ?))
                 AND id NOT IN (SELECT l.record_id FROM item_records l JOIN items i ON i.id = l.item_id
-                               WHERE i.closed_at IS NULL OR i.closed_at > ?)""", (before, before))
+                               WHERE i.closed_at IS NULL OR i.closed_at > ?)""", (before, before, before))

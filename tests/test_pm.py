@@ -376,6 +376,16 @@ class StoreTest(CustomerTest):
         self.assertEqual(self.s.record("slack", "m3"), linked)
         self.assertEqual(self.s.record("jira", "A-1"), ticket)
 
+    def test_purge_removes_text_of_replies_and_reopening_brings_it_back(self):
+        reply = rec(kind="reply", mine=True)
+        self.s.put(reply)
+        self.s.purge(time.time() + 29 * DAY)
+        self.assertEqual(self.s.record("slack", "m1"), reply)
+        self.s.purge(time.time() + 31 * DAY)
+        self.assertEqual(self.s.record("slack", "m1")["text"], "")
+        self.s.put(dict(reply, kind="message"))         # the PM never read it, and now it has to
+        self.assertEqual(self.s.unjudged(), [dict(reply, kind="message")])
+
     def test_failed_source_keeps_its_position_and_first_failure(self):
         self.s.source_ok("jira", "p1", 10.0)
         self.s.source_failed("jira", "refused", 20.0)
@@ -710,7 +720,7 @@ class Fake:
 
     def __init__(self, test, answer):
         fake, self.answer, self.seen = self, answer, []
-        self.who = {"/rest/api/3/myself": (200, {"accountId": "me-1"}, {}), "/api/v4/user": (200, {"id": 1}, {})}
+        self.who = {"/rest/api/3/myself": (200, {"accountId": "me-1"}, {}), "/api/v4/user": (200, {"id": 1, "username": "me"}, {})}
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -820,7 +830,7 @@ class SourceTest(CustomerTest):
             if path == "/api/v4/merge_requests":
                 return 200, list(author if "author_id" in query else reviewer), {"X-Next-Page": ""}
             if path.endswith("/discussions"):
-                return 200, list(discussions), {"X-Next-Page": ""}
+                return 200, [{"id": "d%d" % n, **d} for n, d in enumerate(discussions)], {"X-Next-Page": ""}
             iid = int(path.rsplit("/", 1)[1])
             if iid in (single or {}):
                 if single[iid] == "moved":
@@ -873,7 +883,7 @@ class SourceTest(CustomerTest):
     def run_rules(self, s, records, seen_before=True):
         """What a run does with the records, apart from the PM."""
         for r in records:
-            if r["kind"] == "message":
+            if r["kind"] in ("message", "reply"):
                 s.put(r)
         rules.tickets(s, [r for r in records if r["kind"] == "ticket"], seen_before, NOW, "me-1")
         rules.merge_requests(s, [r for r in records if r["kind"] == "mr"], NOW)
@@ -932,6 +942,89 @@ class SourceTest(CustomerTest):
         discussions[0]["notes"] = [note(1, resolved=True), note(2, author=1, ts=NOW - 60, resolved=True)]
         self.run_rules(s, gitlab.collect(self.gitlab_customer(fake), "", NOW, self.known(s))[0])
         self.assertEqual([i["part"] for i in self.live(s)], ["waiting_on_them"])
+
+    def run_gitlab(self, s, fake):
+        """One run without the PM. Returns the records by the number of the note, the merge request as 0."""
+        records = gitlab.collect(self.gitlab_customer(fake), "", NOW, self.known(s))[0]
+        self.run_rules(s, records)
+        return {int(r["key"].partition("/note/")[2] or 0): r for r in records}
+
+    def ask_item(self, s, *records):
+        """What the PM does with questions: one item about these notes."""
+        item = s.add_item("waiting_on_you", "Anna asks", records[0]["thread"], list(records))
+        s.mark_judged(list(records))
+        return item
+
+    def test_my_note_answers_only_its_own_discussion(self):
+        for own in (False, True):       # on Anna's merge request and on mine
+            s = self.open("own" if own else "acme")
+            a, b, c = [note(1)], [note(2)], [note(3, resolved=True)]
+            discussions = [{"notes": n} for n in (a, b, c)]
+            merges = {"author": [merge()]} if own else {"reviewer": [merge(author=2, reviewers=(1,))]}
+            fake = self.gitlab_fake(discussions=discussions, **merges)
+            records = self.run_gitlab(s, fake)
+            self.assertEqual([records[n]["data"] for n in (1, 2)], [{"discussion": "d0"}, {"discussion": "d1"}])
+            in_a, in_both = self.ask_item(s, records[1]), self.ask_item(s, records[2])
+            s.update_item(in_both, "pm", records=[records[1]])
+            review, = [i["id"] for i in self.live(s) if i["made_by"] == "rule"]
+
+            def still_open():
+                return {i["id"] for i in self.live(s) if i["state"] == "open"} & {in_a, in_both, review}
+
+            # in a resolved discussion, and as a plain comment
+            c.append(note(4, author=1, ts=NOW - 900, resolved=True))
+            discussions.append({"notes": [note(5, author=1, ts=NOW - 800, resolvable=False)]})
+            self.run_gitlab(s, fake)
+            self.assertEqual(still_open(), {in_a, in_both, review} if own else {in_a, in_both})
+            a.append(note(6, author=1, ts=NOW - 700))
+            self.run_gitlab(s, fake)
+            self.assertEqual(still_open(), {in_both, review} if own else {in_both})
+            b.append(note(7, author=1, ts=NOW - 600))
+            self.run_gitlab(s, fake)
+            self.assertEqual(still_open(), set())
+
+    def test_my_resolved_notes_are_not_judged(self):
+        s = self.open()
+        mine, plain = note(1, author=1, body="can you rename this field?"), note(3, author=1, resolvable=False)
+        old = [note(4, author=1, resolved=True), note(5, resolved=True)]
+        discussions = [{"notes": n} for n in ([mine], [plain], old)]
+        fake = self.gitlab_fake(reviewer=[merge(author=2, reviewers=(1,))], discussions=discussions)
+        records = self.run_gitlab(s, fake)
+        self.assertEqual({n: r["kind"] for n, r in records.items()}, {0: "mr", 1: "message", 3: "message", 4: "reply"})
+        self.assertEqual({r["key"] for r in s.unjudged()}, {records[1]["key"], records[3]["key"]})
+        # not judged yet when the discussion is resolved, and judged when it is
+        for judged in (False, True):
+            if judged:
+                s.mark_judged([records[1], records[3]])
+                item = s.add_item("waiting_on_them", "Anna renames it", records[1]["thread"], [records[1]])
+                s.act(item, "done")
+            before = self.live(s)
+            discussions[0]["notes"] = [dict(mine, resolved=True), note(2, resolved=True, body="done")]
+            self.assertEqual(self.run_gitlab(s, fake)[1]["kind"], "reply")
+            self.assertNotIn(records[1]["key"], [r["key"] for r in s.unjudged()])
+            self.assertEqual(self.live(s), before)
+            discussions[0]["notes"] = [mine]
+            self.run_gitlab(s, fake)
+            self.assertEqual(records[1]["key"] in [r["key"] for r in s.unjudged()], not judged)
+            self.assertEqual(self.live(s), before)
+
+    def test_review_request_after_my_older_comment_is_shown(self):
+        def system(nid, body, author=2):
+            return {"notes": [note(nid, author, NOW - 600 + nid, system=True, resolvable=False, body=body)]}
+
+        me = "requested review from @me"
+        for body, author, shown in ((me, 2, True), ("requested review from @bob, @me, and @eve", 2, True),
+                                    (me + " and removed review request for @bob", 2, True), (me, 1, False),
+                                    ("requested review from @me-too and @me.too", 2, False),
+                                    ("requested review from @bob and removed review request for @me", 2, False)):
+            s = self.open("c%d" % len(list(self.base.iterdir())))
+            fake = self.gitlab_fake(reviewer=[merge(author=2, reviewers=(1,))], discussions=[
+                {"notes": [note(1, author=1, ts=NOW - DAY, resolvable=False, body="add me when it is ready")]},
+                system(2, body, author), system(3, "added 1 commit")])
+            for _ in range(2):
+                self.assertEqual(self.run_gitlab(s, fake)[0]["ts"], NOW - 598 if shown else NOW - 5 * DAY, body)
+                self.assertEqual([i["part"] for i in self.live(s) if i["state"] == "open"],
+                                 ["waiting_on_you"] if shown else [], body)
 
     def test_slow_answer_is_cut_off(self):
         fake = Fake(self, lambda path, query: (200, {"words": "x" * 30}, {"X-Slow": "1"}))
@@ -1028,7 +1121,7 @@ class SourceTest(CustomerTest):
                 if broken and page == 2:
                     return 502, {}, {}
                 return 200, [merge(6 + page)], {"X-Next-Page": "2" if page == 1 else ""}
-            return 200, [{"notes": [note(100 * int(path.split("/")[-2]) + page)]}], {
+            return 200, [{"id": "d%d" % page, "notes": [note(100 * int(path.split("/")[-2]) + page)]}], {
                 "X-Next-Page": "2" if page == 1 else ""}
 
         fake = Fake(self, answer)
@@ -1196,6 +1289,15 @@ class JudgeTest(CustomerTest):
             self.judge()
         self.assertEqual([[m["text"] for m in p["later"]] for p, _ in self.asked],
                          [["later %d" % n for n in range(10)]] * 2 + [[]])
+
+    def test_replies_are_context_only_in_their_own_discussion(self):
+        self.put(rec("n1", ts=100.0, text="question", data={"discussion": "a"}),
+                 rec("n2", ts=200.0, text="answer", mine=True, kind="reply", data={"discussion": "a"}),
+                 rec("n3", ts=300.0, text="elsewhere", mine=True, kind="reply", data={"discussion": "b"}))
+        self.judge()
+        (payload, _), = self.asked
+        self.assertEqual([m["text"] for m in payload["new"]], ["question"])
+        self.assertEqual([m["text"] for m in payload["earlier"] + payload["later"]], ["answer"])
 
     def test_long_message_keeps_its_start_and_end(self):
         self.put(rec(text="start " + "x" * 50000 + " approve today?"), rec("m2", "t2", text="@" * 50000))

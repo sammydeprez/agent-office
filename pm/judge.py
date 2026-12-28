@@ -265,7 +265,9 @@ def _context(store, new, count, now, most):
     """What goes along with the first `count` of these messages of one thread. The others are judged later
     and stay out, so what is newer than those is judged already."""
     thread, last, keys = new[0]["thread"], new[count - 1]["ts"], {(r["source"], r["key"]) for r in new}
-    known = [r for r in store.records(thread=thread) if r["kind"] == "message" and r["text"]
+    talks = {r["data"].get("discussion") for r in new[:count]}
+    known = [r for r in store.records(thread=thread) if r["text"]
+             and (r["kind"] == "message" or r["kind"] == "reply" and r["data"].get("discussion") in talks)
              and (r["source"], r["key"]) not in keys]
     items = []
     for i in _items(store, thread, now)[-20:]:

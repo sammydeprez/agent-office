@@ -7,8 +7,8 @@ from pm import config
 from pm.http import SourceError, get_json
 from pm.sources import my_id, reading, setting, stamp
 
-# the full reference of a merge request, such as group/project!7; no part can be "." or ".."
 MOVED = "moved"
+# the full reference of a merge request, such as group/project!7; no part can be "." or ".."
 KEY = re.compile(r"((?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*)!([0-9]{1,10})")
 
 
@@ -53,8 +53,11 @@ class _GitLab:
         self.headers = {"PRIVATE-TOKEN": config.secret(customer["id"], "gitlab")}
 
     def check_login(self):
-        if not self.mine(get_json(self.url, "/api/v4/user", {}, self.headers)[0]):
+        user = get_json(self.url, "/api/v4/user", {}, self.headers)[0]
+        if not self.mine(user):
             raise SourceError("did not accept the token as the login of me.gitlab in customer.json")
+        # me in a list of names; @me-too and @me.too are other people
+        self.my_name = re.compile(r"(?<![\w.-])@%s(?![\w-]|\.\w)" % re.escape(user["username"]))
 
     def pages(self, path, params):
         """Everything in all pages of a list."""
@@ -85,6 +88,11 @@ class _GitLab:
     def mine(self, person):
         return str((person or {}).get("id")) == self.me
 
+    def asks_my_review(self, note):
+        """GitLab's own note about it: requested review from @a and @b and removed review request for @c"""
+        asked = re.search(r"requested review from (.*?)(?: and removed |$)", note["body"] or "", re.S)
+        return note["system"] and not self.mine(note["author"]) and bool(asked and self.my_name.search(asked.group(1)))
+
     def link(self, key):
         return "%s/%s/-/merge_requests/%s" % ((self.url,) + KEY.fullmatch(key).groups())
 
@@ -102,19 +110,23 @@ class _GitLab:
         mine, reviewers = self.mine(mr["author"]), mr.get("reviewers") or []
         messages, others, unanswered = [], [], False
         for discussion in discussions:
+            others += [stamp(n["created_at"]) for n in discussion["notes"] if self.asks_my_review(n)]
             notes = [n for n in discussion["notes"] if not n["system"]]
             others += [stamp(n["created_at"]) for n in notes if not self.mine(n["author"])]
-            unresolved = any(n.get("resolvable") and not n.get("resolved") for n in notes)
+            resolvable = [n for n in notes if n.get("resolvable")]
+            unresolved = any(not n.get("resolved") for n in resolvable)
+            # what I wrote in a resolved one is an answer, but asks nothing any more
+            kind = "reply" if resolvable and not unresolved else "message"
             unanswered = unanswered or (unresolved and not self.mine(notes[-1]["author"]))
             for note in notes:
                 if not (unresolved or self.mine(note["author"])):   # my reply counts also once resolved
                     continue
                 number = int(note["id"])
                 messages.append({
-                    "source": "gitlab", "key": "%s/note/%d" % (key, number), "thread": key, "kind": "message",
+                    "source": "gitlab", "key": "%s/note/%d" % (key, number), "thread": key, "kind": kind,
                     "author": note["author"].get("name") or "", "mine": self.mine(note["author"]),
                     "ts": stamp(note["created_at"]), "link": "%s#note_%d" % (link, number),
-                    "text": note.get("body") or "", "data": {}})
+                    "text": note.get("body") or "", "data": {"discussion": discussion["id"]}})
         record = {"source": "gitlab", "key": key, "thread": key, "kind": "mr",
                   "author": mr["author"].get("name") or "", "mine": mine,
                   # not updated_at: that moves with my own notes too
