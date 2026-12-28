@@ -245,7 +245,7 @@ class NotifierTest(unittest.TestCase):
         server.CONFIG["notify"].update(ntfy_url="https://ntfy.invalid/x", group_seconds=20, quiet=[], digest_at="", detail=False)
         self.n = server.Notifier()
         self.sent = []
-        self.n.deliver = self.sent.append
+        self.n.deliver = lambda body, tab="needs": self.sent.append(body)
         self.addCleanup(lambda: (server.CONFIG["notify"].clear(), server.CONFIG["notify"].update(self.old)))
 
     def at(self, hhmm):
@@ -843,6 +843,43 @@ class DemoTest(unittest.TestCase):
         self.assertGreater(state.pm_followups("acme")["checkedAt"], acme["checkedAt"])
 
 
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class CustomerViewTest(unittest.TestCase):
+    def test_one_customer_sees_nothing_of_another(self):
+        def repo(cid, path, ticket):
+            return {"customer": cid, "repo": path, "path": "/w/" + path, "needs": [],
+                    "tickets": [{"id": ticket, "reports": [{"agent": "Bo", "mtime": len(path)}]}]}
+        both = lambda **more: [{"customer": c, "id": c + str(n), **more} for n, c in enumerate(("acme", "globex", ""))]
+        event = lambda ticket, repo: {"kind": "report", "ticket": ticket, "repo": repo}
+        spend = {"today": 9, "week": 90, "byProject": both(today=3), "byCustomer": [{"customer": "acme", "today": 2, "week": 20}]}
+        state = {"workspaces": [repo("acme", "shop", "SHOP-142"), repo("globex", "portal", "PORT-12"), repo("", "own", "OWN-1")],
+                 "terminals": [{"customer": "acme", "address": "t1"}, {"customer": "globex", "address": "t2"}], "targets": both(),
+                 "agents": [{"name": "Bo", "state": "blocked", "last": None, "now": [
+                     {"customer": "acme", "via": "terminal", "status": "working"}, {"customer": "globex", "via": "terminal", "status": "blocked"}]}],
+                 "questions": {"open": both(ask=True), "history": both()}, "cost": spend, "codex": spend,
+                 "stuck": [{"address": "t1"}, {"address": "t2"}],
+                 "warnings": ["SHOP-142 has cost about $12", "PORT-12 has cost about $30", "Today has cost about $50"],
+                 "today": {"events": [event("SHOP-142", "shop"), event("SHOP-142", "portal"), event("PORT-12", "portal"), {"kind": "asked", "who": "own"}]},
+                 "week": [1], "night": {}}
+        script = (server.HERE / "followups.js").read_text() + """
+            const state = %s;
+            console.log(JSON.stringify(["acme", "globex", "new"].map(id => forCustomer(state, { id, name: id }))));""" % json.dumps(state)
+        done = server.subprocess.run(["node", "--input-type=module"], input=script, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.stderr, "")
+        acme, globex, new = json.loads(done.stdout)
+        for view, cid, ticket, address, n in ((acme, "acme", "SHOP-142", "t1", 1), (globex, "globex", "PORT-12", "t2", 1), (new, "new", "", "", 0)):
+            self.assertEqual([ws["tickets"][0]["id"] for ws in view["workspaces"]], [ticket] * n)
+            lists = (view["targets"], view["questions"]["open"], view["questions"]["history"], view["cost"]["byProject"], view["codex"]["byProject"])
+            self.assertEqual([[x["customer"] for x in rows] for rows in lists], [[cid] * n] * 5)
+            self.assertEqual([x["address"] for x in view["terminals"] + view["stuck"]], [address] * 2 * n)
+            self.assertEqual([(e["ticket"], e["repo"]) for e in view["today"]["events"]], [(ticket, {"t1": "shop", "t2": "portal"}.get(address))] * n)
+            self.assertEqual([w.split()[0] for w in view["warnings"]], [ticket] * n + ["Today"])
+            self.assertEqual((view["only"]["id"], view["week"], view["night"]), (cid, [], None))
+        self.assertEqual([(v["cost"]["today"], v["codex"]["week"]) for v in (acme, globex, new)], [(2, 20), (0, 0), (0, 0)])
+        self.assertEqual([(v["agents"][0]["state"], (v["agents"][0]["last"] or {}).get("ticket")) for v in (acme, globex, new)],
+                         [("working", "SHOP-142"), ("blocked", "PORT-12"), ("away", None)])
+
+
 class CustomerRunTest(unittest.TestCase):
     """When the server starts a run for a customer. The run itself is a fake, except in one test."""
 
@@ -859,11 +896,11 @@ class CustomerRunTest(unittest.TestCase):
         self.addCleanup(quiet.__exit__, None, None, None)
         self.state = self.office()
         self.customer("acme")
-        self.started, self.result = [], {"error": "", "no_source": False, "waiting": 2, "news": 1, "left": 0}
+        self.started, self.result = [], {"error": "", "no_source": False, "waiting": 2, "news": 1, "left": 0, "failed": [], "incomplete": []}
 
     def office(self):
         state = server.State(self.tmp, data_dir=self.tmp / "data", state_dir=self.tmp / "state")
-        state.notifier.deliver = lambda body: self.fail("a push went out")
+        state.notifier.deliver = lambda body, tab="needs": self.fail("a push went out")
         state.pm_process = self.process
         return state
 
@@ -898,6 +935,9 @@ class CustomerRunTest(unittest.TestCase):
         self.assertEqual(self.state.pm_due(self.at(0, "07:30")), ["acme"])
         self.assertEqual(self.state.pm_due(self.at(5, "07:30")), [])       # Saturday
         self.assertEqual(self.state.pm_due(self.at(6, "12:00")), [])
+        planned = {(0, "07:29"): -3, (0, "07:30"): 0, (4, "23:59"): 4, (5, "12:00"): 4, (6, "12:00"): 4, (7, "07:29"): 4}
+        for (day, clock), last in planned.items():       # the last weekday morning: a list from before it is old
+            self.assertEqual(server.pm_planned({"run_at": "07:30"}, self.at(day, clock)), self.at(last, "07:30"), (day, clock))
         self.tick(self.at(0, "07:30"))
         self.assertEqual(self.started, ["acme"])
         self.assertEqual(self.state.pm_due(self.at(0, "07:31")), [])
@@ -912,7 +952,7 @@ class CustomerRunTest(unittest.TestCase):
 
     def test_broken_run_is_tried_once_more_then_waits(self):
         for broken in ({"error": "the run failed (KeyError)"}, OSError("no process")):
-            self.state.pm_runs, self.result, self.started = {}, broken, []
+            self.state.pm_runs, self.result, self.started, self.state.notifier.pending = {}, broken, [], []
             self.tick(self.at(0, "07:30"))
             self.assertEqual(self.state.pm_due(self.at(0, "07:44")), [])
             self.assertEqual(self.state.pm_due(self.at(0, "07:45")), ["acme"])
@@ -921,7 +961,7 @@ class CustomerRunTest(unittest.TestCase):
             self.assertEqual(len(self.started), 2)
             self.assertEqual(self.state.pm_due(self.at(0, "12:00")), [])
             self.assertEqual(self.state.pm_due(self.at(1, "07:30")), ["acme"])
-            self.assertEqual(self.state.notifier.pending, [])
+            self.assertEqual(self.state.notifier.pending, ["Follow-ups: the morning check did not work"])
 
     def test_run_without_any_working_source_is_tried_again(self):
         worked, self.result = self.result, {**self.result, "no_source": True}
@@ -936,7 +976,6 @@ class CustomerRunTest(unittest.TestCase):
         self.tick(self.at(0, "07:45"))
         for restarted in (False, True):
             self.state = self.office() if restarted else self.state
-            self.assertEqual(self.state.notifier.pending, [])
             self.assertEqual(self.state.pm_due(self.at(0, "12:00")), [])
             self.assertEqual(self.state.pm_due(self.at(1, "07:30")), ["acme"])
         self.tick(self.at(1, "07:30"))
@@ -959,6 +998,51 @@ class CustomerRunTest(unittest.TestCase):
         self.result = {**self.result, "waiting": 0, "news": 0, "left": 3}
         self.tick(self.at(0, "07:30"))
         self.assertEqual(self.state.notifier.pending, ["Follow-ups: 0 waiting on you, 0 new, 3 not judged yet"])
+
+    def test_push_names_failed_sources(self):
+        counts = "Follow-ups: 0 waiting on you, 0 new"
+        for more, text in (({"failed": ["gitlab"]}, ", 1 source failed"), ({"incomplete": ["slack"]}, ", 1 source not complete"),
+                           ({"failed": ["gitlab", "jira"], "incomplete": ["slack"], "left": 3},
+                            ", 2 sources failed, 1 source not complete, 3 not judged yet")):
+            self.state.pm_runs, self.state.notifier.pending = {}, []
+            self.result = {**self.result, "waiting": 0, "news": 0, **more}
+            self.tick(self.at(0, "07:30"))
+            self.assertEqual(self.state.notifier.pending, [counts + text])
+            self.result = {**self.result, "failed": [], "incomplete": [], "left": 0}
+
+    def test_push_after_the_last_failed_try(self):
+        worked, said = self.result, ["Follow-ups: the morning check did not work"]
+        for broken in ({"error": "the run failed (KeyError)"}, {**worked, "no_source": True}, OSError("no process")):
+            self.state = self.office()
+            self.state.pm_runs, self.result = {}, broken
+            self.assertTrue(self.state.pm_refresh("acme")[0])       # a Refresh says it on the page
+            self.settle()
+            self.tick(self.at(0, "07:30"))
+            self.assertEqual(self.state.notifier.pending, [])       # there is one more try
+            self.result = {"error": "already running"}              # that is not a try
+            self.tick(self.at(0, "07:45"))
+            self.assertEqual(self.state.notifier.pending, [])
+            self.result = broken
+            for hhmm in ("07:46", "08:30", "12:00"):
+                self.tick(self.at(0, hhmm))
+                self.assertEqual(self.state.notifier.pending, said)
+            self.tick(self.at(1, "07:30"))
+            self.assertEqual(self.state.notifier.pending, said)     # a new morning has two tries again
+            self.result = worked
+            self.tick(self.at(1, "07:45"))
+            self.assertEqual(self.state.notifier.pending, said + ["Follow-ups: 2 waiting on you, 1 new"])
+
+    def test_push_opens_the_followups_tab(self):
+        server.CONFIG["notify"].update(link="https://office.example/", group_seconds=0, quiet=[], digest_at="", morning_at="")
+        notifier, opened = server.Notifier(), []
+        notifier.deliver = lambda body, tab="needs": notifier.send("Agent office", body, tab)
+        with mock.patch.object(server.urllib.request, "urlopen", side_effect=lambda r, timeout: opened.append(r.get_header("Click")) or io.BytesIO()):
+            for texts in (["Follow-ups: 2 waiting on you, 1 new", "Follow-ups: the morning check did not work"],
+                          ["Follow-ups: 2 waiting on you, 1 new", "An agent is waiting for you."], ["An agent is waiting for you."]):
+                for text in texts:
+                    notifier.queue(text, text)
+                notifier.tick(time.time(), dict)
+        self.assertEqual(opened, ["https://office.example/#" + tab for tab in ("followups", "needs", "needs")])
 
     def test_schedule_counts_local_dates(self):
         worked, broken = self.result, {"error": "the run failed (KeyError)"}
@@ -1397,7 +1481,8 @@ class FollowupsTest(OfficeOverHttp):
     def test_list_has_every_field_and_only_safe_links(self):
         self.assertEqual(self.get(), (200, {
             "customer": "acme", "level": "draft", "checkedAt": None, "running": False, "left": 0, "notJudged": "", "lastError": None,
-            "boardProblems": [], "sources": [{"name": "boards", "okAt": None, "error": "", "failedSince": None}], "channels": [],
+            "workedAt": None, "plannedAt": server.pm_planned({"run_at": "07:30"}, time.time()),
+            "boardProblems": [], "sources": [{"name": "boards", "okAt": None, "error": "", "failedSince": None, "incomplete": False}], "channels": [],
             "parts": {"waiting_on_you": [], "to_do": [], "waiting_on_them": [], "news": []}, "closedForYou": []}))
         first, second = self.add(), self.add(key="m2", link="javascript:alert(1)")
         ticket, closed = self.add("to_do", "m3", by="rule", group="In progress", link=None), self.add("news", "m4")
@@ -1509,19 +1594,33 @@ class FollowupsTest(OfficeOverHttp):
         self.assertEqual((out["checkedAt"], out["left"]), (t0, 1))
         self.assertIn("budget_usd", out["notJudged"])
         self.assertEqual(out["boardProblems"], [board])
-        self.assertEqual(out["sources"], [{"name": "boards", "okAt": t0, "error": "", "failedSince": None},
-                                          {"name": "jira", "okAt": t0, "error": "", "failedSince": None},
-                                          {"name": "gitlab", "okAt": None, "error": "gitlab refused the token", "failedSince": t0}])
+        self.assertEqual(out["sources"], [{"name": "boards", "okAt": t0, "error": "", "failedSince": None, "incomplete": False},
+                                          {"name": "jira", "okAt": t0, "error": "", "failedSince": None, "incomplete": False},
+                                          {"name": "gitlab", "okAt": None, "error": "gitlab refused the token", "failedSince": t0, "incomplete": False}])
         # a crash is no complete run, and a run without a working source is not one that worked
         with mock.patch.object(run, "_run", side_effect=KeyError(self.MARK)):
             run.run("acme", self.base, t0 + 20)
         self.assertEqual((self.get()[1]["checkedAt"], self.get()[1]["lastError"]), (t0, killed))
         run.run("acme", self.base, t0 + 30, sources={"boards": good["boards"], "jira": broken, "gitlab": broken})
-        self.assertEqual((self.get()[1]["checkedAt"], self.get()[1]["lastError"]), (t0 + 30, killed))
+        self.assertEqual([self.get()[1][k] for k in ("checkedAt", "workedAt", "lastError")], [t0 + 30, t0, killed])
         run.run("acme", self.base, time.time() + 9999, sources=good)        # the clock was wrong for a moment
         self.assertEqual(self.get()[1]["lastError"], killed)
         run.run("acme", self.base, t0 + 40, sources=good)                   # by hand: the office did not see it
         self.assertIsNone(self.get()[1]["lastError"])
+
+    def test_incomplete_source_is_not_called_failed_or_ok(self):
+        self.customer("acme", sources={"jira": {}, "slack": {}})
+        behind = "Slack is read up to 4 December, the rest follows at the next check"
+
+        def broken(*_):
+            raise run.SourceError("Slack could not be reached")
+        good = {"boards": lambda *a: ([], "", {}), "jira": lambda *a: ([], "", {})}
+        for slack, failed, incomplete, error in ((lambda *a: ([], "", {"incomplete": behind}), [], ["slack"], behind),
+                                                 (broken, ["slack"], [], "Slack could not be reached"), (good["jira"], [], [], "")):
+            result = run.run("acme", self.base, sources={**good, "slack": slack})
+            self.assertEqual((result["failed"], result["incomplete"], result["error"]), (failed, incomplete, ""))
+            sources = {s["name"]: (s["error"], s["incomplete"]) for s in self.get()[1]["sources"]}
+            self.assertEqual(sources, {"boards": ("", False), "jira": ("", False), "slack": (error, bool(incomplete))})
 
     def test_channel_switch_is_saved(self):
         channels = [{"id": "C%d" % n, "name": "channel-%d" % n} for n in range(8)]

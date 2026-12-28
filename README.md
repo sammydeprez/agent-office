@@ -218,18 +218,22 @@ you**, **You're waiting on**, **Still to do** and **New and changed**. Without c
 page looks as it always did. `python3 server.py demo` shows two made-up ones.
 
 **The page.** A switch above the room picks **All** or one customer, and your browser
-remembers it. With a customer chosen, every tab shows only that customer's sessions,
-questions, tickets and spend, and the project manager sits at the front desk with the number
-of items that wait on you. Plan limits stay those of your whole plan. Waiting times, the last
-night and the last 7 days are only counted for all customers together, so they show under
-**All**. A question from another customer is not in the badge while one customer is chosen.
+remembers it. The number on each is what waits on you there: questions of agents plus
+follow-ups. **All** has the total, also of sessions that belong to no customer. `3+` or `?`
+means that not everything was checked. With a customer chosen, every tab shows only that
+customer's sessions, questions, tickets and spend, and the project manager sits at the front
+desk with the number of items that wait on you. Plan limits stay those of your whole plan.
+Waiting times, the last night and the last 7 days are only counted for all customers together,
+so they show under **All**. What you typed for a session stays with the customer you typed it for.
 
 In the **Follow-ups** tab, **Done**, **Not mine**, **Tomorrow** and **Pick a date** act at
 once and leave an **Undo** in place. **Show draft** opens a reply for you to copy: a draft is
 never sent, here or anywhere else. What a rule closed (you answered, or the ticket is
 finished) stays under **Closed for you** for 7 days. The top of the tab says when the list was
 checked and what went wrong: a source that failed, a check that stopped, messages that are not
-judged yet. An empty part says "Nothing here" only when everything was checked.
+judged yet, and what to do about it. An empty part says "Nothing here" only when everything
+was checked since the last weekday morning. With **All** chosen the tab has one line per
+customer.
 
 **Setup.** Each customer has a private folder on this computer, outside every repo:
 `~/.agent-office/customers/<id>/`. The id is made of lower-case letters, digits and dashes.
@@ -285,11 +289,14 @@ A GitLab token needs only `read_api`.
 
 **What leaves your computer.**
 
-- The new messages and comments go to Claude, through the `claude` command and your own
-  subscription, together with earlier messages in the same thread. That call has no tools and
-  no connectors.
+- To Claude, through the `claude` command and your own subscription: the new messages and
+  comments; earlier and later ones in the same thread, your own included; the names of their
+  authors and when they were written; your account ids (`me`); and the summaries that are
+  already on your list for that thread, with the name of the source. That call has no tools
+  and no connectors.
 - Slack text also passes through Composio.
-- The push after the morning check holds counts only.
+- The push after the morning check holds counts only, also of sources that failed. When both
+  tries of a morning failed, it says that the check did not work.
 
 **Limits to know.**
 

@@ -57,7 +57,7 @@
   /* ---------- the 3D office ---------- */
   #board-list { margin-top: 14px; } #board-list summary { cursor: pointer; } #board-list[open] summary { margin-bottom: 8px; }
   .officerow { display: flex; gap: 12px; align-items: stretch; } .officerow .stage { flex: 1; min-width: 0; }
-  #office-side { width: 420px; flex: none; height: calc(100vh - 92px - var(--switch, 0px)); min-height: 460px; overflow: auto; }
+  #office-side { width: 420px; flex: none; height: calc(100vh - 29px - var(--head, 63px) - var(--switch, 0px)); min-height: 460px; overflow: auto; }
   #office-side .panel:first-child { margin-top: 0; }
   /* on a phone nothing is stacked: the parts of a page become tabs, and questions stay in their own tab */
   .ptabs { display: none; gap: 6px; margin: 0 0 12px; overflow-x: auto; }
@@ -73,7 +73,7 @@
     .ptabs button, .fchip { flex: none; } #board .fchips { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; } #board .fchip { white-space: nowrap; flex: none; }
     .tabs { overflow-x: auto; max-width: 100%; } .tabs button { white-space: nowrap; flex: none; }
   }
-  .stage { position: relative; height: calc(100vh - 92px - var(--switch, 0px)); min-height: 460px; border-radius: 18px; overflow: hidden;
+  .stage { position: relative; height: calc(100vh - 29px - var(--head, 63px) - var(--switch, 0px)); min-height: 460px; border-radius: 18px; overflow: hidden;
     background: var(--stage, radial-gradient(ellipse at 50% 55%, #33307a 0%, #26245c 55%, #1d1c48 100%)); border: 1px solid var(--line); }
   /* themes: chosen in Settings, kept in this browser */
   html[data-theme="bricks"] { --bg: #10203f; --card: #18305c; --line: #2b4a88; --muted: #a9bbe0; --present: #ffd23f;
@@ -119,6 +119,7 @@
   .tag.person.working { --sc: var(--working); } .tag.person.recent { --sc: var(--recent); }
   .tag.person.blocked { --sc: var(--blocked); } .tag.person.present { --sc: var(--present); }
   .tag.person.blocked span { background: var(--blocked); color: #fff; border-bottom-color: #fff; }
+  .tag.person.pm b { max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
   .tag.person.away b { opacity: .75; font-weight: 600; }
   .tag.person.sel b { background: #fff; color: #1b1c3c; }
   .lines .li2 { display: grid; grid-template-columns: 14px minmax(0, 1.6fr) minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 5px 0; border-top: 1px solid var(--line); font-size: 13.5px; }
@@ -141,20 +142,30 @@
   .customers { display: flex; gap: 6px; margin: 0 0 12px; overflow-x: auto; padding: 2px; }
   .customers .fchip { flex: none; font-size: 13.5px; padding: 4px 14px; background: transparent; }
   .customers .fchip[aria-pressed="true"] { background: var(--ink); color: var(--bg); }
+  .customers .count { color: #12122a; font-weight: 700; line-height: 15px; }      /* white on these colours is hard to read */
+  .customers .fchip .count.zero { background: transparent; color: inherit; border: 1px solid currentColor; }
+  .missed p, #followups .err:not(:empty), .fchannels .err:not(:empty) { color: var(--ink); font-size: 12px; font-weight: 600; border-left: 4px solid var(--blocked); padding-left: 8px; }
+  .missed p { margin: 0 0 8px; overflow-wrap: anywhere; }
   #followups { max-width: 1500px; margin: 0 auto; }
-  .fhead { display: flex; align-items: center; gap: 4px 14px; flex-wrap: wrap; } .fhead .btn { margin-left: auto; }
+  .fpick { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin-top: 6px; } .fpick .btn { text-align: left; }
+  /* these names are also in the address (#settings): without this the browser scrolls to them when the page opens */
+  #settings, #followups, #board { scroll-margin-top: 100vh; }
+  .fhead { display: flex; align-items: center; gap: 14px; } .fhead h2 { min-width: 0; overflow-wrap: anywhere; } .fhead .btn { margin-left: auto; flex: none; } .fhead .src { flex: 1 1 0; min-width: 70px; }
   .fhead .src, .fitem .src, .panel > .src { color: var(--muted); font-size: 12px; }
-  .panel > .err { display: block; color: var(--blocked); font-size: 12px; font-weight: 600; }
+  .panel > .err { display: block; }
   .fitem { padding: 10px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; } .fitem:first-child { border-top: 0; }
   .fitem .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 6px; } .fgone .row { margin-top: 0; } .fgone .row .src { flex: 1; min-width: 0; }
-  .fitem .err { color: var(--blocked); font-size: 12px; font-weight: 600; } a.btn { text-decoration: none; }
+  a.btn { text-decoration: none; }
+  .fitem .what { font-weight: 600; } .fitem .laters { display: flex; gap: 2px; }
+  .fitem .laters .btn { background: transparent; border-color: transparent; color: var(--muted); font-size: 13px; padding: 5px 7px; }
   .fitem pre { margin: 8px 0 0; padding: 8px 10px; background: var(--bg); border-radius: 8px; font: inherit; white-space: pre-wrap; }
   .fitem input[type="date"] { font: inherit; font-size: 16px; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
-  .fgroup { border-top: 1px solid var(--line); padding: 8px 0; } .fgroup summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+  .fgroup { border-top: 1px solid var(--line); padding: 8px 0; } .fgroup summary { cursor: pointer; font-weight: 600; font-size: 13px; padding: 4px 0; }
   .fchannel { padding: 8px 0; border-top: 1px solid var(--line); cursor: pointer; } .fchannel:first-child { border-top: 0; }
   .fchannel input { width: 20px; height: 20px; flex: none; accent-color: var(--working); }
   @media (max-width: 1000px) { .fother { display: none; } #followups .cols { gap: 0; } }
-  @media (max-width: 720px) { .customers .fchip { padding: 8px 16px; } }
+  @media (max-width: 720px) { .customers .fchip { padding: 8px 16px; } .fitem .btn, .fitem .laters .btn { padding: 8px 12px; }
+    .fitem .laters { order: 1; width: 100%; } .fitem .row > .err { order: 2; } }      /* the quiet ones always on the second line */
   .hooklog { max-height: 420px; overflow: auto; } .hooklog table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   .hooklog td, .hooklog th { text-align: left; padding: 3px 8px 3px 0; border-top: 1px solid var(--line); white-space: nowrap; } .hooklog th { color: var(--muted); font-weight: 600; border-top: 0; }
   .hud, .stage .legend { z-index: 3; }      /* above the room, also where a theme draws scenery behind them */
@@ -342,13 +353,18 @@ function hash(name) { let n = 7; for (const c of name) n = (n * 31 + c.charCodeA
 function where(e) { return [e.customer, e.repo].filter(Boolean).join(" · "); }
 async function post(path, body) {
   try {
-    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Office-Token": TOKEN }, body: JSON.stringify(body) });
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Office-Token": TOKEN }, body: JSON.stringify(body),
+      signal: AbortSignal.timeout ? AbortSignal.timeout(30000) : undefined });
     return await r.json();
-  } catch (e) { return { ok: false, error: "Server not reachable" }; }
+  } catch (e) { return { ok: false, error: e.name === "TimeoutError" ? "No answer within 30 seconds. It may have worked all the same." : "Server not reachable" }; }
 }
 let allData = null;      // the state for everyone; lastData is what the page shows of it
 const followups = createFollowups({ h, item, ago, post, token: TOKEN, prefs, partTabs,
-  redraw: () => { boardSig = ""; draw(); }, onList: () => { if (office) office.setFrontDesk(followups.desk()); } });
+  redraw: () => { boardSig = ""; draw(); }, onList: () => { if (office) office.setFrontDesk(followups.desk()); sayNothing(); } });
+// the lists arrive after the page was drawn, and they decide whether really nothing waits
+function sayNothing() {
+  for (const el of document.querySelectorAll("#hud-needs .none, #questions-empty")) if (el.textContent !== followups.nothing()) el.textContent = followups.nothing();
+}
 
 function deskBody(a, now) {
   const lines = a.now.slice(0, 6).map(e => h("li", {},
@@ -373,7 +389,7 @@ function renderHud(d) {
   more.onclick = toggleSide;
   hudList("hud-needs", `Needs you (${open.length})`, more, open.slice(0, 6).map(q => h("div", { class: "li" },
     h("i", { class: "dot s-" + (q.kind === "blocked" ? "blocked" : "present") }), h("b", {}, q.name),
-    h("span", {}, q.kind === "blocked" ? "stopped on a prompt" : "waits for your reply"), h("i", {}, ago(q.askedAt, d.now)))), "Nothing is waiting on you.");
+    h("span", {}, q.kind === "blocked" ? "stopped on a prompt" : "waits for your reply"), h("i", {}, ago(q.askedAt, d.now)))), followups.nothing());
   const busy = d.agents.filter(a => a.state === "working" || a.state === "blocked");
   hudList("hud-now", `Working now (${busy.length})`, null, busy.slice(0, 7).map(a => h("div", { class: "li" },
     h("i", { class: "dot s-" + a.state }), h("b", {}, a.name), h("span", {}, a.now.map(e => e.ticket).join(", ")))), "Nobody is in a Herdr terminal.");
@@ -426,10 +442,14 @@ function questionCard(q, d) {
   const card = h("div", { class: "q " + q.kind },
     h("div", { class: "qh" }, h("b", {}, q.name), h("span", {}, `terminal ${q.address}`),
       h("span", {}, q.kind === "blocked" ? "stopped on a prompt" : "finished its turn, waiting for your reply"), agoEl), pre);
+  const wrong = r => {
+    err.textContent = r.error || "Failed";
+    if (!card.isConnected && allData.questions.open.some(x => x.id === q.id)) followups.missed(q.customer, `${q.name}: ${err.textContent}`);      // after a switch
+  };
   const act = async (btns, body) => {
     btns.forEach(b => b.disabled = true); err.textContent = "";
     const r = await post("/api/answer", { id: q.id, ...body });
-    if (r.ok) tick(); else { err.textContent = r.error || "Failed"; btns.forEach(b => b.disabled = false); }
+    if (r.ok) tick(); else { wrong(r); btns.forEach(b => b.disabled = false); }
   };
   if (!d.mode.herdr || q.viewOnly) {
     row.append(h("span", { class: "src" }, q.viewOnly && d.mode.herdr ? "Answer it in its own terminal: this session is not in a Herdr terminal on this computer." : "Answer it in its own terminal: without Herdr this page can show questions, not answer them."));
@@ -450,13 +470,13 @@ function questionCard(q, d) {
     card.append(ta); row.append(send);
   }
   const focus = h("button", { class: "btn" }, "Show in Herdr");
-  focus.onclick = async () => { const r = await post("/api/focus", { address: q.address }); err.textContent = r.ok ? "" : (r.error || "Failed"); };
+  focus.onclick = async () => { const r = await post("/api/focus", { address: q.address }); if (r.ok) err.textContent = ""; else wrong(r); };
   focus.hidden = !d.canFocus;   // only where the Herdr app is installed on this machine
   // not every stop is a question: close it here without sending anything to the terminal
   const done = h("button", { class: "btn", title: "Closes this card. Nothing is sent to the terminal." }, q.kind === "blocked" ? "Dismiss" : "Just a message, close");
-  done.onclick = async () => { done.disabled = true; const r = await post("/api/dismiss", { id: q.id }); if (r.ok) tick(); else { err.textContent = r.error || "Failed"; done.disabled = false; } };
+  done.onclick = async () => { done.disabled = true; const r = await post("/api/dismiss", { id: q.id }); if (r.ok) tick(); else { wrong(r); done.disabled = false; } };
   const mute = h("button", { class: "btn", title: "No pushes for this session until you unmute it or it ends." });
-  mute.onclick = async () => { const r = await post("/api/mute", { address: q.address, on: mute.dataset.on === "1" }); if (r.ok) tick(); else err.textContent = r.error || "Failed"; };
+  mute.onclick = async () => { const r = await post("/api/mute", { address: q.address, on: mute.dataset.on === "1" }); if (r.ok) tick(); else wrong(r); };
   row.append(focus, done, mute, err); card.append(row);
   return { card, pre, agoEl, mute };
 }
@@ -515,54 +535,97 @@ function placeQuestions() {
   else { const left = document.getElementById("needs-left"); if (qWrap.parentNode !== left) left.prepend(qWrap); }
 }
 function toggleSide() { prefs.set("side", prefs.get("side", "off") === "on" ? "off" : "on"); placeQuestions(); if (lastData) renderHud(lastData); }
+// What you chose and typed in the two session forms, per choice of customer: it never stands ready for another customer's session.
+const forms = new Map();
+let form = null, formVisit = 0;
+// A click in a session form. Its answer shows while the same session is still chosen; after that only a failure does: `what` went wrong,
+// and after a switch with the name of the customer.
+function formClick(sel, note, customer, what) {
+  const visit = formVisit, chosen = sel.value, from = form, same = () => visit === formVisit && sel.value === chosen;
+  note.className = ""; note.textContent = "";
+  return { from, same, answer(r, good) {
+    const error = r.error || "Failed";
+    if (visit !== formVisit) { if (!r.ok) followups.missed(customer || from.id, `${what}: ${error}`); return; }
+    if (same() || !r.ok) { note.className = r.ok ? "ok" : "err"; note.textContent = r.ok ? good : same() ? error : `${what}: ${error}`; }
+  } };
+}
+// The options of a form's select. With customers, a choice that is gone while you typed for it leaves the select empty: the first of the
+// list would get what was meant for another.
+function fillForm(sel, sig, options, keep, lost, typed, d) {
+  sel.replaceChildren(...options); sel.dataset.sig = sig;
+  const kept = !!keep && options.some(o => o.value === keep);
+  form[lost] = !kept && !!typed && !!d.customers.length && !!(keep || form[lost]);
+  if (kept) sel.value = keep; else if (form[lost]) sel.selectedIndex = -1;
+  return kept;
+}
 function renderCompose(d) {
   // built once, so a half-typed message survives the refresh; only the list of terminals is updated
   if (!composeHost) {
     const sel = h("select", { "aria-label": "Terminal" }), ta = h("textarea", { placeholder: "A new task or a message. It is typed into the chosen terminal and sent with Enter.", "aria-label": "Message" });
     const send = h("button", { class: "btn primary" }, "Send to Herdr"), note = h("span", {});
+    const target = () => lastData.targets.find(t => t.address === sel.value) || {}, name = () => `${target().label} (${sel.value})`;
     send.onclick = async () => {
-      send.disabled = true; note.className = ""; note.textContent = "";
-      const r = await post("/api/message", { address: sel.value, text: ta.value });
-      send.disabled = false; note.className = r.ok ? "ok" : "err"; note.textContent = r.ok ? "Sent." : (r.error || "Failed");
-      if (r.ok) ta.value = "";
+      const text = ta.value, click = formClick(sel, note, target().customer, `The message to ${name()} was not sent`), mine = click.from;
+      mine.sending = true; formButtons();
+      const r = await post("/api/message", { address: sel.value, text });
+      mine.sending = false; formButtons(); click.answer(r, "Sent.");
+      if (r.ok) { if (mine.text === text) mine.text = ""; if (mine === form && ta.value === text) ta.value = ""; }
     };
     const out = h("pre", { hidden: "" }), act = (label, title, fn) => { const b = h("button", { class: "btn", title }, label); b.onclick = fn; return b; };
-    const say = r => { note.className = r.ok ? "ok" : "err"; note.textContent = r.ok ? "Done." : (r.error || "Failed"); };
     const look = act("Show output", "The last lines of this session's terminal.", async () => {
+      const click = formClick(sel, note, target().customer, "");
       let text = null;
       try { const r = await fetch("/api/screen?address=" + encodeURIComponent(sel.value), { headers: { "X-Office-Token": TOKEN } }); text = r.ok ? (await r.json()).text : null; } catch (e) {}
+      if (!click.same()) return;         // you chose another session, or another customer
       out.hidden = false; out.textContent = text == null ? "Could not read this terminal." : (text || "(screen is empty)"); out.scrollTop = out.scrollHeight;
     });
-    const esc = act("Interrupt (Esc)", "Presses Esc in this session, which stops what it is doing.", async () => say(await post("/api/control", { address: sel.value, action: "interrupt" })));
-    const end = act("End session", "Ends this session's program. Its terminal closes.", async () => {
-      if (confirm("End this session? What it has not saved or committed is lost.")) say(await post("/api/control", { address: sel.value, action: "end" }));
+    const esc = act("Interrupt (Esc)", "Presses Esc in this session, which stops what it is doing.", async () => {
+      const click = formClick(sel, note, target().customer, `Esc did not reach ${name()}`);
+      click.answer(await post("/api/control", { address: sel.value, action: "interrupt" }), "Done.");
     });
-    sel.onchange = () => { out.hidden = true; note.textContent = ""; };
+    const end = act("End session", "Ends this session's program. Its terminal closes.", async () => {
+      if (!confirm("End this session? What it has not saved or committed is lost.")) return;
+      const click = formClick(sel, note, target().customer, `${name()} was not ended`);
+      click.answer(await post("/api/control", { address: sel.value, action: "end" }), "Done.");
+    });
+    sel.onchange = () => { out.hidden = true; note.textContent = ""; form.noSession = false; formButtons(); };
     composeHost = h("section", { class: "panel compose" }, h("h2", {}, "Your sessions"),
       h("p", { class: "hint" }, "Pick one of your agent sessions in Herdr: read its output, send it a message, interrupt it or end it."), sel, out, ta,
       h("div", { class: "row", style: "flex-wrap:wrap" }, send, look, esc, end, note));
-    composeHost.sel = sel;
+    Object.assign(composeHost, { sel, ta, note, out, send, buttons: [look, esc, end] });
     qWrap.after(composeHost);
     // start a new session: built once as well
     const repo = h("select", { "aria-label": "Repo" }), task = h("textarea", { placeholder: "The task for a new session. It becomes its first prompt.", "aria-label": "Task" });
     const go = h("button", { class: "btn primary" }, "Start session"), said = h("span", {}), how = h("p", { class: "hint" });
     go.onclick = async () => {
-      go.disabled = true; said.className = ""; said.textContent = "";
-      const r = await post("/api/start", { ws: repo.value, task: task.value });
-      go.disabled = false; said.className = r.ok ? "ok" : "err"; said.textContent = r.ok ? "Started. It appears in the office in a moment." : (r.error || "Failed");
-      if (r.ok) task.value = "";
+      const text = task.value, ws = lastData.workspaces.find(w => w.path === repo.value) || {};
+      const click = formClick(repo, said, ws.customer, `The new session in ${ws.repo} was not started`), mine = click.from;
+      mine.starting = true; formButtons();
+      const r = await post("/api/start", { ws: repo.value, task: text });
+      mine.starting = false; formButtons(); click.answer(r, "Started. It appears in the office in a moment.");
+      if (r.ok) { if (mine.task === text) mine.task = ""; if (mine === form && task.value === text) task.value = ""; }
     };
+    repo.onchange = () => { said.textContent = ""; form.noRepo = false; formButtons(); };
     const chips = h("div", { class: "row", style: "flex-wrap:wrap;margin-bottom:8px" });
     const keep = h("button", { class: "btn", title: "Keeps this task under a name, for one-tap reuse. Saved to config.json." }, "Save as template");
     keep.onclick = async () => {
       const name = task.value.trim() && prompt("A short name for this template:");
       if (!name) return;
+      const click = formClick(repo, said, "", `The template "${name}" was not saved`);
       const r = await post("/api/templates", { templates: [...(lastData.templates || []).filter(t => t.name !== name), { name, task: task.value }] });
-      said.className = r.ok ? "ok" : "err"; said.textContent = r.ok ? "Template saved." : (r.error || "Failed"); if (r.ok) tick();
+      click.answer(r, "Template saved."); if (r.ok) tick();
     };
     startHost = h("section", { class: "panel compose" }, h("h2", {}, "Start a new session"), how, chips, repo, task, h("div", { class: "row", style: "flex-wrap:wrap" }, go, keep, said));
-    Object.assign(startHost, { repo, how, chips, task });
+    Object.assign(startHost, { repo, how, chips, task, said, go });
     composeHost.after(startHost);
+  }
+  const view = d.only ? d.only.id : "", switched = !form || form.id !== view;
+  if (switched) {
+    if (form) Object.assign(form, { session: composeHost.sel.value, text: composeHost.ta.value, ws: startHost.repo.value, task: startHost.task.value });
+    if (!forms.has(view)) forms.set(view, { id: view, session: "", text: "", ws: "", task: "" });
+    form = forms.get(view); formVisit++;
+    composeHost.ta.value = form.text; startHost.task.value = form.task;
+    composeHost.out.hidden = true; composeHost.note.textContent = startHost.said.textContent = "";
   }
   startHost.hidden = !d.canStart;
   const tsig = JSON.stringify(d.templates || []);
@@ -578,18 +641,22 @@ function renderCompose(d) {
   }
   startHost.how.textContent = `Runs "${d.startWith}" in a new Herdr terminal in the repo you pick, with your task as its first prompt.`;
   const repos = d.workspaces.map(ws => [ws.path, where(ws)]), rsig = repos.map(r => r[0]).join();
-  if (startHost.repo.dataset.sig !== rsig) {
-    const was = startHost.repo.value;
-    startHost.repo.replaceChildren(...repos.map(([path, label]) => h("option", { value: path }, label)));
-    startHost.repo.dataset.sig = rsig; if (repos.some(r => r[0] === was)) startHost.repo.value = was;
+  if (switched || startHost.repo.dataset.sig !== rsig)
+    fillForm(startHost.repo, rsig, repos.map(([path, label]) => h("option", { value: path }, label)), switched ? form.ws : startHost.repo.value, "noRepo", startHost.task.value, d);
+  const sel = composeHost.sel, sig = d.targets.map(t => t.address + t.status).join();
+  if (switched || sel.dataset.sig !== sig) {
+    const kept = fillForm(sel, sig, d.targets.map(t => h("option", { value: t.address, ...(t.status === "blocked" ? { disabled: "" } : {}) },
+      t.status === "blocked" ? `${t.label} (${t.address}): stopped on a prompt, answer that first` : `${t.label} (${t.address}, ${t.status})`)), switched ? form.session : sel.value, "noSession", composeHost.ta.value, d);
+    if (!kept && !form.noSession) sel.onchange();
   }
-  const sel = composeHost.sel, keep = sel.value, sig = d.targets.map(t => t.address + t.status).join();
-  if (sel.dataset.sig !== sig) {
-    sel.replaceChildren(...d.targets.map(t => h("option", { value: t.address, ...(t.status === "blocked" ? { disabled: "" } : {}) },
-      t.status === "blocked" ? `${t.label} (${t.address}): stopped on a prompt, answer that first` : `${t.label} (${t.address}, ${t.status})`)));
-    sel.dataset.sig = sig; if ([...sel.options].some(o => o.value === keep)) sel.value = keep; else sel.onchange();
-  }
+  formButtons();
   composeHost.hidden = !d.targets.length;
+}
+function formButtons() {
+  composeHost.send.disabled = !!(form.sending || form.noSession); composeHost.buttons.forEach(b => { b.disabled = !!form.noSession; });
+  startHost.go.disabled = !!(form.starting || form.noRepo);
+  for (const [gone, note, what] of [[form.noSession, composeHost.note, "session"], [form.noRepo, startHost.said, "repo"]])
+    if (gone) { note.className = "err"; note.textContent = `The ${what} you chose is gone. Pick another one.`; }
 }
 function renderSide(d) {
   const c = d.cost || {}, n = d.notify || {};
@@ -613,7 +680,7 @@ function renderSide(d) {
     ...((c.byProject || []).length ? [] : [h("div", { class: "empty" }, d.only && c.today != null ? "None of the largest projects is this customer's." : "No cost data yet.")]),
     ...codexRows(d));
   const spend = document.getElementById("spend");
-  spend.replaceChildren(...(c.today != null ? [h("b", {}, money(c.today)), h("span", {}, d.only ? ` today for ${d.only.name}, at API prices` : " today at API prices")] : []));
+  spend.replaceChildren(...(c.today != null ? [h("b", {}, money(c.today)), h("span", {}, d.customers.length ? " today" : " today at API prices")] : []));
 }
 function tokens(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n); }
 // the rows below it are the largest projects of everyone, so they can add up to less than this
@@ -758,7 +825,8 @@ async function readTicket(ws, t) {
   words.value = failed ? `Please pick up ${t.id} again: ${failed.agent} reported ${failed.status}${failed.why ? " (" + failed.why + ")" : ""}.` : `Please give me a short status on ${t.id}.`;
   const sent = h("span", {}), tell = h("button", { class: "btn primary" }, "Send to this session");
   tell.onclick = async () => { tell.disabled = true; const r = await post("/api/message", { address: to.value, text: words.value }); tell.disabled = false;
-    sent.className = r.ok ? "ok" : "err"; sent.textContent = r.ok ? "Sent." : (r.error || "Failed"); };
+    sent.className = r.ok ? "ok" : "err"; sent.textContent = r.ok ? "Sent." : (r.error || "Failed");
+    if (!r.ok && !(dlg.open && sent.isConnected)) followups.missed(ws.customer, `The message about ${t.id} was not sent: ${sent.textContent}`); };
   const ask = mine.length ? [h("h3", {}, "Tell a session about this ticket"), h("div", { class: "compose" }, to, words, h("div", { class: "row" }, tell, sent))] : [];
   body.replaceChildren(...ask, ...data.files.flatMap(f => [
     h("h3", {}, f.file, h("span", {}, new Date(f.mtime * 1000).toLocaleString())),
@@ -772,10 +840,10 @@ function renderNeeds(d) {
   if (!qHost) {
     qHost = h("section", { class: "panel" }, h("h2", {}, "Questions for you"),
       h("p", { class: "hint" }, "Agent sessions that wait on you. The box shows the terminal's screen. Your answer goes straight to that terminal and is logged below."),
-      h("div", { class: "empty" }, "Nothing is waiting on you."));
+      h("div", { class: "empty", id: "questions-empty" }, "Nothing is waiting on you."));
     qWrap.append(qHost); placeQuestions();
   }
-  renderQuestions(d, qHost);
+  renderQuestions(d, qHost); sayNothing();
   const failed = [];
   for (const ws of d.workspaces) for (const t of ws.tickets) {
     const latest = {};
@@ -789,7 +857,8 @@ function renderNeeds(d) {
   const board = [];
   for (const ws of d.workspaces) for (const n of ws.needs)
     board.push(item("board", n.text, `${where(ws)} · board section "${n.section}"`));
-  const warned = (d.warnings || []).map(w => item("fail", w, "over a line you set in config.json" + (d.only ? ", all customers together" : "")));
+  const aboutTicket = w => d.workspaces.some(ws => ws.tickets.some(t => w.startsWith(t.id + " has cost ")));
+  const warned = (d.warnings || []).map(w => item("fail", w, "over a line you set in config.json" + (d.only && !aboutTicket(w) ? ", all customers together" : "")));
   const look = (d.stuck || []).map(x => item("board", `${x.name} has been working for ${x.minutes} min on one turn`, `terminal ${x.address}`));
   for (const ws of d.workspaces) for (const t of ws.tickets) {
     const round = Math.max(0, ...t.reports.map(r => r.round || 0));
@@ -924,6 +993,13 @@ function renderTeam(d) {
   show(VIEWS.includes(asked) ? asked : VIEWS.includes(start) ? start : innerWidth < 720 ? "needs" : "office");
 }   // phones open on what needs you
 
+// with customers the header can take two lines; the room is as high as what is left
+const header = document.querySelector("body > header"), page = document.getElementById("page");
+function fitHeader() {
+  if (allData && allData.customers.length) page.style.setProperty("--head", header.offsetHeight + "px"); else page.style.removeProperty("--head");
+}
+new ResizeObserver(fitHeader).observe(header);
+
 const updated = document.getElementById("updated");
 let lastUpdate = 0, stream = null;
 function apply(d) {
@@ -939,6 +1015,7 @@ function draw() {
   updated.textContent = "Updated " + new Date(d.now * 1000).toLocaleTimeString();
   updated.classList.remove("warn");
   document.getElementById("herdr").textContent = d.herdrError ? "Herdr not reachable: terminals missing" : "";
+  fitHeader();
 }
 async function tick() {
   try { apply(await (await fetch("/api/state")).json()); }

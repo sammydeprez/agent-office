@@ -752,7 +752,7 @@ export function createOffice(container, { onSelect, theme = "office", colors = n
       sendTo(front, FRONT);
     }
     front.state = pm.state; front.ring.material.color.setHex(STATE_COLOR[pm.state]);
-    const el = tagEls.get(pm.id); el.className = "tag person " + pm.state;
+    const el = tagEls.get(pm.id); el.className = "tag person pm " + pm.state;
     setText(el, [["b", pm.name], ["span", pm.says]]);
   }
   function setSelected(name) { selected = name; for (const [n, el] of tagEls) el.classList.toggle("sel", n === name); }

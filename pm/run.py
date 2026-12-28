@@ -29,11 +29,12 @@ PROGRAMS = (str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/loca
 
 def run(customer_id: str, base: Path = config.BASE, now: float = None, sources: dict = None, ask=None) -> dict:
     """One run. It does not raise: `error` says why there was no complete run. A source or a judge that
-    failed is not such an error; those are in `failed` and `judge_error`. `no_source` says that none of the
-    configured sources worked, as when the computer woke up before its network did.
+    failed is not such an error; those are in `failed` and `judge_error`. `incomplete` names the sources that
+    worked but could not read everything. `no_source` says that none of the configured sources worked, as when
+    the computer woke up before its network did.
     sources: name -> collect function, instead of the real ones. ask: see judge.judge."""
     now = time.time() if now is None else now
-    result = {"error": "", "failed": [], "no_source": False, "new": 0, "judged": 0, "left": 0, "cost_usd": 0.0,
+    result = {"error": "", "failed": [], "incomplete": [], "no_source": False, "new": 0, "judged": 0, "left": 0, "cost_usd": 0.0,
               "judge_error": "", "waiting": 0, "news": 0}
     try:
         customer = config.load(customer_id, base)
@@ -100,6 +101,8 @@ def _run(customer, store, now, sources, ask, result):
             with store.transaction():       # whole or not at all: the rules look at what changed since the last run
                 new = _save(customer, store, now, name, *collected[name])
             result["new"] += new
+            if collected[name][2].get("incomplete"):
+                result["incomplete"].append(name)
         except Exception as e:              # its position stays, so what it returned comes back in the next run
             del collected[name]
             _failed(store, now, name, "%s could not be saved (%s)" % (name, type(e).__name__), result)
@@ -146,6 +149,7 @@ def _save(customer, store, now, name, records, position, meta):
     store.source_ok(name, position, now)
     if meta.get("incomplete"):
         store.source_failed(name, meta["incomplete"], now)
+        store.set_meta("incomplete_" + name, meta["incomplete"])        # tells it from the error of a source that failed
     return new
 
 

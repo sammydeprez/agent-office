@@ -783,6 +783,9 @@ def clock_minutes(text):
     return int(m.group(1)) * 60 + int(m.group(2)) if m and int(m.group(1)) < 24 and int(m.group(2)) < 60 else None
 
 
+PM_PUSH = "Follow-ups: "        # how a push about the follow-ups starts; only those open that tab
+
+
 class Notifier:
     """Pushes to a phone through ntfy. Off unless notify.ntfy_url is set.
 
@@ -797,13 +800,13 @@ class Notifier:
         url = CONFIG["notify"].get("ntfy_url") or ""
         return {"enabled": bool(url), "topic": url}
 
-    def send(self, title, body, force=False):
+    def send(self, title, body, tab="needs", force=False):
         url = CONFIG["notify"].get("ntfy_url")
         if not url:
             return False, "Notifications are off."
         headers = {"Title": title, "Tags": "bell"}
         if CONFIG["notify"].get("link"):
-            headers["Click"] = CONFIG["notify"]["link"].rstrip("/") + "/#needs"
+            headers["Click"] = CONFIG["notify"]["link"].rstrip("/") + "/#" + tab
         try:
             req = urllib.request.Request(url, data=body.encode(), headers=headers, method="POST")
             urllib.request.urlopen(req, timeout=8).read()
@@ -811,8 +814,8 @@ class Notifier:
         except (OSError, ValueError) as e:
             return False, f"ntfy did not accept it: {e}"
 
-    def deliver(self, body):
-        threading.Thread(target=self.send, args=("Agent office", body), daemon=True).start()
+    def deliver(self, body, tab="needs"):
+        threading.Thread(target=self.send, args=("Agent office", body, tab), daemon=True).start()
 
     def prompt_payload(self, item):
         """A push for one stopped prompt, with buttons that press a key in that terminal.
@@ -873,7 +876,8 @@ class Notifier:
             counts = {}
             for text in items:
                 counts[text] = counts.get(text, 0) + 1
-            self.deliver(" ".join(t if n == 1 else f"{t} (x{n})" for t, n in counts.items()))
+            self.deliver(" ".join(t if n == 1 else f"{t} (x{n})" for t, n in counts.items()),
+                         "followups" if all(t.startswith(PM_PUSH) for t in counts) else "needs")
         at = clock_minutes(CONFIG["notify"].get("digest_at"))
         t = time.localtime(now)
         day, minute = time.strftime("%Y-%m-%d", t), t.tm_hour * 60 + t.tm_min
@@ -1322,6 +1326,13 @@ def pm_day(cfg, now):
     return time.strftime("%Y-%m-%d", day), time.strftime("%H:%M", day) >= cfg["run_at"]
 
 
+def pm_planned(cfg, now):
+    """When the last morning check was planned: the last weekday's run_at. A list from before it is old."""
+    today, clock = time.localtime(now), [int(n) for n in cfg["run_at"].split(":")]
+    days = (time.mktime((today.tm_year, today.tm_mon, today.tm_mday - back, *clock, 0, 0, 0, -1)) for back in range(4))
+    return next(at for at in days if at <= now and time.localtime(at).tm_wday < 5)
+
+
 def pm_item(item, level):
     """An item as the page gets it. A link comes from a source, so only a plain https one is passed on."""
     link = item["link"] or ""
@@ -1545,14 +1556,18 @@ class State:
             last, worked = store.last_run(), store.last_run(worked=True)
             items, sources = store.items(now), store.sources()
             problems, channels = store.meta("board_problems", []), pm_channels(cfg, store)
+            # a source that failed after an incomplete run has another error than the one kept here
+            incomplete = {n for n, s in sources.items() if s["error"] and s["error"] == store.meta("incomplete_" + n)}
         if error and worked and error["at"] < worked["at"] <= now:      # one started by hand: the office did not see it
             error = None
         listed = [i for i in items if i["state"] != "closed"]
         names = ["boards"] + [n for n in cfg["sources"] if n != "boards"]
         return {"customer": customer, "level": cfg["level"], "checkedAt": last.get("at"), "running": running,
+                "workedAt": worked.get("at"), "plannedAt": pm_planned(cfg, now),
                 "left": last.get("left", 0), "notJudged": last.get("judge_error", ""),
                 "lastError": {"at": error["at"], "text": error["text"]} if error else None, "boardProblems": problems,
-                "sources": [{"name": n, "okAt": s.get("ok_at"), "error": s.get("error", ""), "failedSince": s.get("failed_since")}
+                "sources": [{"name": n, "okAt": s.get("ok_at"), "error": s.get("error", ""), "failedSince": s.get("failed_since"),
+                             "incomplete": n in incomplete}
                             for n, s in ((n, sources.get(n, {})) for n in names)],
                 "channels": channels,
                 "parts": {part: [pm_item(i, cfg["level"]) for i in listed if i["part"] == part]
@@ -1659,30 +1674,40 @@ class State:
 
     def pm_wait(self, customer, started, push, day):
         """One run from start to end, in its own thread. day: the date it counts for, when it works."""
-        error = ""
+        error, text = "", ""
         try:
             result = self.pm_process(customer)
             error = result["error"] or ("no source could be reached" if result["no_source"] else "")
             if not error and push:
-                text = f"Follow-ups: {result['waiting']} waiting on you, {result['news']} new"
+                failed, incomplete = len(result["failed"]), len(result["incomplete"])
+                text = f"{PM_PUSH}{result['waiting']} waiting on you, {result['news']} new"
+                if failed:
+                    text += f", {failed} source{'s' if failed > 1 else ''} failed"
+                if incomplete:
+                    text += f", {incomplete} source{'s' if incomplete > 1 else ''} not complete"
                 if result["left"]:
                     text += f", {result['left']} not judged yet"
-                with self.lock:
-                    self.notifier.queue(text, text)
         except Exception as e:         # a broken run must not end the office, or stay "running"
-            error = f"the run could not be started or read ({type(e).__name__})"
+            error, text = f"the run could not be started or read ({type(e).__name__})", ""
         finally:
             with self.pm_lock:
-                self.pm_running.discard(customer)
                 known = self.pm_runs.setdefault(customer, {})
                 if not error:
                     known.pop("error", None)
                     known["done"] = day or known.get("done", "")
                 elif error != "already running":       # that one says nothing about how the other run ends
                     known["error"] = {"at": started, "text": error}
+                    today = time.strftime("%Y-%m-%d", time.localtime(started))
+                    if push and sum(t[0] == today for t in known.get("tries", [])) > 1:        # pm_due gives no third one
+                        text = PM_PUSH + "the morning check did not work"
                 elif push:             # not a try of this morning run either
                     known["tries"] = [t for t in known.get("tries", []) if t[1] != started]
                 self.save_json("pm-runs.json", self.pm_runs)
+            if text:
+                with self.lock:
+                    self.notifier.queue(text, text)
+            with self.pm_lock:
+                self.pm_running.discard(customer)
             self.touch()
         if error:
             print(f"pm: {customer}: {error}", file=sys.stderr, flush=True)
