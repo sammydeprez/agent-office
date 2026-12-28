@@ -1032,6 +1032,90 @@ class CustomerRunTest(unittest.TestCase):
             self.tick(self.at(1, "07:45"))
             self.assertEqual(self.state.notifier.pending, said + ["Follow-ups: 2 waiting on you, 1 new"])
 
+    def test_push_after_a_restart_during_the_second_try(self):
+        worked, broken = self.result, {"error": "the run failed (KeyError)"}
+        said, counts = "Follow-ups: the morning check did not work", "Follow-ups: 2 waiting on you, 1 new"
+
+        def ticks(*times):              # what one office says at these times
+            for day, hhmm in times:
+                self.tick(self.at(day, hhmm))
+            return self.state.notifier.pending
+
+        def stopped(hhmm):              # an office that stops during the try it starts then
+            self.state = self.office()
+            self.state.pm_wait = lambda *_: None
+            self.state.pm_tick(self.at(0, hhmm))
+            self.assertTrue(self.state.pm_running)
+            self.assertEqual(self.state.notifier.pending, [])
+            self.state = self.office()
+
+        def fresh():
+            self.state = self.office()
+            self.state.pm_runs, self.started = {}, []
+
+        def second_try_stopped():
+            fresh()
+            self.result = broken
+            self.assertEqual(ticks((0, "07:30")), [])
+            stopped("07:45")
+        second_try_stopped()
+        self.assertEqual(ticks((0, "07:46"), (0, "07:47"), (0, "12:00")), [said])
+        self.state = self.office()                              # another restart
+        self.assertEqual(ticks((0, "12:01"), (0, "23:59")), [])
+        self.assertEqual(self.started, ["acme"])
+        self.result = worked                                    # the next morning is a new one
+        self.assertEqual(ticks((1, "07:30"), (1, "08:00")), [counts])
+
+        fresh()                                                 # stopped during both tries
+        self.state.save_json("pm-runs.json", {})
+        stopped("07:30")
+        self.assertEqual(ticks((0, "07:31")), [])               # there is one more try
+        stopped("07:45")
+        self.assertEqual(ticks((0, "07:46")), [said])
+
+        fresh()                                                 # the second try failed and said so itself
+        self.result = broken
+        self.assertEqual(ticks((0, "07:30"), (0, "07:45"), (0, "07:46")), [said])
+        self.assertTrue(self.state.pm_refresh("acme")[0])       # a Refresh that fails says it on the page only
+        self.settle()
+        self.assertEqual(ticks((0, "07:50")), [said])
+        self.state = self.office()
+        self.assertEqual(ticks((0, "07:51")), [])
+
+        second_try_stopped()                                    # the run itself goes on, and works
+        with mock.patch.object(server.pm_run, "going_on", return_value=True):
+            self.assertEqual(ticks((0, "07:46")), [])
+        run.run("acme", self.tmp / "state" / "customers", self.at(0, "07:47"), sources={"boards": lambda *a: ([], "", {})})
+        self.assertEqual(ticks((0, "07:48")), [])
+        shutil.rmtree(self.tmp / "state" / "customers")
+        self.customer("acme")
+
+        second_try_stopped()                                    # a Refresh is going on, and works
+        with self.state.pm_lock:
+            self.state.pm_running.add("acme")
+        self.state.pm_tick(self.at(0, "07:46"))
+        self.state.pm_running.clear()
+        self.assertEqual(self.state.notifier.pending, [])
+        self.result = worked
+        with mock.patch.object(server.time, "time", return_value=self.at(0, "07:50")):
+            self.state.pm_refresh("acme")
+        self.settle()
+        self.assertEqual(ticks((0, "08:00")), [])
+
+        second_try_stopped()                                    # not opened again that day: the next morning counts
+        self.assertEqual(ticks((5, "09:00"), (6, "09:00")), [])
+        self.result = worked
+        self.assertEqual(ticks((7, "07:30")), [counts])
+        self.state = self.office()                              # a day without a run, and a weekend
+        self.state.pm_runs = {}
+        self.assertEqual(ticks((0, "07:00"), (5, "12:00"), (6, "12:00")), [])
+
+        self.customer("globex")
+        second_try_stopped()                                    # each customer once
+        self.assertEqual(ticks((0, "07:46"), (0, "07:47")), [said] * 2)
+        self.state = self.office()
+        self.assertEqual(ticks((0, "07:48")), [])
+
     def test_push_opens_the_followups_tab(self):
         server.CONFIG["notify"].update(link="https://office.example/", group_seconds=0, quiet=[], digest_at="", morning_at="")
         notifier, opened = server.Notifier(), []

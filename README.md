@@ -220,7 +220,8 @@ page looks as it always did. `python3 server.py demo` shows two made-up ones.
 **The page.** A switch above the room picks **All** or one customer, and your browser
 remembers it. The number on each is what waits on you there: questions of agents plus
 follow-ups. **All** has the total, also of sessions that belong to no customer. `3+` or `?`
-means that not everything was checked. With a customer chosen, every tab shows only that
+means that not everything was checked. The number of a customer that is not chosen can be up
+to a minute old. With a customer chosen, every tab shows only that
 customer's sessions, questions, tickets and spend, and the project manager sits at the front
 desk with the number of items that wait on you. Plan limits stay those of your whole plan.
 Waiting times, the last night and the last 7 days are only counted for all customers together,

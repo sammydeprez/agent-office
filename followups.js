@@ -139,24 +139,27 @@ export function createFollowups({ h, item, ago, post, token, prefs, partTabs, re
     const list = all.customers;
     bar.hidden = !list.length; el("page").classList.toggle("with-customers", !!list.length);
     tab.hidden = !list.length && !(all.brokenCustomers || []).length;
-    const fresh = JSON.stringify([c && c.id, list.map(x => x.id)]);
     once(bar, list.map(x => [x.id, x.name]), () => [["", "All"], ...list.map(x => [x.id, x.name])].map(([id, name]) =>
       h("button", { class: "fchip", type: "button", "data-id": id, onclick: () => choose(id) }, name, h("span", { class: "count" }))));
     for (const b of bar.children) {
       const id = b.dataset.id, own = id ? [known(id)] : list.map(x => known(x.id)), { n, words, text } = standing(own, id || undefined);
-      const label = `${b.firstChild.data}: ${words}`, count = b.lastChild;
-      b.setAttribute("aria-pressed", String(id === (c ? c.id : "")));
-      if (b.title !== words) { b.title = words; b.setAttribute("aria-label", label); }
+      const label = `${b.firstChild.data}: ${words}`, count = b.lastChild, on = id === (c ? c.id : "");
+      const tip = words + (id && !on ? ". This number can be up to a minute old." : "");      // see others()
+      b.setAttribute("aria-pressed", String(on));
+      if (b.title !== tip) { b.title = tip; b.setAttribute("aria-label", label); }
       if (count.textContent !== text) count.textContent = text;
       count.classList.toggle("zero", !n);
     }
-    if (fresh !== inView) {              // with many customers the chosen one can be out of sight; scrolls the bar only, not the page
-      inView = fresh;
-      const on = bar.querySelector('[aria-pressed="true"]');
-      if (on) bar.scrollLeft += on.getBoundingClientRect().left - bar.getBoundingClientRect().left - (bar.clientWidth - on.offsetWidth) / 2;
+    // with many customers the chosen one can be out of sight; scrolls the bar only, not the page
+    const on = bar.querySelector('[aria-pressed="true"]'), fresh = JSON.stringify([c && c.id, list.map(x => x.id)]), number = c ? on.lastChild.textContent : "";
+    if (on && (fresh !== inView || (number !== inNumber && Date.now() - scrolled > 1000))) {
+      bar.scrollLeft += on.getBoundingClientRect().left - bar.getBoundingClientRect().left - (bar.clientWidth - on.offsetWidth) / 2;
+      centred = bar.scrollLeft;
     }
+    inView = fresh; inNumber = number;
   }
-  let inView = "";
+  let inView = "", inNumber = "", centred = 0, scrolled = 0;      // scrolled: when you last moved the bar yourself
+  bar.addEventListener("scroll", () => { if (Math.abs(bar.scrollLeft - centred) > 1) scrolled = Date.now(); }, { passive: true });
   function choose(id) { wanted = id; prefs.set("customer", id); missedLines.replaceChildren(); redraw(); }
   // a click that failed when its customer was no longer on the page
   function missed(id, text) {
@@ -169,9 +172,11 @@ export function createFollowups({ h, item, ago, post, token, prefs, partTabs, re
     once(host, all.customers.map(c => [c.id, c.name]), () => all.customers.map(c =>
       h("button", { class: "btn", type: "button", onclick: () => { choose(c.id); title.focus({ preventScroll: true }); } })));
     all.customers.forEach((c, i) => {
-      const l = known(c.id), n = waiting(l), sure = complete(l);
-      const words = !l.data ? (l.failed ? "the list could not be read" : "reading the list…") : l.data.checkedAt == null ? "not checked yet"
-        : (n ? `${n} waiting on you` : sure ? "nothing waiting on you" : "nothing found") + (sure ? "" : `, ${n ? "" : "but "}not everything was checked`);
+      const l = known(c.id), questions = asked(c.id), n = waiting(l), sure = complete(l);
+      const list = !l.data ? (l.failed ? "the list could not be read" : "reading the list…") : l.data.checkedAt == null ? "not checked yet"
+        : n ? `${n} waiting on you` : questions ? "" : sure ? "nothing waiting on you" : "nothing found, but not everything was checked";
+      const words = [questions && some(questions, "question") + " for you", list,
+                     (questions || n) && l.data && l.data.checkedAt != null && !sure && "not everything was checked"].filter(Boolean).join(", ");
       const text = `${c.name}: ${words}`, b = host.children[i];
       if (b.textContent !== text) b.textContent = text;
     });
@@ -370,7 +375,8 @@ export function createFollowups({ h, item, ago, post, token, prefs, partTabs, re
     const from = d.workedAt != null ? `The list below is from the check of ${dayClock(d.workedAt)}.` : "No check has worked yet.";
     if (d.lastError) text(`The last check stopped ${dayAt(d.lastError.at)}: ${d.lastError.text}`, from, "Refresh to try again.");
     else if (d.checkedAt != null && old(d) && !d.running) text(`The check of ${dayClock(d.plannedAt)} has not run`, from, "Refresh to check now.");
-    for (const s of d.sources) if (s.incomplete) text(`${nameOf(s.name)} is not complete`, sentence(s.error));
+    for (const s of d.sources) if (s.incomplete) text(`${nameOf(s.name)} is not complete`, sentence(s.error),
+        /could not be read$/.test(s.error) && `${/(^|\. )1 Slack message could/.test(s.error) ? "It is" : "They are"} not in the list below: look in Slack.`);
       else if (s.error) text(`${nameOf(s.name)} failed${s.failedSince ? ` since ${dayClock(s.failedSince)}` : ""}`, sentence(s.error), sourceAdvice(s));
     if (d.left || d.notJudged) text(d.left ? `${some(d.left, "message")} not judged yet` : "Not every message was judged", sentence(d.notJudged),
       `${d.left === 1 ? "It is" : "They are"} not in the list below.`,

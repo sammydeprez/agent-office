@@ -784,6 +784,7 @@ def clock_minutes(text):
 
 
 PM_PUSH = "Follow-ups: "        # how a push about the follow-ups starts; only those open that tab
+PM_NO_CHECK = PM_PUSH + "the morning check did not work"
 
 
 class Notifier:
@@ -1650,6 +1651,22 @@ class State:
         """Called every few seconds: starts the runs that are due."""
         for customer in self.pm_due(now):
             self.pm_refresh(customer, now)
+        self.pm_unreported(now)
+
+    def pm_unreported(self, now):
+        """Says that a morning did not work when nobody else can: the office was restarted during the second
+        try, so no pm_wait saw how that one ended. Once a day; `told` is the date it was said."""
+        today = time.strftime("%Y-%m-%d", time.localtime(now))
+        with self.pm_lock:
+            silent = {c for c, known in self.pm_runs.items() if c not in self.pm_running and today not in (known.get("done"), known.get("told"))
+                      and sum(t[0] == today for t in known.get("tries", [])) > 1}
+        for c in pm_config.customers(self.pm_base) if silent else []:
+            if c["id"] in silent and not pm_run.going_on(c) and not self.pm_worked(c, now):
+                with self.pm_lock:
+                    self.pm_runs[c["id"]]["told"] = today
+                    self.save_json("pm-runs.json", self.pm_runs)
+                with self.lock:
+                    self.notifier.queue(PM_NO_CHECK, PM_NO_CHECK)
 
     def pm_refresh(self, customer, scheduled=None):
         """Starts a run for a customer and does not wait for it: (ok, message). The pages are told when it
@@ -1699,7 +1716,7 @@ class State:
                     known["error"] = {"at": started, "text": error}
                     today = time.strftime("%Y-%m-%d", time.localtime(started))
                     if push and sum(t[0] == today for t in known.get("tries", [])) > 1:        # pm_due gives no third one
-                        text = PM_PUSH + "the morning check did not work"
+                        text, known["told"] = PM_NO_CHECK, today
                 elif push:             # not a try of this morning run either
                     known["tries"] = [t for t in known.get("tries", []) if t[1] != started]
                 self.save_json("pm-runs.json", self.pm_runs)
