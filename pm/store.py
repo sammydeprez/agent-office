@@ -1,0 +1,275 @@
+"""One customer's private SQLite file: what was collected, and the list made from it.
+
+Times are seconds since 1970, as in time.time(), also `until` of a snoozed item.
+"""
+import hashlib
+import json
+import math
+import os
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+PARTS = ("waiting_on_you", "waiting_on_them", "to_do", "news")
+STATES = ("open", "snoozed", "done", "not_mine", "closed")
+WHO = ("pm", "rule", "me")
+FIELDS = ("part", "summary", "draft", "state", "until", "group")
+RECORD = ("source", "key", "thread", "kind", "author", "mine", "ts", "link", "text", "data")
+DAY = 86400
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS records (
+    id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL,
+    author TEXT, mine INTEGER NOT NULL, ts REAL NOT NULL, link TEXT, text TEXT NOT NULL, data TEXT NOT NULL,
+    hash TEXT NOT NULL, judged INTEGER NOT NULL, UNIQUE (source, key));
+CREATE INDEX IF NOT EXISTS records_thread ON records (thread);
+CREATE TABLE IF NOT EXISTS items (
+    id INTEGER PRIMARY KEY, part TEXT NOT NULL, "group" TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL,
+    draft TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'open', until REAL,
+    closed_by TEXT NOT NULL DEFAULT '', closed_at REAL, thread TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS items_thread ON items (thread);
+CREATE TABLE IF NOT EXISTS item_records (
+    item_id INTEGER NOT NULL, record_id INTEGER NOT NULL, PRIMARY KEY (item_id, record_id));
+CREATE TABLE IF NOT EXISTS item_log (
+    id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL, at REAL NOT NULL, by TEXT NOT NULL, change TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sources (
+    name TEXT PRIMARY KEY, ok_at REAL, position TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+    failed_since REAL);
+CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, at REAL NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
+
+
+def digest(record):
+    """Changes when the text or the data of a record changes. It outlives the text."""
+    return hashlib.sha256(json.dumps([record["text"], record["data"]], sort_keys=True).encode()).hexdigest()
+
+
+def as_record(row):
+    r = {k: row[k] for k in RECORD}
+    r["mine"], r["data"] = bool(r["mine"]), json.loads(r["data"])
+    return r
+
+
+class Store:
+    def __init__(self, customer: dict):
+        folder = Path(customer["dir"])
+        folder.chmod(0o700)
+        self.path = folder / "pm.db"
+        os.close(os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600))
+        # SQLite gives a new -wal and -shm the mode of pm.db, so that one has to be right first
+        for name in ("pm.db", "pm.db-wal", "pm.db-shm", "customer.json"):
+            try:
+                (folder / name).chmod(0o600)
+            except FileNotFoundError:
+                pass
+        self.db = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")      # the server reads while a run writes
+        self.db.execute("PRAGMA secure_delete=ON")      # purged text is overwritten, not only unlinked
+        self.db.executescript(SCHEMA)
+
+    def close(self):
+        self.db.close()
+
+    @contextmanager
+    def writing(self):
+        """One transaction that has the write lock from its first read: a click in the page and a run
+        cannot both decide on the same old state."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        self.db.execute("COMMIT")
+
+    # --- records
+
+    def put(self, record: dict) -> str:
+        new = digest(record)
+        values = [record[k] for k in RECORD]
+        values[RECORD.index("mine")] = int(bool(record["mine"]))
+        values[RECORD.index("data")] = json.dumps(record["data"])
+        values += [new, int(record["kind"] != "message")]
+        with self.writing():
+            old = self.db.execute("SELECT id, hash FROM records WHERE source = ? AND key = ?",
+                                  (record["source"], record["key"])).fetchone()
+            if old and old["hash"] == new:
+                return "same"
+            columns = RECORD + ("hash", "judged")
+            if old:
+                self.db.execute("UPDATE records SET %s WHERE id = ?" % ", ".join(c + " = ?" for c in columns),
+                                values + [old["id"]])
+                return "changed"
+            self.db.execute("INSERT INTO records (%s) VALUES (%s)" % (", ".join(columns), ", ".join("?" * len(columns))),
+                            values)
+            return "new"
+
+    def record(self, source, key) -> dict:
+        row = self.db.execute("SELECT * FROM records WHERE source = ? AND key = ?", (source, key)).fetchone()
+        return as_record(row) if row else None
+
+    def records(self, thread=None, source=None) -> list:
+        return [as_record(r) for r in self.db.execute(
+            "SELECT * FROM records WHERE (?1 IS NULL OR thread = ?1) AND (?2 IS NULL OR source = ?2) ORDER BY ts, id",
+            (thread, source))]
+
+    def unjudged(self) -> list:
+        return [as_record(r) for r in self.db.execute("SELECT * FROM records WHERE judged = 0 ORDER BY ts, id")]
+
+    def mark_judged(self, records: list) -> None:
+        with self.writing():
+            for r in records:       # the hash: a message edited since it was read has to be judged again
+                self.db.execute("UPDATE records SET judged = 1 WHERE source = ? AND key = ? AND hash = ?",
+                                (r["source"], r["key"], digest(r)))
+
+    # --- items
+
+    def add_item(self, part, summary, thread, records, draft="", by="pm", group="") -> int:
+        """Put something on the list, and return its id. Not always a new item:
+        - an open or snoozed item in the same part about one of these records is updated;
+        - an item on this thread that the user marked done or not mine stays closed for older records,
+          and opens again for a newer one from someone else."""
+        fields = {"part": part, "summary": summary, "draft": draft, "group": group}
+        with self.writing():
+            ids = [self._record_id(r) for r in records]
+            item_id = self._live_item(part, thread, ids)
+            if item_id is None:
+                closed = self.db.execute("SELECT id, closed_at FROM items WHERE thread = ? AND state IN "
+                                         "('done', 'not_mine') ORDER BY closed_at DESC, id DESC", (thread,)).fetchone()
+                newer = [r for r in records if closed and r["ts"] > closed["closed_at"]]
+                if closed and not newer:
+                    return closed["id"]
+                if any(not r["mine"] for r in newer):
+                    item_id, fields["state"] = closed["id"], "open"
+            if item_id is None:
+                self._check(by, fields)
+                item_id = self.db.execute(
+                    'INSERT INTO items (part, summary, draft, "group", thread) VALUES (?, ?, ?, ?, ?)',
+                    (part, summary, draft, group, thread)).lastrowid
+                self._log(item_id, by, "added")
+            else:
+                self._update(item_id, by, fields)
+            self.db.executemany("INSERT OR IGNORE INTO item_records VALUES (?, ?)", [(item_id, r) for r in ids])
+            return item_id
+
+    def update_item(self, item_id, by, **fields) -> None:
+        with self.writing():
+            self._update(item_id, by, fields)
+
+    def items(self, now) -> list:
+        """Open items, snoozed ones that are due, and what a rule closed in the last 7 days."""
+        return [dict(r) for r in self.db.execute("""
+            SELECT i.id, i.part, i."group", i.summary, i.draft, i.state, i.until, i.closed_by, i.closed_at, i.thread,
+                   r.source, r.author, r.ts, r.link
+            FROM items i LEFT JOIN records r ON r.id = (
+                SELECT n.id FROM records n JOIN item_records l ON l.record_id = n.id
+                WHERE l.item_id = i.id ORDER BY n.ts DESC, n.id DESC LIMIT 1)
+            WHERE i.state = 'open' OR (i.state = 'snoozed' AND i.until <= ?)
+               OR (i.closed_by = 'rule' AND i.closed_at >= ?)
+            ORDER BY i.id""", (now, now - 7 * DAY))]
+
+    def act(self, item_id, action, until=None) -> bool:
+        """What the user clicked. False when it is not possible."""
+        fields = {"done": {"state": "done"}, "not_mine": {"state": "not_mine"}, "reopen": {"state": "open"},
+                  "snooze": {"state": "snoozed", "until": until}}.get(action)
+        if not fields:
+            return False
+        try:
+            self.update_item(item_id, "me", **fields)
+        except ValueError:
+            return False
+        return True
+
+    def _record_id(self, record):
+        row = self.db.execute("SELECT id FROM records WHERE source = ? AND key = ?",
+                              (record["source"], record["key"])).fetchone()
+        if not row:
+            raise ValueError("record %s %s is not in the store" % (record["source"], record["key"]))
+        return row["id"]
+
+    def _live_item(self, part, thread, record_ids):
+        for row in self.db.execute("SELECT l.item_id, l.record_id FROM items i JOIN item_records l ON l.item_id = i.id "
+                                   "WHERE i.thread = ? AND i.part = ? AND i.state IN ('open', 'snoozed') ORDER BY i.id",
+                                   (thread, part)):
+            if row["record_id"] in record_ids:
+                return row["item_id"]
+        return None
+
+    def _check(self, by, fields):
+        until = fields.get("until")
+        if by not in WHO:
+            raise ValueError("unknown author of a change: %r" % (by,))
+        if set(fields) - set(FIELDS):
+            raise ValueError("unknown fields: %s" % ", ".join(sorted(set(fields) - set(FIELDS))))
+        if fields.get("part", PARTS[0]) not in PARTS:
+            raise ValueError("unknown part: %r" % (fields["part"],))
+        if fields.get("state", STATES[0]) not in STATES:
+            raise ValueError("unknown state: %r" % (fields["state"],))
+        if until is not None and (isinstance(until, bool) or not isinstance(until, (int, float))
+                                  or not math.isfinite(until)):
+            raise ValueError("until must be a time")
+        if fields.get("state") == "snoozed" and until is None:
+            raise ValueError("a snoozed item needs a time")
+
+    def _update(self, item_id, by, fields):
+        self._check(by, fields)
+        old = self.db.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+        if not old:
+            raise ValueError("no item %r" % (item_id,))
+        changed = {k: v for k, v in fields.items() if old[k] != v}
+        if not changed:
+            return
+        # the log names the texts that changed but does not repeat them, or they would outlive the purge
+        change = ", ".join(k if k in ("summary", "draft") else "%s=%s" % (k, changed[k]) for k in FIELDS if k in changed)
+        if "state" in changed:
+            closing = changed["state"] in ("done", "not_mine", "closed")
+            changed.update(closed_by=by if closing else "", closed_at=time.time() if closing else None)
+            if changed["state"] != "snoozed":
+                changed["until"] = None
+        self.db.execute("UPDATE items SET %s WHERE id = ?" % ", ".join('"%s" = ?' % k for k in changed),
+                        list(changed.values()) + [item_id])
+        self._log(item_id, by, change)
+
+    def _log(self, item_id, by, change):
+        self.db.execute("INSERT INTO item_log (item_id, at, by, change) VALUES (?, ?, ?, ?)",
+                        (item_id, time.time(), by, change))
+
+    # --- sources, runs and small values
+
+    def set_meta(self, key, value) -> None:
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, json.dumps(value)))
+
+    def meta(self, key, default=None):
+        row = self.db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return json.loads(row["value"]) if row else default
+
+    def source_ok(self, name, position, now) -> None:
+        self.db.execute("INSERT OR REPLACE INTO sources (name, ok_at, position) VALUES (?, ?, ?)", (name, now, position))
+
+    def source_failed(self, name, error, now) -> None:
+        with self.writing():
+            self.db.execute("INSERT OR IGNORE INTO sources (name) VALUES (?)", (name,))
+            self.db.execute("UPDATE sources SET error = ?, failed_since = COALESCE(failed_since, ?) WHERE name = ?",
+                            (error, now, name))
+
+    def sources(self) -> dict:
+        return {r["name"]: {k: r[k] for k in ("ok_at", "position", "error", "failed_since")}
+                for r in self.db.execute("SELECT * FROM sources ORDER BY name")}
+
+    def add_run(self, **fields) -> None:
+        self.db.execute("INSERT INTO runs (at, data) VALUES (?, ?)", (time.time(), json.dumps(fields)))
+
+    def purge(self, now) -> None:
+        """Remove the text of what was closed 30 days ago. The record and its hash stay, so that it is
+        not collected again. Text that another item still needs, or that is not judged yet, stays too."""
+        before = now - 30 * DAY
+        with self.writing():
+            self.db.execute("UPDATE items SET draft = '' WHERE closed_at <= ? AND draft != ''", (before,))
+            self.db.execute("""
+                UPDATE records SET text = '' WHERE judged = 1 AND text != ''
+                AND id IN (SELECT record_id FROM item_records)
+                AND id NOT IN (SELECT l.record_id FROM item_records l JOIN items i ON i.id = l.item_id
+                               WHERE i.closed_at IS NULL OR i.closed_at > ?)""", (before,))
