@@ -299,7 +299,8 @@ A GitLab token needs only `read_api`.
   authors and when they were written; your account ids (`me`); and the summaries that are
   already on your list for that thread, with the name of the source. That call has no tools
   and no connectors. With `ANTHROPIC_BASE_URL` set where the office was started, that text goes to
-  that address instead.
+  that address instead. After an update of Claude Code, run `python3 tests/check_isolation.py`: it
+  checks, without a call to Claude, that a message cannot pull in a file, and should print `isolated`.
 - Slack text also passes through Composio.
 - The push after the morning check holds counts only, also of sources that failed. When both
   tries of a morning failed, or a `customer.json` cannot be read, it says that the check did not
