@@ -151,16 +151,20 @@ def _news(store, r, old, seen_before, now, me):
 
 
 def board_differences(tickets: list, rows: list) -> list:
-    """Tickets that are finished on one side only: the board, or the tracker."""
+    """Tickets that are finished on one side only: the board, or the tracker. A board can list a
+    ticket more than once, for example in its history: it differs only when all those rows do."""
     known = {t["key"]: t["data"] for t in tickets}
-    found = []
+    listed = {}
     for row in rows:
-        data = known.get(row["key"])
+        listed.setdefault((row["path"], row["key"]), []).append(row["status"])
+    found = []
+    for (path, key), statuses in listed.items():
+        data = known.get(key)
         if data is None:
             continue
-        word = re.match(r"[^a-z]*([a-z]*)", row["status"].lower()).group(1)
-        if (word in FINISHED) != (data["category"] == "done"):
-            found.append({"key": row["key"], "jira": data["status"], "board": row["status"], "path": row["path"]})
+        done = data["category"] == "done"
+        if all((re.match(r"[^a-z]*([a-z]*)", s.lower()).group(1) in FINISHED) != done for s in statuses):
+            found.append({"key": key, "jira": data["status"], "board": statuses[0], "path": path})
     return found
 
 

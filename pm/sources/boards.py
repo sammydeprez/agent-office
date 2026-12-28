@@ -2,6 +2,9 @@
 
 A row is a record of kind "board": key is the ticket key, data has "status" (the cell as written)
 and "path" (the board file). The run makes the rows of rules.board_differences from these.
+
+A board that cannot be read, or has no such table, is named in meta "board_problems" as
+{"path", "error"}; the other boards still count.
 """
 import os
 import re
@@ -13,28 +16,29 @@ KEY = re.compile(r"\b[A-Z][A-Z0-9_]{0,19}-[0-9]{1,9}\b")
 
 
 def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tuple:
-    records = {}
+    records, problems = {}, []
     for path in _boards(customer["folders"]):
         try:
             with open(path, encoding="utf-8") as f:
                 text = f.read()
             changed = os.path.getmtime(path)
         except (OSError, UnicodeError):
-            text = None
-        if text is None:
-            raise SourceError("cannot read the board %s" % path)
+            problems.append({"path": path, "error": "cannot read the board"})
+            continue
         rows = _rows(text)
         if rows is None:
-            raise SourceError("no table with a Ticket and a Status column in %s" % path)
+            problems.append({"path": path, "error": "no table with a Ticket and a Status column"})
+            continue
         for key, status in rows:        # the same row in two tables is one row
             records[(path, key, status)] = {
                 "source": "boards", "key": key, "thread": "%s#%s" % (path, key), "kind": "board", "author": "",
                 "mine": False, "ts": changed, "link": None, "text": status, "data": {"status": status, "path": path}}
-    return list(records.values()), str(now), {}
+    return list(records.values()), str(now), {"board_problems": problems}
 
 
 def _boards(folders):
-    """Every board under these folders. A folder that cannot be read is an error, not an empty one."""
+    """Every board under these folders, also one that is out of reach: reading it then says so.
+    A folder that cannot be read is an error, not an empty one."""
     def fail(error):
         raise SourceError("cannot read the folder %s" % error.filename)
 
@@ -47,8 +51,8 @@ def _boards(folders):
                 os.stat(path)
             except (FileNotFoundError, NotADirectoryError):
                 continue
-            except OSError:             # there, perhaps, but out of reach
-                raise SourceError("cannot read the board %s" % path) from None
+            except OSError:
+                pass
             found[path] = True
     return list(found)
 

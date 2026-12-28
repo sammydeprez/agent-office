@@ -693,6 +693,17 @@ class RulesTest(CustomerTest):
             {"key": "SHOP-1", "jira": "Done", "board": "In Progress", "path": "/w/acme/board.md"},
             {"key": "SHOP-2", "jira": "To Do", "board": "Done (Jira, read 2026-11-28)", "path": "/w/acme/board.md"}])
 
+    def test_ticket_listed_twice_on_a_board(self):
+        def row(key, status, path="/w/acme/board.md"):
+            return {"key": key, "status": status, "path": path}
+        found = rules.board_differences(
+            [ticket("SHOP-1"), ticket("SHOP-2")],
+            [row("SHOP-1", "Done"), row("SHOP-2", "Merged"), row("SHOP-1", "In Progress"), row("SHOP-2", "closed"),
+             row("SHOP-2", "Done", "/w/acme/web/board.md")])
+        # SHOP-1: one row agrees with the tracker. SHOP-2: none does, on either board.
+        self.assertEqual([(d["key"], d["board"], d["path"]) for d in found], [
+            ("SHOP-2", "Merged", "/w/acme/board.md"), ("SHOP-2", "Done", "/w/acme/web/board.md")])
+
 
 class Fake:
     """A local web server with made-up answers. answer(path, query) gives (status, data, headers)."""
@@ -989,7 +1000,7 @@ class SourceTest(CustomerTest):
             ("SHOP-142", {"status": "Done", "path": top}), ("SHOP-7", {"status": "**In review**", "path": deep})])
         self.assertEqual((records[0]["source"], records[0]["kind"], records[0]["thread"]),
                          ("boards", "board", top + "#SHOP-142"))
-        self.assertEqual((float(position), meta), (NOW, {}))
+        self.assertEqual((float(position), meta), (NOW, {"board_problems": []}))
         s = self.open()
         for record in records:
             self.assertEqual(s.put(record), "new")
@@ -998,11 +1009,12 @@ class SourceTest(CustomerTest):
         self.board("work", "| Ticket | Status |\n|---|---|\n| SHOP-1 | Done |\n")
         path = self.board("work/web", "| Ticket | Title |\n|---|---|\n| SHOP-2 | x |\n")
         customer = {"folders": [str(self.base / "work")]}
-        with self.assertRaisesRegex(http.SourceError, re.escape(path)):
-            boards.collect(customer, "", NOW)
-        Path(path).write_bytes(b"\xff\xfe broken")
-        with self.assertRaisesRegex(http.SourceError, re.escape(path)):
-            boards.collect(customer, "", NOW)
+        for content, error in ((b"| Ticket | Title |\n|---|---|\n", "no table with a Ticket and a Status column"),
+                               (b"\xff\xfe broken", "cannot read the board")):
+            Path(path).write_bytes(content)
+            records, _, meta = boards.collect(customer, "", NOW)
+            self.assertEqual([r["key"] for r in records], ["SHOP-1"])      # the good board still counts
+            self.assertEqual(meta, {"board_problems": [{"path": path, "error": error}]})
         with self.assertRaisesRegex(http.SourceError, "gone"):      # a folder that is not there
             boards.collect({"folders": [str(self.base / "gone")]}, "", NOW)
 

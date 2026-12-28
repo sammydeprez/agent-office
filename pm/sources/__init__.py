@@ -3,7 +3,8 @@
     collect(customer, position, now, known=()) -> (records, new position, meta)
 
 It only reads. It returns everything or raises SourceError, so that after a failure the position
-of the source stays where it was. known: keys of the live items, so that a ticket or merge request
+of the source stays where it was. Only boards goes on past a bad file, and names it in its meta.
+known: keys of the live items, so that a ticket or merge request
 that left the queries is still followed; keys of other sources are ignored.
 """
 from contextlib import contextmanager
