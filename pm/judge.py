@@ -26,7 +26,8 @@ CAP = 0.02              # USD, the least a call gets: one that hits its cap cost
 MESSAGE, EARLIER = 20000, 500       # characters of a new message and of an earlier one
 TIMEOUT = 180
 # what a chat program or a reader could take for a link, in one word. Rather too much than too little.
-LINK = re.compile(r"\w:[/\\]|[/\\]{2}|www\.|mailto:|[\w.+-]@\w|\d+(\.\d+){3}|[\w-]\.[^\W\d][\w-]+\.?(:\d|[/?#])", re.I)
+LINK = re.compile(r"\w:[/\\]|[/\\]{2}|www\.|mailto:|[\w.+-]@\w|\d+(\.\d+){3}|[\w-]\.[^\W\d][\w-]+\.?(:\d|[/#]|\?\S*\w)",
+                  re.I)     # "report.pdf?" is a file name at the end of a question
 DOMAIN = re.compile(r"[\w-]\.[^\W\d][\w-]+")         # also matches a file name
 
 PROMPT = """You are the project manager of one user. You keep his list of follow-ups.
@@ -62,11 +63,16 @@ and for waiting_on_you when the item is to_do or waiting_on_them: the message th
 DRAFT = """"draft": only for waiting_on_you, a short reply the user could send, in the language of the message. \
 Promise nothing in his name, and leave a gap in [square brackets] for every fact you do not have. No links.
 """
+# only for a thread that has them
+DISCUSSIONS = """
+Messages with the same "discussion" belong together. Judge every discussion on its own: an answer in one \
+does not answer a question in another.
+"""
 
 
 class JudgeError(Exception):
     """A call without a usable answer. Its text never holds text of a message. `cost` is what the call
-    cost, or its whole budget when that is not known."""
+    cost, None when that is not known."""
 
     def __init__(self, text, cost):
         super().__init__(text)
@@ -90,14 +96,18 @@ def _schema(drafts):
 
 
 def ask_claude(customer, payload, budget) -> tuple:
-    """One call: (answer, cost). The messages go in on standard input, because other programs on this
-    computer can see the arguments of a command. See `dump` about files; the variable is a second lock."""
+    """One call: (answer, cost), with None for a cost that is not known. The messages go in on standard
+    input, because other programs on this computer can see the arguments of a command. See `dump` about
+    files; the variable is a second lock."""
     drafts = customer["level"] == "draft"
+    system = PROMPT + (DRAFT if drafts else "")
+    if any("discussion" in m for m in payload.get("new", ())):
+        system += DISCUSSIONS
     command = ["claude", "-p", "--model", customer["model"], "--tools", "", "--strict-mcp-config",
                "--setting-sources", "", "--no-session-persistence", "--max-budget-usd", "%.6f" % budget,
-               "--output-format", "json", "--system-prompt", PROMPT + (DRAFT if drafts else ""),
+               "--output-format", "json", "--system-prompt", system,
                "--json-schema", json.dumps(_schema(drafts))]
-    done, wrong, cost = None, "", budget
+    done, wrong, cost = None, "", None
     with tempfile.TemporaryDirectory() as empty:
         try:
             done = subprocess.run(command, cwd=empty, env={**os.environ, "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"},
@@ -114,7 +124,7 @@ def ask_claude(customer, payload, budget) -> tuple:
     except ValueError:
         out = None
     if not isinstance(out, dict):
-        raise JudgeError("the claude command gave no result (exit code %d)" % done.returncode, budget)
+        raise JudgeError("the claude command gave no result (exit code %d)" % done.returncode, None)
     spent = out.get("total_cost_usd")
     if type(spent) in (int, float) and 0 <= spent < math.inf:
         cost = float(spent)
@@ -148,9 +158,10 @@ def judge(customer, store, now, ask=ask_claude) -> dict:
                 break
             for call in wait(running, return_when=FIRST_COMPLETED).done:
                 cap, part, rest = running.pop(call)
-                answers, cost, wrong = _outcome(call, cap)
-                result["cost_usd"] = round(result["cost_usd"] + cost, 6)
-                dearest = max(dearest, cost)
+                answers, cost, wrong = _outcome(call)
+                # an unknown cost counts as all it was given, but says nothing about the next call
+                result["cost_usd"] = round(result["cost_usd"] + (cap if cost is None else cost), 6)
+                dearest = max(dearest, cost or 0.0)
                 if wrong:
                     result["error"] = wrong
                     continue
@@ -163,14 +174,14 @@ def judge(customer, store, now, ask=ask_claude) -> dict:
     return result
 
 
-def _outcome(call, cap):
-    """(answers, cost, what went wrong) of a finished call."""
+def _outcome(call):
+    """(answers, cost or None, what went wrong) of a finished call."""
     try:
         answer, cost = call.result()
     except JudgeError as e:
         return [], e.cost, str(e)
     except Exception as e:              # only its type: the text could quote a message
-        return [], cap, "the call to Claude failed (%s)" % type(e).__name__
+        return [], None, "the call to Claude failed (%s)" % type(e).__name__
     if not isinstance(answer, dict) or not isinstance(answer.get("records"), list):
         return [], cost, "Claude gave no usable answer"
     return answer["records"], cost, ""
@@ -262,25 +273,30 @@ def _part(customer, store, new, now):
 
 
 def _context(store, new, count, now, most):
-    """What goes along with the first `count` of these messages of one thread. The others are judged later
-    and stay out, so what is newer than those is judged already."""
-    thread, last, keys = new[0]["thread"], new[count - 1]["ts"], {(r["source"], r["key"]) for r in new}
+    """What goes along with the first `count` of these messages of one thread. The others are judged
+    in a later call and are context here: one of them can hold the answer to a question."""
+    thread, last = new[0]["thread"], new[count - 1]["ts"]
+    keys, waiting = [{(r["source"], r["key"]) for r in part} for part in (new[:count], new[count:])]
     talks = {r["data"].get("discussion") for r in new[:count]}
     known = [r for r in store.records(thread=thread) if r["text"]
              and (r["kind"] == "message" or r["kind"] == "reply" and r["data"].get("discussion") in talks)
              and (r["source"], r["key"]) not in keys]
+    earlier, later = [], []
+    for r in known:         # one that waits can have the same time as the last of these
+        (later if r["ts"] > last or (r["source"], r["key"]) in waiting else earlier).append(r)
     items = []
     for i in _items(store, thread, now)[-20:]:
         # the rules keep their own items, so those go along without an id
         items.append({**({"id": i["id"]} if i["made_by"] == "pm" else {}), "part": i["part"], "summary": i["summary"]})
     return {"source": new[0]["source"], "items": items,
-            "earlier": [_message(r, most) for r in [r for r in known if r["ts"] <= last][-10:]],
-            "later": [_message(r, most) for r in [r for r in known if r["ts"] > last][:10]]}
+            "earlier": [_message(r, most) for r in earlier[-10:]],
+            "later": [_message(r, most) for r in later[:10]]}
 
 
 def _message(r, most):
     text = re.sub(r"[\x00-\x08\x0b-\x1f]", " ", r["text"])      # these take six characters each in JSON
     if len(text) > most:        # the question can be at the end
         text = text[:most // 2] + " [cut off] " + text[-(most // 2):]
-    return {"author": (r["author"] or "")[:100], "mine": r["mine"],
+    which = {"discussion": r["data"]["discussion"]} if r["data"].get("discussion") else {}
+    return {"author": (r["author"] or "")[:100], "mine": r["mine"], **which,
             "time": time.strftime("%Y-%m-%d %H:%M", time.localtime(r["ts"])), "text": text}

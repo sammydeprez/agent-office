@@ -605,6 +605,18 @@ class RulesTest(CustomerTest):
         self.assertEqual(rules.own_replies(self.s, 1000.0), [review])
         self.assertEqual(self.state(kept), ("open", ""))
 
+    def test_answered_question_on_a_merged_request_closes(self):
+        for state, closes in (("opened", False), ("merged", True)):
+            thread = "shop!" + state
+            merge = dict(mr(open_notes_for_me=True, state=state), key=thread, thread=thread)
+            rules.merge_requests(self.s, [merge], 1000.0)
+            asked = self.add(rec("n-" + state, thread, 200.0, source="gitlab"))     # raised after the merge
+            for _ in range(2):
+                rules.merge_requests(self.s, [merge], 1000.0)
+                self.assertEqual(rules.own_replies(self.s, 1000.0), [])
+            self.s.put(rec("r-" + state, thread, 300.0, source="gitlab", mine=True))
+            self.assertEqual(rules.own_replies(self.s, 1000.0), [asked] if closes else [])
+
     def test_rule_items_and_pm_items_never_mix(self):
         self.run_tickets(ticket(), seen_before=False)
         todo, = self.live()
@@ -1041,6 +1053,81 @@ class SourceTest(CustomerTest):
                 self.assertEqual([i["part"] for i in self.live(s) if i["state"] == "open"],
                                  ["waiting_on_you"] if shown else [], body)
 
+    def whole_run(self, fake, cid="acme", ask=None):
+        """A real run with the real GitLab source. Without `ask` the PM finds nothing in any message."""
+        self.customer(cid, me={"gitlab": 1}, sources={"gitlab": {"url": fake.url}})
+
+        def nothing(customer, payload, budget):
+            return {"records": [{"record": m["record"], "part": "nothing"} for m in payload["new"]]}, 0.01
+        result = run.run(cid, self.base, NOW, {"gitlab": gitlab.collect}, ask or nothing)
+        self.assertEqual((result["error"], result["failed"], result["judge_error"], result["left"]), ("", [], "", 0))
+        s = store.Store(config.load(cid, self.base))
+        self.addCleanup(s.close)
+        return s, [i for i in s.items(math.inf) if i["state"] != "closed"]
+
+    def test_review_asked_again_is_shown_again(self):
+        def asked(nid, ts, author=2, body="requested review from @me"):
+            return {"notes": [note(nid, author, ts, system=True, resolvable=False, body=body)]}
+
+        for n, (first, how) in enumerate([(first, how) for first in (True, False)
+                                          for how in ("comment", "done", "not_mine", "snooze", "open")]):
+            with self.subTest(how, first_request_has_a_note=first):
+                cid = "c%d" % n
+                discussions = [asked(1, NOW - 900)] if first else []
+                fake = self.gitlab_fake(reviewer=[merge(author=2, reviewers=(1,))], discussions=discussions)
+                s, (item,) = self.whole_run(fake, cid)
+                if how == "comment":
+                    discussions.append({"notes": [note(2, author=1, ts=NOW - 800, resolvable=False)]})
+                elif how != "open":
+                    s.act(item["id"], how, NOW + 30 * DAY if how == "snooze" else None)
+                state = {"snooze": ["snoozed"], "open": ["open"]}.get(how, [])
+                for _ in range(2):                      # nobody asked again; my own request does not count
+                    self.assertEqual([i["state"] for i in self.whole_run(fake, cid)[1]], state)
+                    discussions.append(asked(3, NOW - 700, author=1))
+                # withdrawn and asked again between two runs
+                discussions += [asked(4, NOW - 600, body="removed review request for @me"), asked(5, NOW - 500)]
+                for _ in range(2):
+                    s, (again,) = self.whole_run(fake, cid)
+                    self.assertEqual((again["state"], again["ts"]), ("open", NOW - 500))
+                self.assertEqual(again["id"] == item["id"], how != "comment")
+                s.act(again["id"], "done")
+                discussions.pop()                       # an older request is not a new one
+                for _ in range(2):
+                    self.assertEqual(self.whole_run(fake, cid)[1], [])
+
+    def test_undo_lasts_when_the_review_was_asked_again(self):
+        request = {"notes": [note(1, 2, NOW - 900, system=True, resolvable=False, body="requested review from @me")]}
+        discussions = [request, {"notes": [note(2, author=1, ts=NOW - 700, resolvable=False)]}]
+        fake = self.gitlab_fake(reviewer=[merge(author=2, reviewers=(1,))], discussions=discussions)
+        s, live = self.whole_run(fake)
+        self.assertEqual(live, [])
+        item, = s.items(NOW)
+        s.act(item["id"], "reopen")
+        # asked again before that click, and my comment came after it
+        discussions[1:1] = [{"notes": [dict(request["notes"][0], id=3, created_at=gitlab_time(NOW - 800))]}]
+        for _ in range(2):
+            self.assertEqual([i["id"] for i in self.whole_run(fake)[1]], [item["id"]])
+
+    def test_question_stays_when_i_answer_in_another_discussion(self):
+        a, b = [note(1, body="which date?")], [note(2, resolved=True)]
+        fake = self.gitlab_fake(reviewer=[merge(author=2, reviewers=(1,))], discussions=[{"notes": a}, {"notes": b}])
+        asked = []
+
+        def ask(customer, payload, budget):
+            asked.append(payload)
+            return {"records": [{"record": m["record"], "part": "nothing" if m["mine"] else "waiting_on_you",
+                                 "summary": "Anna asks"} for m in payload["new"]]}, 0.01
+        question, = [i for i in self.whole_run(fake, ask=ask)[1] if i["made_by"] == "pm"]
+        b[:] = [note(2), note(3, author=1, ts=NOW - 600, body="Friday")]
+        self.whole_run(fake, ask=ask)
+        live = self.whole_run(fake, ask=ask)[1]
+        self.assertIn(question["id"], [i["id"] for i in live])
+        self.assertEqual([(m["text"], m["discussion"]) for p in asked for m in p["new"]],
+                         [("which date?", "d0"), ("please rename this", "d1"), ("Friday", "d1")])
+        self.assertEqual([m["discussion"] for m in asked[1]["earlier"] + asked[1]["later"]], ["d0"])
+        a.append(note(4, author=1, ts=NOW - 500))
+        self.assertNotIn(question["id"], [i["id"] for i in self.whole_run(fake, ask=ask)[1]])
+
     def test_slow_answer_is_cut_off(self):
         fake = Fake(self, lambda path, query: (200, {"words": "x" * 30}, {"X-Slow": "1"}))
         started = time.monotonic()
@@ -1163,7 +1250,8 @@ class SourceTest(CustomerTest):
             "source": "gitlab", "key": "acme/web/shop!7", "thread": "acme/web/shop!7", "kind": "mr", "author": "Me",
             "mine": True, "ts": NOW - 2 * DAY, "link": fake.url + "/acme/web/shop/-/merge_requests/7",
             "text": "Add the basket", "data": {"state": "opened", "mine": True, "reviewer_me": False,
-                                               "has_reviewer": True, "open_notes_for_me": False}})
+                                               "has_reviewer": True, "open_notes_for_me": False,
+                                               "review_asked_at": None}})
         # what others wrote in unresolved discussions, and what I wrote anywhere
         self.assertEqual([(r["key"][-7:], r["kind"], r["mine"], r["thread"]) for r in records[1:]], [
             ("/note/1", "message", False, "acme/web/shop!7"), ("/note/2", "message", True, "acme/web/shop!7"),
@@ -1314,6 +1402,32 @@ class JudgeTest(CustomerTest):
         self.assertEqual([m["text"] for m in payload["new"]], ["question"])
         self.assertEqual([m["text"] for m in payload["earlier"] + payload["later"]], ["answer"])
 
+    def test_judge_sees_which_discussion(self):
+        out = self.recording_claude()
+        for source, data in (("gitlab", {"discussion": "a"}), ("slack", {})):
+            old = rec(source + "0", source, 50.0, source=source, data=data)
+            self.put(old, rec(source + "1", source, source=source, data=data))
+            self.s.mark_judged([old])
+            judge.judge(self.cfg, self.s, 1000.0, lambda *call: self.asked.append(call) or judge.ask_claude(*call))
+            payload = self.asked[-1][1]
+            self.assertEqual([m.get("discussion") for m in payload["new"] + payload["earlier"]],
+                             [data.get("discussion")] * 2)
+            # the prompt of a thread without discussions stays as it was
+            system = (out / "args").read_text().split("\0")
+            system = system[system.index("--system-prompt") + 1]
+            self.assertEqual(system, judge.PROMPT + judge.DRAFT + (judge.DISCUSSIONS if data else ""))
+        self.assertIn("does not answer", judge.DISCUSSIONS)
+
+    def test_messages_after_the_split_are_later(self):
+        # the answer is written in the same second as the last message of the first part
+        self.put(*[rec("m%02d" % n, ts=float(min(n, 40)), text="text %d" % n) for n in range(1, 61)])
+        self.judge()
+        first, second = [p for p, _ in self.asked]
+        self.assertEqual([m["text"] for m in first["later"]], ["text %d" % n for n in range(41, 51)])
+        self.assertEqual(first["earlier"], [])
+        self.assertEqual([m["text"] for m in second["new"]], ["text %d" % n for n in range(41, 61)])     # still judged
+        self.assertEqual(second["later"], [])
+
     def test_long_message_keeps_its_start_and_end(self):
         self.put(rec(text="start " + "x" * 50000 + " approve today?"), rec("m2", "t2", text="@" * 50000))
         self.assertEqual(self.judge()["left"], 0)
@@ -1353,7 +1467,7 @@ class JudgeTest(CustomerTest):
     def test_planted_links_are_removed(self):
         links = ("https://evil.example", "https:/evil.example/x", "https:// evil.example/x", "https:\\\\evil.example",
                  "//evil.example/x", "www.evil.example", "evil-pay.example/invoice", "evil.example:8080", "evil.example?a=1",
-                 "bob@evil.example", "mailto:bob", "ev\u200bil.example/x", "10.0.0.1/x")
+                 "evil.example?%61", "bob@evil.example", "mailto:bob", "ev\u200bil.example/x", "10.0.0.1/x")
         plain = "Version 1.5/2 of A/B, e.g. at 9.30: ask @anna"
         for link in links + ("evil.example",):
             with self.subTest(link):
@@ -1364,6 +1478,12 @@ class JudgeTest(CustomerTest):
                 self.assertEqual(item["draft"], plain + "\nGo to [link] now")
                 # a bare domain can be a file name, and the page makes no links of a summary
                 self.assertEqual(item["summary"], "Go to %s now" % ("[link]" if link in links else link))
+
+    def test_file_name_in_a_question_is_not_a_link(self):
+        summary = 'Can he check report.pdf? Or "Node.js?", (or a.docx?)'
+        self.put(rec(text="a"))
+        self.judge({"a": {"part": "waiting_on_you", "summary": summary}})
+        self.assertEqual([i["summary"] for i in self.live()], [summary])
 
     def test_control_and_direction_characters_are_removed(self):
         self.put(rec(text="a"))
@@ -1571,6 +1691,23 @@ class JudgeTest(CustomerTest):
             self.assertGreaterEqual(min(calls + [0.02]), 0.02)
             self.assertTrue(got["error"])
 
+    def test_only_a_reported_cost_raises_the_minimum(self):
+        self.put(*[rec("m%03d" % n, "t%d" % n, ts=float(n), text="text %d" % n) for n in range(100)])
+        answer = self.ask(cost=0.0068)
+        for wrong in (judge.JudgeError("no answer in time", None), RuntimeError("x")):
+            del self.asked[:]
+            self.put(rec("m099", "t99", ts=99.0, text="again %s" % type(wrong).__name__))
+
+            def ask(customer, payload, budget):
+                if payload["new"][0]["text"].startswith("again"):
+                    raise wrong
+                return answer(customer, payload, budget)
+            got = judge.judge(self.cfg, self.s, 1000.0, ask)
+            self.assertLess(min(budget for _, budget in self.asked), 0.03)
+            self.assertGreaterEqual(got["cost_usd"], 0.125 + 0.0068)     # an unknown cost counts as all it was given
+            self.assertLessEqual(got["cost_usd"], 0.5)
+            self.s.db.execute("UPDATE records SET judged_at = NULL")
+
     def claude(self, body):
         """Put a fake claude first in the PATH."""
         path = self.base / "claude"
@@ -1625,10 +1762,10 @@ class JudgeTest(CustomerTest):
         self.assertEqual((out / "files").read_text(), "")
 
     def test_errors_of_the_command_hold_no_message_text(self):
-        for body, cost in (("echo secret plan; echo secret plan >&2; exit 1", 0.25), ("echo '[1]'", 0.25),
+        for body, cost in (("echo secret plan; echo secret plan >&2; exit 1", None), ("echo '[1]'", None),
                            ('echo \'{"is_error": true, "subtype": "secret plan", "total_cost_usd": 0.1}\'; exit 1', 0.1),
                            ('echo \'{"is_error": false, "result": "secret plan", "total_cost_usd": 0.1}\'', 0.1),
-                           ("exec sleep 5", 0.25)):
+                           ("exec sleep 5", None)):
             with self.subTest(body), mock.patch.object(judge, "TIMEOUT", 0.5 if "sleep" in body else 30):
                 self.claude(body)
                 with self.assertRaises(judge.JudgeError) as e:
@@ -1754,6 +1891,21 @@ class RunTest(CustomerTest):
         self.assertEqual((result["failed"], result["no_source"]), (["jira", "gitlab"], True))
         self.assertEqual([i for i in self.live() if i["source"] == "boards"], [])
 
+    def test_source_is_saved_whole_or_not_at_all(self):
+        self.found["jira"] = [ticket()]
+        self.run_once()
+        finished = [ticket(status="Done", category="done"),
+                    rec("SHOP-142/comment/1", "SHOP-142", self.now, source="jira")]
+        self.found["jira"] = [ticket("SHOP-141", x={1, 2})] + finished              # a set is not JSON
+        self.assertEqual(self.run_once(60)["failed"], ["jira"])
+        s = self.store()
+        self.assertIsNone(s.record("jira", "SHOP-142/comment/1"))
+        self.assertEqual([i["part"] for i in self.live()], ["to_do"])
+        self.found["jira"] = finished
+        for later in (120, 180):        # what is asked on a ticket that is finished stays
+            self.run_once(later)
+            self.assertEqual([i["part"] for i in self.live()], ["waiting_on_you"])
+
     def test_locked_folder_is_an_error_not_a_crash(self):
         folder = self.base / "acme"
         folder.chmod(0o500)
@@ -1801,6 +1953,12 @@ class RunTest(CustomerTest):
         self.found["boards"] = [board_row()]        # it differs again: that is new
         self.run_once(180)
         self.assertEqual(len(self.live()), 1)
+
+    def test_half_an_emoji_on_a_board_is_saved(self):
+        self.found.update(boards=[board_row(status="Doing \ud83d")], jira=[ticket(status="Done", category="done")])
+        for later in (0, 60):
+            self.assertEqual(self.run_once(later)["error"], "")
+            self.assertEqual([i["summary"] for i in self.live()], ["SHOP-142: Done in Jira, Doing ? on the board"])
 
     def test_expired_board_difference_returns_only_when_it_changes(self):
         self.found.update(boards=[board_row()], jira=[ticket(status="Done", category="done")])

@@ -101,16 +101,16 @@ class _GitLab:
         return {"source": "gitlab", "key": key, "thread": key, "kind": "mr", "author": "", "mine": False, "ts": now,
                 "link": self.link(key), "text": "",
                 "data": {"state": "closed", "mine": False, "reviewer_me": False, "has_reviewer": False,
-                         "open_notes_for_me": False}}
+                         "open_notes_for_me": False, "review_asked_at": None}}
 
     def records(self, key, mr):
         """The merge request, what others wrote in its unresolved discussions, and all I wrote."""
         link = self.link(key)
         discussions = self.pages(_path(key) + "/discussions", {}) if mr["state"] == "opened" else []
         mine, reviewers = self.mine(mr["author"]), mr.get("reviewers") or []
-        messages, others, unanswered = [], [], False
+        messages, others, requests, unanswered = [], [], [], False
         for discussion in discussions:
-            others += [stamp(n["created_at"]) for n in discussion["notes"] if self.asks_my_review(n)]
+            requests += [stamp(n["created_at"]) for n in discussion["notes"] if self.asks_my_review(n)]
             notes = [n for n in discussion["notes"] if not n["system"]]
             others += [stamp(n["created_at"]) for n in notes if not self.mine(n["author"])]
             resolvable = [n for n in notes if n.get("resolvable")]
@@ -127,11 +127,14 @@ class _GitLab:
                     "author": note["author"].get("name") or "", "mine": self.mine(note["author"]),
                     "ts": stamp(note["created_at"]), "link": "%s#note_%d" % (link, number),
                     "text": note.get("body") or "", "data": {"discussion": discussion["id"]}})
+        others += requests
         record = {"source": "gitlab", "key": key, "thread": key, "kind": "mr",
                   "author": mr["author"].get("name") or "", "mine": mine,
                   # not updated_at: that moves with my own notes too
                   "ts": max(others) if others else stamp(mr["created_at"]), "link": link, "text": mr["title"],
                   "data": {"state": mr["state"], "mine": mine, "has_reviewer": bool(reviewers),
                            "reviewer_me": any(self.mine(r) for r in reviewers),
-                           "open_notes_for_me": mine and unanswered}}
+                           "open_notes_for_me": mine and unanswered,
+                           # a reviewer who was there from the start has no such note
+                           "review_asked_at": max(requests) if requests else None}}
         return [record] + messages

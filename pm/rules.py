@@ -46,7 +46,8 @@ def _answered(store, item):
         return all(any(r["data"].get("discussion") == d and r["ts"] > max(about[d][-1]["ts"], reopened)
                        for r in replies) for d in asked)
     # open discussions on my merge request: the tracker says when those are answered, see merge_requests
-    if any(r["kind"] == "mr" and r["data"]["mine"] and r["data"]["open_notes_for_me"] for r in records):
+    if any(r["kind"] == "mr" and r["data"]["mine"] and r["data"]["open_notes_for_me"]
+           and r["data"]["state"] not in FINISHED for r in records):
         return False
     return any(r["ts"] > max(item["ts"], reopened) for r in replies)
 
@@ -69,9 +70,14 @@ def _merge_outcome(data):
     return "to_do", "in_progress", "no reviewer yet"
 
 
+def _asked_again(old, new):
+    """Whether my review was asked after the last time we saw."""
+    return not new["mine"] and (new.get("review_asked_at") or 0) > (old.get("review_asked_at") or 0)
+
+
 def merge_requests(store, records, now) -> None:
-    """An item is offered only when the outcome changes: a rule that closed one does not hold back a
-    new one, so offering it every run would bring it back every run."""
+    """An item is offered only when the outcome changes or my review is asked again: a rule that closed
+    one does not hold back a new one, so offering it every run would bring it back every run."""
     for r in records:
         with store.transaction():
             _merge_request(store, r)
@@ -85,12 +91,14 @@ def _merge_request(store, r):
     if r["data"]["state"] in FINISHED:
         if not old or old["data"]["state"] not in FINISHED:
             _close(store, [i for i in _live(store) if i["thread"] == r["thread"]])
-    elif before != after:
-        _close(store, _rule_items(store, r["thread"]))
+    elif before != after or after and _asked_again(old["data"], r["data"]):
+        if before != after:
+            _close(store, _rule_items(store, r["thread"]))
         if after:
             part, group, say = after
-            store.add_item(part, clip("%s: %s. %s" % (r["key"], say, r["text"])), r["thread"], [r],
-                           by="rule", group=group)
+            item = store.add_item(part, clip("%s: %s. %s" % (r["key"], say, r["text"])), r["thread"], [r],
+                                  by="rule", group=group)
+            store.update_item(item, "rule", state="open")       # asked again while it was snoozed
 
 
 def to_do_group(ticket: dict, me: str) -> str:

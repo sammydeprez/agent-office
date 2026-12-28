@@ -79,7 +79,9 @@ def _run(customer, store, now, sources, ask, result):
     collected = _collect(customer, store, now, sources, names, result)
     for name in list(collected):
         try:
-            result["new"] += _save(customer, store, now, name, *collected[name])
+            with store.transaction():       # whole or not at all: the rules look at what changed since the last run
+                new = _save(customer, store, now, name, *collected[name])
+            result["new"] += new
         except Exception as e:              # its position stays, so what it returned comes back in the next run
             del collected[name]
             _failed(store, now, name, "%s could not be saved (%s)" % (name, type(e).__name__), result)
@@ -173,7 +175,7 @@ def _board_items(store, now, records, meta):
                   "ts": now, "link": tickets[d["key"]]["link"], "text": text, "data": {"path": d["path"], "differs": True}}
         with store.transaction():
             if store.put(record) != "same":
-                store.add_item("news", rules.clip(text), thread, [record], by="rule")
+                store.add_item("news", rules.clip(record["text"]), thread, [record], by="rule")
     for r in store.records(source="boards"):
         if r["data"]["differs"] and r["thread"] not in still and r["data"]["path"] not in unread:
             with store.transaction():
