@@ -21,6 +21,7 @@ BLOCKS = ("paragraph", "heading", "codeBlock", "tableRow")
 def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tuple:
     with reading("Jira"):
         jira = _Jira(customer)
+        jira.check_login()
         try:
             since = float(position) - OVERLAP
         except ValueError:
@@ -36,12 +37,15 @@ def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tup
         involved = jira.search(INVOLVED % (max(int((now - since) // 60), 0) + 1))
         for issue in involved:
             tickets[issue["key"]] = issue
+        moved = []
         for key in known:
             if KEY.fullmatch(key) and key not in tickets:
                 issue = jira.issue(key)
                 if issue:
-                    tickets[issue["key"]] = issue
-        records = [jira.ticket(issue) for issue in tickets.values()]
+                    tickets.setdefault(issue["key"], issue)
+                    if issue["key"] != key:
+                        moved.append(jira.left_behind(key, issue))
+        records = [jira.ticket(issue) for issue in tickets.values()] + moved
         for key in dict.fromkeys(issue["key"] for issue in involved):
             records += jira.comments(key, since)
         return records, str(now), {}
@@ -64,6 +68,11 @@ class _Jira:
 
     def get(self, path, params):
         return get_json(self.url, path, params, self.headers)[0]
+
+    def check_login(self):
+        """Jira can answer a token that expired as it answers a stranger: no error, and no tickets."""
+        if self.get("/rest/api/3/myself", {}).get("accountId") != self.me:
+            raise SourceError("did not accept the token as the login of me.jira in customer.json")
 
     def search(self, jql):
         found, token, seen = [], None, set()
@@ -108,6 +117,13 @@ class _Jira:
                 "author": creator.get("displayName") or "", "mine": data["creator"] == self.me,
                 "ts": stamp(fields["updated"]), "link": "%s/browse/%s" % (self.url, key),
                 "text": fields.get("summary") or "", "data": data}
+
+    def left_behind(self, key, issue):
+        """A moved ticket under its old key: nobody's, so that the to-do there closes, and the rest
+        when the ticket is finished."""
+        record = self.ticket({**issue, "key": key})
+        record["data"].update(assignee="", creator="")
+        return {**record, "mine": False}
 
     def comments(self, key, since):
         """The comments written or edited since then."""

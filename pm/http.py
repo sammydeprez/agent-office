@@ -4,6 +4,7 @@ No redirect is followed, so a token in a header never reaches another host.
 """
 import http.client
 import json
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,10 +42,25 @@ def _url(base, path, params):
 def get_json(base: str, path: str, params: dict, headers: dict) -> tuple:
     """(data, response headers). The path is fixed in the caller's code, apart from checked ids."""
     url = _url(base, path, params)
+    # The timeout of a socket holds for one read, so a server that trickles could go on for ever. The
+    # request therefore runs beside us, and one deadline holds for all of it, headers and body.
+    answers = []
+    worker = threading.Thread(target=lambda: answers.append(_ask(url, headers)), daemon=True)
+    worker.start()
+    worker.join(TIMEOUT)
+    if not answers:
+        raise SourceError("did not answer in time")
+    if isinstance(answers[0], SourceError):
+        raise answers[0]
+    return answers[0]
+
+
+def _ask(url, headers):
+    """(data, response headers), or the SourceError to raise."""
     handlers = [_NoRedirect()]
     if url.startswith("http:"):
         handlers.append(urllib.request.ProxyHandler({}))        # this computer is never reached by a proxy
-    # An error is raised outside its except block: the original can quote a header, and so the token.
+    # An error is handed back outside its except block: the original can quote a header, and so the token.
     try:
         request = urllib.request.Request(url, headers={"Accept": "application/json", **headers}, method="GET")
         with urllib.request.build_opener(*handlers).open(request, timeout=TIMEOUT) as answer:
@@ -59,6 +75,6 @@ def get_json(base: str, path: str, params: dict, headers: dict) -> tuple:
         failed = SourceError("%s (%d)" % (what, status), status)
     except (OSError, http.client.HTTPException):
         failed = SourceError("could not be reached")
-    except ValueError:
+    except Exception:
         failed = SourceError("sent an answer that cannot be read, or the request could not be made")
-    raise failed
+    return failed

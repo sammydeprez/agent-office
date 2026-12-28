@@ -710,19 +710,28 @@ class Fake:
 
     def __init__(self, test, answer):
         fake, self.answer, self.seen = self, answer, []
+        self.who = {"/rest/api/3/myself": (200, {"accountId": "me-1"}, {}), "/api/v4/user": (200, {"id": 1}, {})}
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 url = urllib.parse.urlsplit(self.path)
                 query = dict(urllib.parse.parse_qsl(url.query))
                 fake.seen.append((url.path, query, dict(self.headers)))
-                status, data, headers = fake.answer(url.path, query)
+                status, data, headers = fake.who.get(url.path) or fake.answer(url.path, query)
                 body = json.dumps(data).encode()
                 self.send_response(status)
                 for name, value in {"Content-Length": str(len(body)), **headers}.items():
                     self.send_header(name, value)
                 self.end_headers()
-                self.wfile.write(body)
+                if "X-Slow" not in headers:
+                    self.wfile.write(body)
+                    return
+                for byte in body:           # never quiet for long, and never done in time
+                    try:
+                        self.wfile.write(bytes([byte]))
+                    except OSError:
+                        return
+                    time.sleep(0.1)
 
             def log_message(self, *args):
                 pass
@@ -814,6 +823,8 @@ class SourceTest(CustomerTest):
                 return 200, list(discussions), {"X-Next-Page": ""}
             iid = int(path.rsplit("/", 1)[1])
             if iid in (single or {}):
+                if single[iid] == "moved":
+                    return 301, {}, {"Location": "/api/v4/projects/2/merge_requests/%d" % iid}
                 return 200, single[iid], {}
             return 404, {"message": "404 Not found"}, {}
         return Fake(self, answer)
@@ -844,6 +855,91 @@ class SourceTest(CustomerTest):
                 self.assertNotIn(TOKEN, traceback.format_exc())
             else:
                 self.fail("no error")
+
+    def test_a_login_that_is_not_mine_fails_the_source(self):
+        for source, make, path, answers in (
+                (jira, self.jira_customer, "/rest/api/3/myself", ((200, {"accountId": "anna-1"}), (200, {}), (401, {}))),
+                (gitlab, self.gitlab_customer, "/api/v4/user", ((200, {"id": 2}), (200, {}), (401, {})))):
+            # what an anonymous visitor gets: no error, and nothing there
+            fake = Fake(self, lambda path, query: (200, {"issues": [], "isLast": True} if "jql" in query else [],
+                                                   {"X-Next-Page": ""}))
+            for status, data in answers:
+                fake.who[path] = (status, data, {})
+                del fake.seen[:]
+                with self.assertRaisesRegex(http.SourceError, "login|token"):
+                    source.collect(make(fake), "", NOW)
+                self.assertEqual(fake.paths(), [path])
+
+    def run_rules(self, s, records, seen_before=True):
+        """What a run does with the records, apart from the PM."""
+        for r in records:
+            if r["kind"] == "message":
+                s.put(r)
+        rules.tickets(s, [r for r in records if r["kind"] == "ticket"], seen_before, NOW, "me-1")
+        rules.merge_requests(s, [r for r in records if r["kind"] == "mr"], NOW)
+        rules.own_replies(s, NOW)
+
+    def live(self, s):
+        return s.items(math.inf)
+
+    def known(self, s):
+        return tuple(i["thread"] for i in self.live(s))
+
+    def test_moved_ticket_and_merge_request_close_their_items(self):
+        s = self.open()
+        fake = self.jira_fake(mine=[issue("SHOP-1")])
+        self.run_rules(s, jira.collect(self.jira_customer(fake), "", NOW)[0], seen_before=False)
+        self.assertEqual([(i["part"], i["thread"]) for i in self.live(s)], [("to_do", "SHOP-1")])
+        fake = self.jira_fake(mine=[issue("WEB-5")], single={"SHOP-1": issue("WEB-5")})
+        records = jira.collect(self.jira_customer(fake), str(NOW), NOW, self.known(s))[0]
+        old = {r["key"]: r for r in records}["SHOP-1"]
+        self.assertEqual((old["data"]["assignee"], old["data"]["creator"], old["data"]["status"], old["mine"]),
+                         ("", "", "To Do", False))
+        self.run_rules(s, records)
+        self.assertEqual({i["thread"] for i in self.live(s) }, {"WEB-5"})
+
+        s = self.open("globex")
+        fake = self.gitlab_fake(author=[merge(7)])
+        self.run_rules(s, gitlab.collect(self.gitlab_customer(fake), "", NOW)[0])
+        self.assertEqual([i["thread"] for i in self.live(s)], ["acme/web/shop!7"])
+        renamed = dict(merge(7), references={"full": "acme/web/store!7"})
+        fake = self.gitlab_fake(author=[renamed], single={7: "moved"})
+        self.run_rules(s, gitlab.collect(self.gitlab_customer(fake), "", NOW, self.known(s))[0])
+        self.assertEqual({i["thread"] for i in self.live(s) }, {"acme/web/store!7"})
+        self.assertNotIn("/api/v4/projects/2/merge_requests/7", fake.paths())          # not followed
+        fake = Fake(self, lambda path, query: (301, {}, {"Location": "/elsewhere"}))
+        with self.assertRaisesRegex(http.SourceError, "redirect"):                     # on any other call
+            gitlab.collect(self.gitlab_customer(fake), "", NOW)
+
+    def test_reply_and_resolve_closes_the_item(self):
+        # asked to review: I comment and the author resolves it before the next run
+        s, discussions = self.open(), []
+        fake = self.gitlab_fake(reviewer=[merge(author=2, reviewers=(1,))], discussions=discussions)
+        self.run_rules(s, gitlab.collect(self.gitlab_customer(fake), "", NOW)[0])
+        self.assertEqual([i["part"] for i in self.live(s)], ["waiting_on_you"])
+        discussions.append({"notes": [note(1, author=1, ts=NOW - 60, resolved=True)]})
+        self.run_rules(s, gitlab.collect(self.gitlab_customer(fake), "", NOW, self.known(s))[0])
+        self.assertEqual(self.live(s), [])
+
+        # a question on my merge request: the rules and the PM each made an item
+        s, discussions = self.open("globex"), [{"notes": [note(1)]}]
+        fake = self.gitlab_fake(author=[merge()], discussions=discussions)
+        records = gitlab.collect(self.gitlab_customer(fake), "", NOW)[0]
+        self.run_rules(s, records)
+        s.add_item("waiting_on_you", "Anna asks to rename", records[1]["thread"], [records[1]], by="pm")
+        s.mark_judged(records[1:])
+        self.assertEqual([i["part"] for i in self.live(s)], ["waiting_on_you", "waiting_on_you"])
+        discussions[0]["notes"] = [note(1, resolved=True), note(2, author=1, ts=NOW - 60, resolved=True)]
+        self.run_rules(s, gitlab.collect(self.gitlab_customer(fake), "", NOW, self.known(s))[0])
+        self.assertEqual([i["part"] for i in self.live(s)], ["waiting_on_them"])
+
+    def test_slow_answer_is_cut_off(self):
+        fake = Fake(self, lambda path, query: (200, {"words": "x" * 30}, {"X-Slow": "1"}))
+        started = time.monotonic()
+        with mock.patch.object(http, "TIMEOUT", 0.5):
+            with self.assertRaisesRegex(http.SourceError, "in time"):
+                http.get_json(fake.url, "/x", {}, {})
+        self.assertLess(time.monotonic() - started, 2)
 
     def test_jira_follows_every_page(self):
         broken = []
@@ -960,9 +1056,10 @@ class SourceTest(CustomerTest):
             "mine": True, "ts": NOW - 2 * DAY, "link": fake.url + "/acme/web/shop/-/merge_requests/7",
             "text": "Add the basket", "data": {"state": "opened", "mine": True, "reviewer_me": False,
                                                "has_reviewer": True, "open_notes_for_me": False}})
-        # only what people wrote in unresolved discussions
+        # what others wrote in unresolved discussions, and what I wrote anywhere
         self.assertEqual([(r["key"][-7:], r["kind"], r["mine"], r["thread"]) for r in records[1:]], [
-            ("/note/1", "message", False, "acme/web/shop!7"), ("/note/2", "message", True, "acme/web/shop!7")])
+            ("/note/1", "message", False, "acme/web/shop!7"), ("/note/2", "message", True, "acme/web/shop!7"),
+            ("/note/5", "message", True, "acme/web/shop!7")])
         self.assertEqual((records[1]["text"], records[1]["ts"], records[1]["link"]), (
             "please rename this", NOW - 3 * DAY, records[0]["link"] + "#note_1"))
         discussions[0]["notes"].pop()           # now the last word there is not mine
