@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from pm import config, rules, store  # noqa: E402
+from pm import config, judge, rules, store  # noqa: E402
 
 DAY = 86400
 
@@ -688,6 +688,235 @@ class RulesTest(CustomerTest):
         self.assertEqual(found, [
             {"key": "SHOP-1", "jira": "Done", "board": "In Progress", "path": "/w/acme/board.md"},
             {"key": "SHOP-2", "jira": "To Do", "board": "Done (Jira, read 2026-11-28)", "path": "/w/acme/board.md"}])
+
+
+class JudgeTest(CustomerTest):
+    def setUp(self):
+        super().setUp()
+        self.s = self.open()
+        self.cfg = dict(config.load("acme", self.base), level="draft", me={"slack": "U1"})
+        self.asked = []
+
+    def put(self, *records):
+        for r in records:
+            self.s.put(r)
+
+    def ask(self, answers=None, cost=0.01, before=None):
+        """A fake call. answers: message text -> what the PM says about it, None to leave it out.
+        A message that is not in there gets "nothing"."""
+        def ask(customer, payload, budget):
+            self.asked.append((payload, budget))
+            if before:
+                before()
+            found = []
+            for thread in payload["threads"]:
+                for m in thread["new"]:
+                    said = (answers or {}).get(m["text"], {"part": "nothing"})
+                    if said is not None:
+                        found.append({"record": m["record"], **said})
+            return {"records": found}, cost
+        return ask
+
+    def judge(self, answers=None, **more):
+        return judge.judge(self.cfg, self.s, 1000.0, self.ask(answers, **more))
+
+    def live(self):
+        return [i for i in self.s.items(math.inf) if i["state"] != "closed"]
+
+    def test_nothing_new_means_no_call(self):
+        self.put(ticket())
+        self.assertEqual(self.judge(), {"judged": 0, "left": 0, "cost_usd": 0.0, "error": ""})
+        self.assertEqual(self.asked, [])
+
+    def test_new_message_becomes_an_item_and_a_later_one_updates_it(self):
+        self.put(rec(text="old"), rec("m2", ts=200.0, text="release?"), rec("x", "t9", text="hello"))
+        self.s.mark_judged([rec(text="old")])
+        said = {"part": "waiting_on_you", "summary": "Anna asks  for the date " + "x" * 200, "draft": "Hi Anna,\n[date]"}
+        self.assertEqual(self.judge({"release?": said}), {"judged": 2, "left": 0, "cost_usd": 0.01, "error": ""})
+        payload, budget = self.asked[0]
+        thread = [t for t in payload["threads"] if t["new"][0]["text"] == "release?"][0]
+        self.assertEqual(([m["text"] for m in thread["earlier"]], payload["me"], budget), (["old"], {"slack": "U1"}, 0.5))
+        item, = self.live()
+        self.assertEqual((item["part"], len(item["summary"]), item["draft"], item["made_by"], item["link"]),
+                         ("waiting_on_you", 120, "Hi Anna,\n[date]", "pm", "https://chat.example/m2"))
+        self.put(rec("m3", ts=300.0, mine=True, text="Friday ok?"))
+        self.judge({"Friday ok?": {"part": "waiting_on_them", "summary": "Anna confirms Friday", "item": item["id"]}})
+        self.assertEqual([i["id"] for i in self.asked[1][0]["threads"][0]["items"]], [item["id"]])
+        after, = self.live()
+        self.assertEqual((after["id"], after["part"], after["summary"], after["draft"], after["ts"]),
+                         (item["id"], "waiting_on_them", "Anna confirms Friday", "", 300.0))
+
+    def test_earlier_messages_are_at_most_10(self):
+        old = [rec("o%d" % n, ts=float(n), text="old %d" % n) for n in range(15)]
+        self.put(*old, rec(text="new"), rec("later", ts=900.0, text="later"))
+        self.s.mark_judged(old + [rec("later", ts=900.0, text="later")])
+        self.judge()
+        self.assertEqual([m["text"] for m in self.asked[0][0]["threads"][0]["earlier"]],
+                         ["old %d" % n for n in range(5, 15)])
+
+    def test_rule_made_items_are_not_offered_to_the_pm(self):
+        rules.tickets(self.s, [ticket()], False, 1000.0, "me-1")
+        todo, = self.live()
+        self.put(rec("c1", "SHOP-142", source="jira", text="export?"))
+        self.judge({"export?": {"part": "to_do", "summary": "Promised the export", "item": todo["id"]}})
+        self.assertEqual(self.asked[0][0]["threads"][0]["items"],
+                         [{"part": "to_do", "summary": "SHOP-142: Fix the basket"}])
+        self.assertEqual([(i["made_by"], i["summary"]) for i in self.live()],
+                         [("rule", "SHOP-142: Fix the basket"), ("pm", "Promised the export")])
+
+    def test_unknown_record_is_ignored(self):
+        self.put(rec())
+
+        def ask(customer, payload, budget):
+            return {"records": [{"record": r, "part": "to_do", "summary": "Pay"} for r in ("r99", "m1", None, ["r1"])]
+                    + ["r1"]}, 0.01
+        got = judge.judge(self.cfg, self.s, 1000.0, ask)
+        self.assertEqual((got["judged"], got["left"], self.live()), (0, 1, []))
+
+    def test_link_comes_from_the_record(self):
+        self.put(rec(text="a"))
+        self.judge({"a": {"part": "waiting_on_you", "summary": "Sign in at (https://evil.example/x) or www.evil.example now",
+                          "draft": "See https://evil.example\nBen", "link": "https://evil.example"}})
+        item, = self.live()
+        self.assertEqual((item["summary"], item["draft"], item["link"]),
+                         ("Sign in at or now", "See [link]\nBen", "https://chat.example/m1"))
+
+    def test_the_judge_cannot_close_or_touch_other_threads(self):
+        self.put(rec("o1", "t2"), rec("o2", "t1"))
+        self.s.mark_judged([rec("o1", "t2"), rec("o2", "t1")])
+        other = self.s.add_item("to_do", "Send Ben the contract", "t2", [rec("o1", "t2")])
+        same = self.s.add_item("to_do", "Send Anna the contract", "t1", [rec("o2", "t1")])
+        self.put(rec(text="a"), rec("m2", ts=200.0, text="b"), rec("m3", ts=300.0, text="c"))
+        self.judge({"a": {"part": "news", "summary": "A", "item": other, "state": "done"},
+                    # news goes away by itself, so moving a promise there would close it
+                    "b": {"part": "news", "summary": "B", "item": same},
+                    "c": {"part": "nothing", "summary": "", "item": same, "state": "closed"}})
+        self.assertEqual([(i["summary"], i["part"], i["state"]) for i in self.live()],
+                         [("Send Ben the contract", "to_do", "open"), ("Send Anna the contract", "to_do", "open"),
+                          ("A", "news", "open"), ("B", "news", "open")])
+
+    def test_new_message_is_not_hidden_in_a_snoozed_item(self):
+        self.put(rec(text="a"))
+        self.judge({"a": {"part": "waiting_on_you", "summary": "A"}})
+        first, = self.live()
+        self.put(rec("m2", ts=200.0, text="b"))
+        # he snoozes it while the call runs
+        self.judge({"b": {"part": "waiting_on_you", "summary": "B", "item": first["id"]}},
+                   before=lambda: self.s.act(first["id"], "snooze", 5000.0))
+        self.assertEqual([i["summary"] for i in self.s.items(1000.0)], ["B"])
+
+    def test_read_level_stores_no_draft(self):
+        self.cfg["level"] = "read"
+        self.put(rec(text="a"))
+        self.judge({"a": {"part": "waiting_on_you", "summary": "A", "draft": "Hi"}})
+        self.assertEqual([i["draft"] for i in self.live()], [""])
+
+    def test_failed_call_keeps_messages_unjudged(self):
+        self.put(rec("m0", ts=50.0, text="z"))
+        self.judge({"z": {"part": "to_do", "summary": "Z"}})
+        self.put(rec(text="secret plan"))
+        before = self.live(), self.s.unjudged()
+
+        def ask(customer, payload, budget):
+            raise RuntimeError("secret plan")
+        for call in (ask, lambda *a: ("secret plan", 0.02), lambda *a: ({"records": None}, 0.02)):
+            got = judge.judge(self.cfg, self.s, 1000.0, call)
+            self.assertTrue(got["error"])
+            self.assertNotIn("secret plan", got["error"])
+            self.assertEqual((got["judged"], got["left"]), (0, 1))
+            self.assertEqual((self.live(), self.s.unjudged()), before)
+
+    def test_record_missing_from_the_answer_stays_unjudged(self):
+        records = [rec("m%d" % n, "t%d" % n, text="text %d" % n) for n in range(5)]
+        self.put(*records)
+        got = self.judge({"text 0": None, "text 1": {"part": "urgent", "summary": "X"},
+                          "text 2": {"part": "to_do", "summary": " "}, "text 3": {"part": "to_do", "summary": 7},
+                          "text 4": {"part": "to_do", "summary": "Fine"}})
+        self.assertEqual((got["judged"], got["left"]), (1, 4))
+        self.assertEqual(self.s.unjudged(), records[:4])
+        self.assertEqual([i["summary"] for i in self.live()], ["Fine"])
+
+    def test_message_edited_during_the_call_is_judged_again(self):
+        self.put(rec(text="a"))
+        edited = rec(text="b")
+        got = self.judge({"a": {"part": "to_do", "summary": "A"}}, before=lambda: self.s.put(edited))
+        self.assertEqual((got["judged"], got["left"], self.live(), self.s.unjudged()), (0, 1, [], [edited]))
+
+    def test_large_first_run_is_split(self):
+        self.put(*[rec("%d-%d" % (t, n), "t%d" % t, ts=100.0 * n + t, text="%d %d " % (t, n) + '"' * 5000)
+                   for t in range(8) for n in range(2)])
+        got = self.judge(cost=0.2)
+        self.assertEqual((len(self.asked), got["error"], got["cost_usd"]), (2, "", 0.4))
+        self.assertGreater(got["left"], 0)
+        self.assertEqual(got["judged"] + got["left"], 16)
+        self.judge()
+        self.assertEqual(self.s.unjudged(), [])
+        for payload, _ in self.asked:
+            self.assertLessEqual(len(judge.dump(payload)), 60000)
+            self.assertEqual({len(t["new"]) for t in payload["threads"]}, {2})
+
+    def test_thread_or_message_that_is_too_large_is_still_judged(self):
+        self.put(*[rec("m%d" % n, ts=float(n), text="%d " % n + "x" * 9000) for n in range(12)],
+                 rec("big", "t2", text="\x01\n" * 200000))
+        self.assertEqual(self.judge()["left"], 0)
+        self.assertGreater(len(self.asked), 1)
+        for payload, _ in self.asked:
+            self.assertLessEqual(len(judge.dump(payload)), 60000)
+
+    def test_one_failing_batch_does_not_hold_back_the_others(self):
+        self.put(*[rec("m%d" % n, "t%d" % n, text="%d " % n + "x" * 19000) for n in range(6)])
+        good, calls = self.ask(), []
+
+        def ask(customer, payload, budget):
+            calls.append(budget)
+            if len(calls) == 1:
+                raise judge.JudgeError("no answer", 0.1)
+            return good(customer, payload, budget)
+        got = judge.judge(self.cfg, self.s, 1000.0, ask)
+        self.assertEqual((got["error"], got["cost_usd"], calls[:2]), ("no answer", 0.11, [0.5, 0.4]))
+        self.assertEqual((got["judged"], got["left"]), (3, 3))
+
+    def claude(self, body):
+        """Put a fake claude first in the PATH."""
+        path = self.base / "claude"
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+        patch = mock.patch.dict(os.environ, {"PATH": "%s:%s" % (self.base, os.environ["PATH"])})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_command_has_no_tools(self):
+        out = self.base / "out"
+        out.mkdir()
+        self.claude('for a in "$@"; do printf "%%s\\0" "$a"; done > "%s/args"; ls -A > "%s/files"; cat > "%s/stdin"\n'
+                    'echo \'{"is_error": false, "total_cost_usd": 0.007, "structured_output": {"records": []}}\'' % (out, out, out))
+        payload = {"me": {}, "threads": [{"new": [{"record": "r1", "text": "secret plan é"}]}]}
+        self.assertEqual(judge.ask_claude(self.cfg, payload, 0.25), ({"records": []}, 0.007))
+        args = (out / "args").read_text().split("\0")[:-1]
+        self.assertEqual(args[args.index("--tools") + 1], "")
+        self.assertEqual(args[args.index("--setting-sources") + 1], "")
+        self.assertEqual(float(args[args.index("--max-budget-usd") + 1]), 0.25)
+        self.assertIn("--strict-mcp-config", args)
+        self.assertIn("--no-session-persistence", args)
+        self.assertNotIn("secret plan", " ".join(args))
+        self.assertEqual(json.loads((out / "stdin").read_text(encoding="utf-8")), payload)
+        self.assertEqual((out / "files").read_text(), "")
+
+    def test_errors_of_the_command_hold_no_message_text(self):
+        for body, cost in (("echo secret plan; echo secret plan >&2; exit 1", 0.25), ("echo '[1]'", 0.25),
+                           ('echo \'{"is_error": true, "subtype": "secret plan", "total_cost_usd": 0.1}\'; exit 1', 0.1),
+                           ('echo \'{"is_error": false, "result": "secret plan", "total_cost_usd": 0.1}\'', 0.1),
+                           ("exec sleep 5", 0.25)):
+            with self.subTest(body), mock.patch.object(judge, "TIMEOUT", 0.5 if "sleep" in body else 30):
+                self.claude(body)
+                with self.assertRaises(judge.JudgeError) as e:
+                    judge.ask_claude(self.cfg, {"threads": ["secret plan"]}, 0.25)
+                shown = "".join(traceback.format_exception(type(e.exception), e.exception, None))
+                self.assertNotIn("secret plan", shown)
+                self.assertEqual(e.exception.cost, cost)
+        with mock.patch.dict(os.environ, {"PATH": "/nowhere"}), self.assertRaises(judge.JudgeError) as e:
+            judge.ask_claude(self.cfg, {}, 0.25)
+        self.assertEqual(e.exception.cost, 0.0)
 
 
 if __name__ == "__main__":
