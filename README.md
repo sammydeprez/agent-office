@@ -52,8 +52,8 @@ Four views: in the header on a computer, at the bottom on a phone.
   panel opens its question in the Inbox.
 - **Work**: what passed today, what stands failed or blocked, and the spend; your sessions, where you read a
   session's recent output, send it a message, press Esc in it or end it, each only while that
-  session is still the one the page shows (a session that is stopped on a prompt takes no message:
-  answer it in the Inbox); the tickets of the
+  session is still the one the page shows (a session that is stopped on a prompt takes no message
+  and no Esc here: answer it in the Inbox); the tickets of the
   last 7 days by where they stand (failed or blocked, in progress, briefed, passed, quiet),
   each with its brief and reports and a message about it to a session; **Start a new
   session**, which runs your agent in a repo, with saved tasks as templates; and, folded

@@ -382,11 +382,16 @@ test("after_send_the_focus_is_back_on_send_and_esc_says_what_it_did", async () =
   document.activeElement = document.body;      // a browser drops the focus of a button that goes off
   await page.settle();
   // the server compares what the page showed with the live session
-  assert.deepEqual(page.posted, [["/api/message", { address: "t2", text: "go on", seen: { agent: "claude", cwd: WS, turn: 7, status: "working" } }]]);
+  assert.deepEqual(page.posted, [["/api/message", { address: "t2", text: "go on", seen: { agent: "claude", cwd: WS, turn: 7 } }]]);
   assert.ok(document.activeElement === send, "the focus is not on Send");      // equal() would print the whole page
   later(page);
   await press(page, at, "Interrupt (Esc)");
   assert.match(at.textContent, /Esc pressed\./);
+  // Esc answers a prompt, and only the Inbox knows which one you saw. A session in error still takes a message
+  for (const [status, sends] of [["blocked", 0], ["error", 1]]) {
+    await page.next(d => ({ ...d, terminals: d.terminals.map(t => (t.address === "t2" ? { ...t, status } : t)), targets: d.targets.map(t => (t.address === "t2" ? { ...t, status } : t)) }));
+    assert.deepEqual(["Interrupt (Esc)", "Answer in Inbox", "Send"].map(b => page.buttons(at, b).length), [0, 1, sends], status);
+  }
 });
 
 /* ---------- loading the page again ---------- */
@@ -453,6 +458,29 @@ test("a_reload_asks_first_when_something_typed_would_be_lost", async () => {
 });
 
 test("an_office_that_cannot_be_reached_leaves_the_page", async () => {
+  // it went away while the question was open, or while a click was being saved: the look comes after both
+  const asked = await open("work", { installed: "app" });
+  type(asked.view("work").querySelector(".start").querySelector("textarea"), "a new task");
+  globalThis.confirm = () => (asked.down = true);
+  await reload(asked);
+  assert.equal(asked.reloads, 0);
+  assert.match(toast(), /cannot be reached/);
+  const saving = await open("inbox", { installed: "app" });
+  let done; saving.slow = new Promise(r => { done = r; });
+  const sent = saving.ctx.post("/api/mute", {});
+  await reload(saving);
+  done(); await sent; saving.down = true;
+  await new Promise(r => setTimeout.real(r, 150)); await saving.settle();
+  assert.equal(saving.reloads, 0);
+  assert.match(toast(), /cannot be reached/);
+  // what you type while it looks is asked about, or comes along
+  const busy = await open("work", { installed: "app" }), look = globalThis.fetch;
+  let asks = 0;
+  globalThis.confirm = () => { asks++; return false; };
+  globalThis.fetch = async (...of) => { if (of[0] === "/") type(busy.view("work").querySelector(".start").querySelector("textarea"), "a new task"); return look(...of); };
+  await reload(busy);
+  assert.deepEqual([asks, busy.reloads], [1, 0]);
+
   const page = await open("inbox", { installed: "app" });
   page.down = true;
   await reload(page);

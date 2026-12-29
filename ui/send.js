@@ -39,7 +39,7 @@ export function createSender(post, terminals, now, { keyOf = sessionKey, held: s
       const t = who && terminals().find(x => x.address === body.address);
       if (who && who !== keyOf(t)) return { ok: false, error: "That session has ended. Nothing was sent." };
       moved();
-      const r = await post(path, t ? { ...body, seen: { agent: t.agent, cwd: t.cwd, turn: t.turn, status: t.status } } : body);
+      const r = await post(path, t ? { ...body, seen: { agent: t.agent, cwd: t.cwd, turn: t.turn } } : body);
       moved();
       return r;
     },

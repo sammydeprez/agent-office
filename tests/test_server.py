@@ -261,6 +261,14 @@ class QuestionsTest(unittest.TestCase):
             # its own heading as a line of the command: what stands above that line still counts
             ("Codex, a heading inside the command", codex_prompt("cat <<E", heading, "E"), codex_prompt("rm -r x <<E", heading, "E"), False),
             ("Claude, that heading inside the command", prompt("cat <<E\n   " + heading), prompt("rm -r x <<E\n   " + heading), False),
+            # a line that looks like a choice is one only in the menu: in a command, a reason or below a choice every sign counts
+            ("Codex, a numbered line in the command", codex_prompt("cat <<E", "> 1. Chapter", "E"), codex_prompt("cat <<E", "  1. Chapter", "E"), False),
+            ("Codex, that line stays and its cursor moved", codex_prompt("cat <<E", "> 1. Chapter", "E"),
+             codex_prompt("cat <<E", "> 1. Chapter", "E", cursor=3), True),
+            ("Codex, a numbered line in the reason", codex_prompt("ls", reason="Two:\n  \u203a 2. b"), codex_prompt("ls", reason="Two:\n    2. b"), False),
+            ("Claude, a numbered line in the command", prompt("cat <<E\n > 1. Chapter"), prompt("cat <<E\n   1. Chapter"), False),
+            ("Claude, that line stays and the cursor moved", prompt("cat <<E\n > 1. Chapter"), prompt("cat <<E\n > 1. Chapter", cursor=2), True),
+            ("a numbered line below a choice", ask_user("Which?").replace("Sign in", "> 2. Sign in"), ask_user("Which?").replace("Sign in", "  2. Sign in"), False),
             ("a long command that starts differently", long("cd /tmp"), long("cd /"), False),
             ("no menu, another question", "Overwrite a.txt? (y/N)", "Delete a.txt? (y/N)", False),
         ]
@@ -336,7 +344,8 @@ class QuestionsTest(unittest.TestCase):
         for name, now, why in (
                 ("unchanged", {}, ""), ("looked at in Herdr meanwhile", {"status": "idle"}, ""),
                 ("it works again", {"status": "working"}, GONE), ("a later turn", {"turn": 2}, GONE),
-                ("stopped on a prompt", {"status": "blocked"}, ASKS), ("in error", {"status": "error"}, ASKS),
+                ("stopped on a prompt", {"status": "blocked"}, ASKS), ("in error", {"status": "error"}, ""),
+                ("in error, a later turn", {"status": "error", "turn": 2}, GONE),
                 ("another tool", {"agent": "codex"}, GONE), ("another folder", {"cwd": "/w/other"}, GONE),
                 ("ended", None, GONE), ("Herdr does not answer", "down", UNREAD)):
             with self.subTest(name):
@@ -488,6 +497,7 @@ class TitleTest(unittest.TestCase):
         approval = ("› run the tests?\n\n  Would you like to run this command?\n\n  $ npm test\n\n"
                     "› 1. Yes, proceed (y)\n  2. No (esc)")
         self.assertEqual(self.title(approval, "blocked", tool="codex"), "Would you like to run this command?")
+        self.assertEqual(self.title(codex_prompt("touch /srv/x"), "blocked", tool="codex"), "Would you like to run the following command?")
         # a prompt of his with a blank line or a list in it
         done = "\n\n● Done, two pages now. Let me know if I should cut more."
         paragraphs = "❯ Fix the login page.\n\n  Also, can the tests run faster?"
@@ -846,9 +856,10 @@ class ControlTest(unittest.TestCase):
             ("unchanged", self.SEEN, {}, "", "", ""),
             ("it went on meanwhile", self.SEEN, {"turn": 6, "status": "idle"}, "", "", ""),
             ("it stopped on a prompt", self.SEEN, {"status": "blocked"}, ASKS, ASKS, ""),
-            ("it is in error", self.SEEN, {"status": "error"}, ASKS, ASKS, ""),
-            ("the page showed that it is stopped", stopped, {"status": "blocked"}, ASKS, "", ""),
-            ("stopped again, in a later turn", stopped, {"status": "blocked", "turn": 5}, ASKS, ASKS, ""),
+            ("it is in error", self.SEEN, {"status": "error"}, "", ASKS, ""),
+            ("in error, in another folder", self.SEEN, {"status": "error", "cwd": "/w/portal"}, other, other, other),
+            # one turn can ask more than once, so the same turn is not the same prompt
+            ("the page showed that it is stopped", stopped, {"status": "blocked"}, ASKS, ASKS, ""),
             ("another tool", self.SEEN, {"agent": "codex"}, other, other, other),
             ("another folder", self.SEEN, {"cwd": "/w/portal"}, other, other, other),
             ("the same tool and folder, that starts counting anew", self.SEEN, {"turn": 1}, other, other, other),
@@ -927,6 +938,7 @@ class SendErrorTest(unittest.TestCase):
     def test_blocked_session_is_explained(self):
         out = '{"error":{"hint":"...","kind":"blocked","message":"t5 is blocked (permission)"}}'
         self.assertIn("stopped on a prompt", server.send_error(out, "", 9))
+        self.assertIn("in the Inbox", server.send_error(out, "", 9))
         self.assertEqual(server.send_error("", "boom", 1), "Herdr refused it: boom")
         self.assertEqual(server.send_error('{"error":{"kind":"not_found","message":"no terminal"}}', "", 3), "Herdr refused it: no terminal")
 

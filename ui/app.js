@@ -197,14 +197,21 @@ export function createApp(token, { loadRoom = url => import(url), build = "" } =
   async function reload(byItself) {
     if (reloading) return;
     reloading = true; reloadButton.setAttribute("aria-busy", "true");
-    // an app without a browser around it cannot leave an error page, so first: is the office there?
-    let there = false;
-    try { there = (await fetch("/", { cache: "no-store", signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined })).ok; } catch (e) {}
-    while (!byItself && sending) await new Promise(done => setTimeout(done, 100));
     // a half-typed answer comes along; the rest of what you typed does not
     const lost = () => !views.inbox.keep() || views.work.typed() || views.settings.typed();
-    if (there && (byItself ? !sending && !typing() && views.inbox.keep()
-      : !lost() || confirm("What you typed and did not send or save will be lost. Reload all the same?"))) {
+    let there = true, agreed = false;
+    const ready = () => !sending && (byItself ? !typing() && views.inbox.keep() : !lost() || agreed);
+    // An app without a browser around it cannot leave an error page, so the last thing before loading is: is the
+    // office there? What you typed or pressed during that look starts it over.
+    while (there) {
+      while (!byItself && sending) await new Promise(done => setTimeout(done, 100));
+      if (!ready()) {
+        if (byItself || !confirm("What you typed and did not send or save will be lost. Reload all the same?")) break;
+        agreed = true;
+      }
+      there = false;
+      try { there = (await fetch("/", { cache: "no-store", signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined })).ok; } catch (e) {}
+      if (!there || !ready()) continue;
       const question = current === "inbox" && views.inbox.question();
       if (question) history.replaceState(history.state, "", "#inbox/" + question);
       memory.set("again", "1");

@@ -1113,8 +1113,12 @@ def asked(screen):
 
 
 def without_cursor(lines, menu):
-    """The lines of a menu as if its ❯ stood nowhere."""
-    return [re.sub(r"^(\s*)[❯›>]", r"\1 ", l) if OPTION_RE.match(l) else l for l in lines] if menu else lines
+    """The lines of a menu as if its ❯ stood nowhere. Only the menu's own rows are read so, from its 1 on and
+    with the number right below that 1: "> 1. Chapter" in a command or a reason stays as it is."""
+    rows = [(n, m.group(1), m.start(1)) for n, m in enumerate(map(OPTION_RE.match, lines)) if m] if menu else []
+    first, column = next(((n, at) for n, key, at in reversed(rows) if key == "1"), (0, 0))
+    own = {n for n, _, at in rows if n >= first and at == column}
+    return [re.sub(r"^(\s*)[❯›>]", r"\1 ", l) if n in own else l for n, l in enumerate(lines)]
 
 
 def prompt_mark(screen):
@@ -1153,6 +1157,9 @@ def question_title(item) -> str:
             paragraphs.append([])
         if not apart:
             paragraphs[-1].append(line)
+    top = asked(item.get("screen"))[0][:1]
+    if item["kind"] == "blocked" and top and CODEX_ASKS_RE.match(top[0]):      # not a question in its reason
+        paragraphs = [[top[0].strip()]]
     for paragraph in reversed(paragraphs):
         for sentence in reversed(re.split(r"(?<=[.!?])(?<!e\.g\.)(?<!i\.e\.)\s+", " ".join(paragraph))):
             if re.search(r"\w.*\?[\"')*_`]*$", sentence):
@@ -1200,7 +1207,7 @@ ASKS_NOW = "This agent asks something now. Answer it in the Inbox."
 
 def session_now(address, seen):
     """Looks at a session once more, right before something is typed into it. `seen` is what the page showed
-    of it: {"agent", "cwd", "turn", "status"}. Returns (the terminal as it is now, "") or (None, why nothing
+    of it: {"agent", "cwd", "turn"}. Returns (the terminal as it is now, "") or (None, why nothing
     may be sent)."""
     if not isinstance(seen, dict):
         return None, OLD_PAGE
@@ -1323,7 +1330,7 @@ class Questions:
         if (t.get("agent"), t.get("cwd")) != (item.get("tool"), item.get("cwd")) or \
                 f"{t['address']}:{t.get('turn')}:reply" != item["key"] or t.get("status") == "working":
             return "This question is no longer open."
-        return ASKS_NOW if t.get("status") in ("blocked", "error") else ""
+        return ASKS_NOW if t.get("status") == "blocked" else ""        # one in error can be told to go on
 
     def still_asked(self, item, mark, keys):
         """Looks at the terminal once more, right before keys are typed into it: does it still stop on the
@@ -1433,7 +1440,7 @@ def send_error(out, err, code):
         e = {}
     if e.get("kind") == "blocked":
         return ("Not sent: that session is stopped on a prompt, and the message would be typed into the prompt. "
-                "Answer the prompt first, under Questions for you or in its terminal.")
+                "Answer the prompt first, in the Inbox or in its terminal.")
     return f"Herdr refused it: {e.get('message') or err or out or 'exit ' + str(code)}"
 
 
@@ -1773,7 +1780,7 @@ class State:
         now, why = session_now(address, seen)
         if why:
             return False, why
-        if now.get("status") in ("blocked", "error"):
+        if now.get("status") == "blocked":           # one in error can be told to go on
             return False, ASKS_NOW
         code, out, err = hc("send", address, text)
         return (True, "") if code == 0 else (False, send_error(out, err, code))
@@ -2057,9 +2064,8 @@ class State:
         now, why = session_now(address, seen)
         if why:
             return False, why
-        stopped = lambda t: t.get("status") in ("blocked", "error")
-        # Esc answers a prompt, so it needs one that the page knew of
-        if action == "interrupt" and stopped(now) and not (stopped(seen) and seen.get("turn") == now.get("turn")):
+        # Esc answers a prompt, and nothing here says which one the page showed: the Inbox sends its mark along
+        if action == "interrupt" and now.get("status") in ("blocked", "error"):
             return False, ASKS_NOW
         if action == "interrupt":
             code, out, err = hc("keys", address, "esc")

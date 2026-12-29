@@ -20,7 +20,8 @@
   terminal again and sends nothing when the prompt has changed or cannot be read. Output of another
   command above a Codex prompt, or a moved ❯ when you press a number or Esc, is no change.
 - A reply, a message, Esc and End look at the live session first too, and send nothing when another
-  session has that address by now. A session that is stopped on a prompt or in error takes no message.
+  session has that address by now. A session that is stopped on a prompt takes no message and no Esc
+  in Work: answer it in the Inbox.
 - After an update an open page loads itself again, never over something you typed. A push from before
   the update presses nothing any more: you get a new one, and a tap on it opens that question.
 - A Reload button in the header when the page is installed as an app, on an iPhone for example.

@@ -225,6 +225,7 @@ export function createWork(ctx) {
     const row = s.row, gone = row.gone;
     const target = !gone && d.targets.find(t => t.address === row.address);
     const blocked = !!target && target.status === "blocked";
+    const stopped = blocked || (!!target && target.status === "error");      // Esc could answer a prompt: only the Inbox sends it
     s.dot.className = gone ? "" : row.state === "need" ? "bad" : row.state === "working" ? "go" : "";
     set(s.name, row.label);
     set(s.says, gone ? (all.herdrError ? "not reachable" : "ended") : row.says);
@@ -241,7 +242,7 @@ export function createWork(ctx) {
     set(s.why, why); s.why.hidden = !why;
     const write = !!target && !blocked;
     // an open panel that changes shape moves the buttons below it: hold them for a moment
-    const shape = s.open ? `${write} ${blocked} ${!!gone}` : "";
+    const shape = s.open ? `${write} ${stopped} ${!!gone}` : "";
     if (s.shape && shape && s.shape !== shape) sender.moved();
     s.shape = shape;
     set(s.label.firstChild, gone ? "What you typed for this session" : `Message to ${row.label} (${row.address}). It is typed into this session and sent with Enter.`);
@@ -249,8 +250,9 @@ export function createWork(ctx) {
     s.label.hidden = !(write || (gone && s.area.value));
     s.send.hidden = !write; s.send.disabled = s.sending;
     s.copy.hidden = !(gone && s.area.value);
-    s.answer.hidden = !blocked;
-    s.look.hidden = s.esc.hidden = s.end.hidden = s.mute.hidden = !target;
+    s.answer.hidden = !stopped;
+    s.look.hidden = s.end.hidden = s.mute.hidden = !target;
+    s.esc.hidden = !target || stopped;
     if (target) { set(s.mute, target.muted ? "Unmute pushes" : "Mute pushes"); s.mute.dataset.on = target.muted ? "" : "1"; }
     s.tickets.hidden = gone || !row.repos.length;
     set(s.tickets, filter === row.cwd ? "Show all tickets" : "Show its tickets");
