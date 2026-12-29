@@ -58,8 +58,7 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
   function known(id) {
     if (!lists.has(id)) lists.set(id, { id, data: null, failed: "",       // the last list, and why there is no newer one
       readAt: 0, reading: false, again: false, saving: 0, changes: 0, starting: false,
-      due: false, timer: 0,            // under "All customers": to be read as soon as there is room
-      gone: new Map() });              // what you just clicked away
+      due: false, timer: 0 });         // under "All customers": to be read as soon as there is room
     return lists.get(id);
   }
   const customer = id => all.customers.find(c => c.id === id);
@@ -120,7 +119,6 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
     if (got) {
       l.data = got;
       for (const k of [...said.keys()]) if (k.startsWith(l.id + " ")) said.delete(k);        // a message may have been edited
-      for (const i of PARTS.flatMap(([key]) => listOf(l, key))) l.gone.delete(i.id);       // it is back, for example with a new message
     }
     onChange();
     if (l === shown && l.again) load(l);
@@ -169,16 +167,26 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
     if (from === "closed") l.data.closedForYou = without; else if (from) l.data.parts[from] = without;
     if (to) l.data.parts[to] = [...listOf(l, to).filter(x => x.id !== it.id), it].sort((a, b) => a.id - b.id);
   }
-  /* what: the line in closedByMe(); name: of the button, for the message when saving fails */
-  function act(item, action, { until, what, name } = {}) {
+  // what you clicked away, the newest first: the server keeps it for an hour, and a click shows before the list is read again
+  const mineOf = l => (l.data && l.data.closedByYou) || [];
+  function clicked(l, it, state, until) {
+    if (!l.data) return;
+    l.data.closedByYou = mineOf(l).filter(x => x.id !== it.id);
+    l.data.later = (l.data.later || []).filter(x => x !== it.id);
+    if (!state) return;
+    l.data.closedByYou.unshift({ ...it, state, until: until || null, closedAt: now() / 1000 });
+    if (state === "snoozed") l.data.later.push(it.id);
+  }
+  const lineOf = it => (it.state === "snoozed" ? `Hidden until ${date(new Date(it.until * 1000))}`
+    : it.state === "not_mine" ? "Not mine" : it.source === "jira" ? "Done here, not changed in Jira" : "Done");
+  /* name: of the button, for the message when saving fails */
+  function act(item, action, { until, name } = {}) {
     const l = find(item.customer);
     if (!l) return unknown();
     const button = name || { done: "Done", not_mine: "Not mine", reopen: "Undo", snooze: "Hide" }[action];
-    const line = what || (action === "done" ? (item.source === "jira" ? "Done here, not changed in Jira" : "Done")
-      : action === "snooze" ? `Hidden until ${date(new Date(until * 1000))}` : "Not mine");
     return save(l, "/api/followups/act", { item: item.id, action, ...(until ? { until } : {}) }, `"${button}" was not saved for "${item.summary}"`, () => {
-      if (action === "reopen") { l.gone.delete(item.id); move(l, item, "closed", item.part); }
-      else { move(l, item, item.part, null); l.gone.set(item.id, { it: item, what: line, at: now() }); }
+      if (action === "reopen") { clicked(l, item); move(l, item, "closed", item.part); }
+      else { move(l, item, item.part, null); clicked(l, item, { done: "done", not_mine: "not_mine", snooze: "snoozed" }[action], until); }
     });
   }
   function refresh(id) {
@@ -270,10 +278,8 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
                     checkedAt: l.data ? l.data.checkedAt : null };
     },
     items: (part, id) => own(id).flatMap(l => listOf(l, part).map(it => tagged(l, it))),
-    closedByMe: id => own(id).flatMap(l => {
-      for (const [item, g] of l.gone) if (now() - g.at > UNDO_FOR) l.gone.delete(item);
-      return [...l.gone.values()].map(g => ({ item: tagged(l, g.it), what: g.what, at: g.at / 1000 }));
-    }),
+    closedByMe: id => own(id).flatMap(l => mineOf(l).filter(it => now() - it.closedAt * 1000 <= UNDO_FOR).reverse()
+      .map(it => ({ item: tagged(l, it), what: lineOf(it), at: it.closedAt }))),
     count,
     unchecked: id => (find(id) ? unchecked(find(id)) : id ? ["its settings cannot be used"] : []),
     problems: id => (find(id) ? wrongWith(find(id)) : []),

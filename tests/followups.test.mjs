@@ -23,7 +23,12 @@ function fakeServer(lists) {
   s.post = (path, body) => new Promise(done => {
     const post = { path, body, go: () => {
       const r = s.answer(body), l = s.lists[body.customer];
-      if (r.ok && body.action && body.action !== "reopen") l.parts.waiting_on_you = l.parts.waiting_on_you.filter(i => i.id !== body.item);
+      const states = { done: "done", not_mine: "not_mine", snooze: "snoozed" };
+      if (r.ok && states[body.action]) {
+        const it = l.parts.waiting_on_you.find(i => i.id === body.item);
+        l.parts.waiting_on_you = l.parts.waiting_on_you.filter(i => i !== it);
+        if (it) l.closedByYou = [{ ...it, state: states[body.action], until: body.until || null, closedAt: 5000 }, ...(l.closedByYou || [])];
+      } else if (r.ok && body.action === "reopen") l.closedByYou = (l.closedByYou || []).filter(i => i.id !== body.item);
       done(r);
     } };
     s.posts.push(post);
@@ -76,6 +81,8 @@ test("done_leaves_the_list_and_can_be_undone", async () => {
   assert.deepEqual(page.server.posts.at(-1).body, { customer: "acme", item: 1, action: "reopen" });
   assert.deepEqual(page.waiting(), ["Item 1"]);
   assert.deepEqual(page.undoLines(), ["Done here, not changed in Jira: Item 2"]);
+  const reloaded = await open(page.server.lists);             // or the other device
+  assert.deepEqual(reloaded.undoLines(), ["Done here, not changed in Jira: Item 2"]);
   page.later(3600 * 1000 + 1);
   assert.deepEqual(page.undoLines(), [], "after an hour the line is gone");
 });
@@ -161,6 +168,7 @@ test("an_item_with_a_new_message_leaves_the_undo_list", async () => {
   await page.press("done", 1);
   assert.deepEqual(page.undoLines(), ["Done: Item 1"]);
   page.server.lists.acme.parts.waiting_on_you = [item(1, { summary: "Item 1, again" })];
+  page.server.lists.acme.closedByYou = [];          // open again, so the server no longer names it
   await page.update();
   assert.deepEqual(page.waiting(), ["Item 1, again"]);
   assert.deepEqual(page.undoLines(), []);
