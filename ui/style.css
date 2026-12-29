@@ -62,6 +62,11 @@ nav svg { display: none; width: 22px; height: 22px; fill: none; stroke: currentC
 nav i { font-style: normal; font-size: 13px; color: var(--red); }
 nav i:empty { display: none; }
 .end { margin-left: auto; white-space: nowrap; }
+#reload { flex: none; display: grid; place-items: center; width: 44px; height: 44px; margin-right: -10px; border-radius: 10px; color: var(--mid); }
+#reload svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#reload[aria-busy] svg { animation: turn .9s linear infinite; }
+@keyframes turn { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { #reload[aria-busy] svg { animation: none; opacity: .4; } }
 select { background: var(--up); border: 1px solid var(--line); border-radius: 9px; height: 36px; padding: 0 10px; max-width: 100%; }
 .usage { position: relative; color: var(--mid); }
 .usage summary { list-style: none; cursor: pointer; padding: 6px 0; }
@@ -74,7 +79,8 @@ select { background: var(--up); border: 1px solid var(--line); border-radius: 9p
 /* one sign for what folds open, on every view */
 .problems summary, #warn summary { cursor: pointer; list-style: none; }
 .problems summary::-webkit-details-marker, #warn summary::-webkit-details-marker { display: none; }
-.problems summary::before, #warn summary::before { content: "›"; display: inline-block; margin-right: 8px; color: var(--mid); }
+.problems summary, #warn summary { padding-left: 16px; }        /* a second line starts under the first, not under the sign */
+.problems summary::before, #warn summary::before { content: "›"; display: inline-block; width: 8px; margin: 0 8px 0 -16px; color: var(--mid); }
 .problems[open] summary::before, #warn details[open] summary::before { transform: rotate(90deg); }
 main { flex: 1; min-height: 0; position: relative; }
 main > section { height: 100%; overflow: auto; }

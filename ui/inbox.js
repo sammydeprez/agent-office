@@ -483,5 +483,10 @@ export function createInbox(ctx) {
     openQuestion,
     update(next) { d = next; render(); },
     show() { render(); },
+    // the question you look at; on a phone only when it is open
+    question: () => (selected && selected.key.startsWith("q:") && (!phone.matches || el.classList.contains("open")) ? selected.key.slice(2) : ""),
+    // half an answer to a question that can still be answered, or a search
+    typed: () => !!search.trim() || reading.typed(id => forgets.has(id) || paneShows("q:" + id) || !!ctx.state()?.questions.open.some(q => q.id === id)),
+    keep: () => reading.keepAnswers(),
   };
 }

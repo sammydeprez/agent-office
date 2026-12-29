@@ -38,9 +38,11 @@ function usage(host) {
 }
 
 // loadRoom: the 3D room, loaded when the Office is first opened
-export function createApp(token, { loadRoom = url => import(url) } = {}) {
+// build: the version of the office this page was loaded from
+export function createApp(token, { loadRoom = url => import(url), build = "" } = {}) {
   const $ = id => document.getElementById(id);
-  const send = (path, body) => post(path, body, token);
+  let sending = 0;               // clicks on their way to the server
+  const send = async (path, body) => { sending++; try { return await post(path, body, token); } finally { sending--; } };
   let all = null, choice = prefs.get("customer", ""), visits = 0, current = "", lastUpdate = 0, offline = false, stream = null;
   let lost = [];                 // failed clicks that can no longer be shown where they happened
   let toastTimer = 0;
@@ -71,8 +73,9 @@ export function createApp(token, { loadRoom = url => import(url) } = {}) {
     hold();
     if (view !== current) history.pushState(null, "", "#" + view);
     go(view);
-    if (question && !views.inbox.openQuestion(question)) say("That question is answered or closed already.");
+    if (question) openQuestion(question);
   }
+  function openQuestion(id) { if (!views.inbox.openQuestion(id)) say("That question is answered or closed already."); }
 
   const ctx = {
     post: send, prefs, lists, toast: say, customer, tick, open, hold, sessions, loadRoom,
@@ -115,6 +118,7 @@ export function createApp(token, { loadRoom = url => import(url) } = {}) {
   function drawWarnings() {
     const out = [];
     const since = lastUpdate ? ` Last update ${clock(lastUpdate / 1000)}.` : "";
+    if (outdated) out.push(outdated);
     if (offline) out.push("Server not reachable." + since);
     else if (lastUpdate && Date.now() - lastUpdate > STALE) out.push("No updates arrive." + since);
     if (all) {
@@ -159,7 +163,16 @@ export function createApp(token, { loadRoom = url => import(url) } = {}) {
     if (location.hash !== "#" + current) history.replaceState(history.state, "", "#" + current);
     title(); draw(); views[current].show();
   }
-  addEventListener("hashchange", () => go(location.hash.slice(1)));
+  // "#inbox/<id>", from a push, opens that question; before the first state it has to wait
+  let wanted = "";
+  function goTo(address, otherwise = "") {
+    const [view, question] = address.split("/");
+    go(viewOf(view) || otherwise);
+    wanted = current === "inbox" && question || "";
+    if (all) openWanted();
+  }
+  function openWanted() { const id = wanted; wanted = ""; if (id && current === "inbox") openQuestion(id); }
+  addEventListener("hashchange", () => goTo(location.hash.slice(1)));
   addEventListener("resize", title);
 
   /* ---------- light and dark ---------- */
@@ -168,12 +181,61 @@ export function createApp(token, { loadRoom = url => import(url) } = {}) {
     if (!document.documentElement.dataset.look) document.querySelector('meta[name="theme-color"]').content = light.matches ? "#f7f7f7" : "#17171a";
   });
 
+  /* ---------- loading the page again: the button of the installed app, and by itself after an update ---------- */
+  const memory = { get: k => { try { return sessionStorage.getItem("office." + k); } catch (e) { return null; } },
+                   set: (k, v) => { try { sessionStorage.setItem("office." + k, v); } catch (e) {} } };
+  const reloadButton = $("reload");
+  let reloading = false, outdated = "";
+  let again = memory.get("again") === "1";     // this page was loaded by reload(): a tap may still be on its way
+  memory.set("again", "");
+  const remembers = memory.get("again") === "";
+  reloadButton.hidden = !(navigator.standalone || matchMedia("(display-mode: standalone)").matches);
+  reloadButton.onclick = () => reload(false);
+  const inField = at => !!at && (at.tagName === "TEXTAREA" || (at.tagName === "INPUT" && at.type !== "checkbox"));
+  const typing = () => inField(document.activeElement) || Object.values(views).some(v => v.typed?.());
+
+  async function reload(byItself) {
+    if (reloading) return;
+    reloading = true; reloadButton.setAttribute("aria-busy", "true");
+    // an app without a browser around it cannot leave an error page, so first: is the office there?
+    let there = false;
+    try { there = (await fetch("/", { cache: "no-store", signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined })).ok; } catch (e) {}
+    while (!byItself && sending) await new Promise(done => setTimeout(done, 100));
+    // a half-typed answer comes along; the rest of what you typed does not
+    const lost = () => !views.inbox.keep() || views.work.typed() || views.settings.typed();
+    if (there && (byItself ? !sending && !typing() && views.inbox.keep()
+      : !lost() || confirm("What you typed and did not send or save will be lost. Reload all the same?"))) {
+      const question = current === "inbox" && views.inbox.question();
+      if (question) history.replaceState(history.state, "", "#inbox/" + question);
+      memory.set("again", "1");
+      if (byItself) memory.set("build", all.build);
+      location.reload();
+      return;                                  // it turns until the new page is there
+    }
+    reloading = false; reloadButton.removeAttribute("aria-busy");
+    if (!there && !byItself) say("The office cannot be reached. This page stays as it is.");
+  }
+  // The office was updated and this page is still the old one: it loads itself again, once, and never over what you typed.
+  function renew() {
+    const was = outdated;
+    outdated = "";
+    if (build && all.build && all.build !== build) {
+      if (!remembers || memory.get("build") === all.build) outdated = "The office was updated. Reload this page.";
+      else if (typing()) outdated = "The office was updated. This page reloads when what you typed is sent or cleared.";
+      else if (!sending) reload(true);
+    }
+    if (!was !== !outdated) hold();            // that line comes or goes above everything you can press
+  }
+
   /* ---------- live updates ---------- */
   function apply(d) {
     all = d; lastUpdate = Date.now(); offline = false;
     sessions.see(d.terminals || [], !d.herdrError);
     lists.setState(all, choice);
+    renew();
     draw();
+    if (again) { again = false; hold(); }
+    openWanted();
   }
   async function tick() {
     try { apply(await (await fetch("/api/state")).json()); }
@@ -188,7 +250,7 @@ export function createApp(token, { loadRoom = url => import(url) } = {}) {
   }
   document.addEventListener("visibilitychange", () => {
     if (document.hidden && stream) { stream.close(); stream = null; }
-    else if (!document.hidden) { listen(); if (Date.now() - lastUpdate > 5000) tick(); }
+    else if (!document.hidden) { listen(); tick(); }       // also an app that was asleep: the office may be another one by now
   });
   setInterval(() => {
     drawWarnings();
@@ -197,8 +259,7 @@ export function createApp(token, { loadRoom = url => import(url) } = {}) {
     tick();
   }, 5000);
 
-  const start = prefs.get("start", "auto");
-  go(viewOf(location.hash.slice(1)) || viewOf(start) || "inbox");
+  goTo(location.hash.slice(1), viewOf(prefs.get("start", "auto")));
   tick();
   listen();
   return ctx;

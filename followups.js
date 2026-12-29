@@ -115,8 +115,10 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
     if (seen !== l.changes) return load(l);             // from before that click
     l.failed = why;
     if (got) {
+      // after a check a message may have been edited or taken away; between two checks none changes
+      const checks = d => JSON.stringify([d.checkedAt, d.lastError, d.sources]);
+      if (l.data && checks(l.data) !== checks(got)) for (const k of [...said.keys()]) if (k.startsWith(l.id + " ")) said.delete(k);
       l.data = got;
-      for (const k of [...said.keys()]) if (k.startsWith(l.id + " ")) said.delete(k);        // a message may have been edited
     }
     onChange();
     if (l === shown && l.again) load(l);

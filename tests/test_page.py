@@ -44,6 +44,12 @@ class LookTest(unittest.TestCase):
                 found = re.findall(r"""(?:\b(?:src|href)\s*[=:]\s*|url\(\s*|\bfrom\s+|\bimport\s*\(?\s*)["']?https?://""", f.read_text())
                 self.assertEqual(found, [])
 
+    def test_nothing_is_put_in_as_markup(self):
+        """Names, summaries and screens come from other people: h() and textContent are the only ways in."""
+        for f in [HERE / "index.html", HERE / "followups.js", HERE / "office3d.js", *(HERE / "ui").glob("*.js")]:
+            with self.subTest(file=f.name):
+                self.assertEqual(re.findall(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|DOMParser|srcdoc", f.read_text()), [])
+
 
 def node_version():
     """The major version of node, or 0 without it."""

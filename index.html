@@ -36,13 +36,14 @@
   </nav>
   <div class="end" id="usage"></div>
   <select id="customer" aria-label="Customer" hidden></select>
+  <button type="button" id="reload" aria-label="Reload" title="Reload" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 4v6h-6M19.6 14.5a8 8 0 1 1-1.9-8.3L21 10"/></svg></button>
 </header>
 <div id="warn" hidden></div>
 <main id="main"></main>
 <div id="toast" hidden></div>
 <script type="module">
   import { createApp } from "/ui/app.js";
-  createApp("__OFFICE_TOKEN__");
+  createApp("__OFFICE_TOKEN__", { build: "__OFFICE_BUILD__" });
 </script>
 </body>
 </html>

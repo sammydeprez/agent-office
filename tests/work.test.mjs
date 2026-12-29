@@ -147,6 +147,10 @@ test("an_address_that_another_session_has_gets_neither_the_text_nor_the_message"
   assert.notEqual(lives.of(mine), who);
   const sender = createSender(async () => ({ ok: true }), () => [mine], undefined, { keyOf: lives.of });
   assert.equal((await sender.send("/api/message", { address: "t1", text: "x" }, who)).ok, false, "the old one's words go nowhere");
+  // what the page showed of it goes along: the server looks at the live session and compares
+  const posted = [], last = createSender(async (path, body) => { posted.push(body); return { ok: true }; }, () => [terminal("t1", { turn: 4 })]);
+  await last.send("/api/control", { address: "t1", action: "end" }, sessionKey(mine));
+  assert.deepEqual(posted, [{ address: "t1", action: "end", seen: { agent: "claude", cwd: "/w/acme/api", turn: 4, status: "working" } }]);
 });
 
 test("passed_today_counts_the_report_that_passed_today", () => {

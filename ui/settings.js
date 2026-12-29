@@ -216,5 +216,6 @@ export function createSettings(ctx) {
       topic.textContent = notify.topic || "";
     },
     show() {},
+    typed: () => !unsaved.hidden,              // a change of the team
   };
 }

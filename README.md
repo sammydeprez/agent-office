@@ -43,14 +43,17 @@ Four views: in the header on a computer, at the bottom on a phone.
   choices, words such as "should I"). A stopped prompt is answered with its own choices, or
   with plain keys when the screen shows none; a finished session that asks something gets a
   reply box. Right before keys are typed the office reads the terminal again, and sends
-  nothing when the prompt has changed or cannot be read. You can also dismiss a question
+  nothing when the prompt has changed or cannot be read; a reply goes only to the turn it was
+  written for. You can also dismiss a question
   without an answer, show it in Herdr, or mute that session's pushes. On a computer the up
   and down arrows move through the list, Enter opens and `/` goes to the search field.
 - **Office**: every agent at a desk, and one panel that says who is stopped and who works on
   what. A click on an agent in the room shows its details; a click on a stopped one's line in the
   panel opens its question in the Inbox.
 - **Work**: what passed today, what stands failed or blocked, and the spend; your sessions, where you read a
-  session's recent output, send it a message, press Esc in it or end it; the tickets of the
+  session's recent output, send it a message, press Esc in it or end it, each only while that
+  session is still the one the page shows (a session that is stopped on a prompt takes no message:
+  answer it in the Inbox); the tickets of the
   last 7 days by where they stand (failed or blocked, in progress, briefed, passed, quiet),
   each with its brief and reports and a message about it to a session; **Start a new
   session**, which runs your agent in a repo, with saved tasks as templates; and, folded
@@ -66,6 +69,8 @@ Four views: in the header on a computer, at the bottom on a phone.
 <img src="docs/phone.png" width="300" alt="The inbox on a phone, with the four views at the bottom">
 
 The page updates by itself: the server pushes the new state right after every agent event.
+After you update the office and restart it, an open page loads itself again, but never while
+something you typed is not sent: then a line under the header says so.
 
 The pictures show made-up projects.
 
@@ -331,13 +336,22 @@ stopped prompt shows the last lines of that prompt and two buttons, "Press 1" an
 Esc", which press that key in the terminal. What the key means depends on the prompt, so
 read it first. Two things to know before turning it on: the prompt text then travels
 through ntfy, and the buttons only work while your phone can reach the page (Tailscale).
-Each button carries a secret that is valid for that one question only.
+Each button carries a secret that is valid for that one question only, and reaches only the
+prompt that the push showed. A tap on the push itself opens the page at that question. A
+button of a push from before an update presses nothing; you get a new push instead.
 
 **Access.** The server listens on this computer only. To open the page on your phone, use
 Tailscale: set `"tailscale": true`, run `tailscale serve --bg 4477` once, install Tailscale
 on the phone with the same account and open `https://<computer>.<tailnet>.ts.net`. Only the
 Tailscale user that owns the computer is let in. Do not use `tailscale funnel`: that would
 put a page that can type into your terminals on the public internet.
+
+**As an app.** In Safari, Share and then **Add to Home Screen** gives the page its own icon and
+no browser around it. The header then has a **Reload** button, right of the customer. It
+comes back to the same view and customer, with a half-typed answer still there; it asks first
+when a message, a task or a change of the team would be lost, and when the office cannot be
+reached the page stays as it is. (**Refresh**, in the Inbox, is something else: it has a
+customer's sources checked.)
 
 Under **History** in Work you also find the last night (`night_from` to `morning_at`, 19:00 to
 07:00 unless you set them) and the last 7 days. With `morning_at` set, for example `"07:30"`,
@@ -373,6 +387,10 @@ from the main computer only.
 - `hook.sh` only forwards events. It never blocks a session or changes what a tool does.
 - An answer goes to the terminal that asked. A message goes only to one of your own agent
   sessions. For a permission prompt the page sends single keys from a fixed list.
+- Right before anything is typed, the office looks at the live terminal: the same prompt, and
+  for a message, Esc or End the same tool, folder and session as on your page. When it is not,
+  or cannot be read, nothing is typed. Between that look and the typing is a moment in which
+  a terminal can still change.
 - Follow-ups are served only with the page's token. They are never part of the overview that
   the page fetches without one, and what other people wrote is shown as plain text.
 - `data/questions.jsonl` keeps the last 500 questions with the text that was on screen.

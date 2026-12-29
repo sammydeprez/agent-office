@@ -89,6 +89,7 @@ export function createReader(ctx, sender) {
   return {
     el: dlg,
     update() { if (dlg.open && refresh) refresh(); },
+    typed: () => [...typed.values()].some(t => t.text.trim()),
     async open(ws, t) {
       ctx.hold();                                // it opens over the line you clicked
       refresh = null;

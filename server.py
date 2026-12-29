@@ -824,7 +824,7 @@ class Notifier:
             "headers": {"Content-Type": "application/json"},
             "body": json.dumps({"id": item["id"], "secret": item["pushSecret"], "keys": keys, "mark": mark})}
         return {"topic": topic, "title": f"{item['name']} stopped on a prompt", "message": "\n".join(lines)[-700:] or "(empty screen)",
-                "click": link + "/#inbox", "tags": ["bell"],
+                "click": f"{link}/#inbox/{item['id']}", "tags": ["bell"],
                 # a push takes three buttons at most: the prompt's own choices, else 1 and Esc
                 "actions": ([button(f"{o['key']}. {o['label']}"[:38], [o["key"]]) for o in options[:3]] if 2 <= len(options) <= 3
                             else [button("Press 1", ["1"]), button("Press Esc", ["esc"])])}
@@ -1085,13 +1085,16 @@ SPINNER_RE = re.compile(r"^[·✢✳✶✻✽*•⠁-⣿] .*(esc to interrupt|\(
 # where a prompt's block starts: a solid rule or the top of a box, at the left edge. What the prompt draws itself
 # (a diff between dashed rules, a box around a plan or a table) is indented.
 EDGE_RE = re.compile(r"^(?:[─━]{10}|[╭┌][─━])")
+# Codex (0.180.0) draws no border: its prompt starts with one of these questions
+CODEX_ASKS_RE = re.compile(r"^\s*(Would you like to (run the following command|make the following edits|grant these permissions|"
+                           r"send input to .+)|Do you want to approve network access to .+)\?$")
 
 
 def asked(screen):
     """What a stopped prompt asks, as (lines, whether a menu stands there). With a menu: from the border
-    above its first choice to its last one, or the 40 lines up to that when there is no border (Codex),
-    so that what runs above or below does not count. Without one: the last 40 lines. Blank lines, status
-    lines that count time and the blinking mark of a running tool are left out."""
+    above its first choice, or Codex's own question, to its last choice, so that what runs above or below
+    does not count; with neither, the 40 lines up to that. Without a menu: the last 40 lines. Blank lines,
+    status lines that count time and the blinking mark of a running tool are left out."""
     lines = [re.sub(r"^[⏺●]", " ", l.rstrip()) for l in (screen or "").splitlines()]
     lines = [l for l in lines if l.strip() and not SPINNER_RE.match(l)]
     choices = [(n, m.group(1)) for n, m in enumerate(map(OPTION_RE.match, lines)) if m]
@@ -1103,19 +1106,38 @@ def asked(screen):
     while end + 1 < len(lines) and lines[end + 1].startswith("  "):      # a choice that was wrapped
         end += 1
     start = max((n for n in range(first) if EDGE_RE.match(lines[n])), default=max(0, end - 39))
+    if any(n >= first and lines[n].lstrip().startswith("›") for n, _ in choices):      # Codex; a border is of an earlier turn
+        # the topmost: a command can hold such a line too, and what stands above it has to count
+        start = next((n for n in range(start, first) if CODEX_ASKS_RE.match(lines[n])), start)
     return lines[start:end + 1], True
 
 
+def without_cursor(lines, menu):
+    """The lines of a menu as if its ❯ stood nowhere."""
+    return [re.sub(r"^(\s*)[❯›>]", r"\1 ", l) if OPTION_RE.match(l) else l for l in lines] if menu else lines
+
+
 def prompt_mark(screen):
-    """Short name for what a prompt asks. A button carries it, so that it reaches no other prompt."""
-    return hashlib.sha256("\n".join(asked(screen)[0]).encode()).hexdigest()[:20]
+    """Short name for what a prompt asks. A button carries it, so that it reaches no other prompt. The part
+    behind the dot is for where the ❯ stands: see same_prompt."""
+    lines, menu = asked(screen)
+    name = lambda of, size: hashlib.sha256("\n".join(of).encode()).hexdigest()[:size]
+    return name(without_cursor(lines, menu), 20) + "." + name(lines, 8)
+
+
+def same_prompt(mark, screen, keys):
+    """Whether `mark` is of the prompt on this screen. A number and Esc mean the same wherever the ❯ stands;
+    Enter and the other keys do not."""
+    now = prompt_mark(screen)
+    if all(k.isdigit() or k == "esc" for k in keys):
+        mark, now = str(mark).split(".")[0], now.split(".")[0]
+    return mark == now
 
 
 def next_prompt(before, after):
     """Whether another question or other choices stand on the screen now. Where its ❯ is does not count."""
-    (old, _), (new, menu) = asked(before), asked(after)
-    plain = lambda lines: [re.sub(r"^(\s*)[❯›>]", r"\1 ", l) for l in lines]
-    return menu and plain(old) != plain(new)
+    new = asked(after)
+    return new[1] and without_cursor(*asked(before)) != without_cursor(*new)
 
 
 def question_title(item) -> str:
@@ -1170,6 +1192,29 @@ def read_screen(address, reply=False, tool=None):
     if reply:
         lines = tidy_reply(lines, tool)
     return "\n".join(lines[-45:])
+
+
+OLD_PAGE = "This page is older than the office. Reload it."
+ASKS_NOW = "This agent asks something now. Answer it in the Inbox."
+
+
+def session_now(address, seen):
+    """Looks at a session once more, right before something is typed into it. `seen` is what the page showed
+    of it: {"agent", "cwd", "turn", "status"}. Returns (the terminal as it is now, "") or (None, why nothing
+    may be sent)."""
+    if not isinstance(seen, dict):
+        return None, OLD_PAGE
+    terminals, failed = herdr_terminals()
+    if failed:
+        return None, "The sessions could not be read, so nothing was sent."
+    t = next((t for t in terminals if t["address"] == address), None)
+    if not t or t.get("agent") in SHELLS:
+        return None, "That session has ended. Nothing was sent."
+    turns = (seen.get("turn"), t.get("turn"))
+    restarted = all(isinstance(n, int) for n in turns) and turns[1] < turns[0]      # one session only counts up
+    if t.get("agent") != seen.get("agent") or t.get("cwd") != seen.get("cwd") or restarted:
+        return None, "Another session has that address now. Nothing was sent."
+    return t, ""
 
 
 class Questions:
@@ -1268,7 +1313,19 @@ class Questions:
         if changed:
             self.save()
 
-    def still_asked(self, item, mark):
+    def still_waits(self, item):
+        """Looks at the terminal once more, right before a reply is typed into it: is it still the turn that
+        the reply was written for? Returns why nothing may be typed, or ""."""
+        terminals, failed = herdr_terminals()
+        if failed:
+            return "The terminal could not be read, so nothing was sent."
+        t = next((t for t in terminals if t["address"] == item["address"]), {})
+        if (t.get("agent"), t.get("cwd")) != (item.get("tool"), item.get("cwd")) or \
+                f"{t['address']}:{t.get('turn')}:reply" != item["key"] or t.get("status") == "working":
+            return "This question is no longer open."
+        return ASKS_NOW if t.get("status") in ("blocked", "error") else ""
+
+    def still_asked(self, item, mark, keys):
         """Looks at the terminal once more, right before keys are typed into it: does it still stop on the
         prompt that `mark` was made of? Returns why nothing may be typed, or ""."""
         unread = "The terminal could not be read, so nothing was sent."
@@ -1282,7 +1339,10 @@ class Questions:
         if not screen:
             return unread
         item["screen"] = screen                  # what is shown from now on, and what was answered
-        if mark != prompt_mark(screen):
+        if mark is None:                         # a page or a push of before the marks
+            self.save()
+            return OLD_PAGE
+        if not same_prompt(mark, screen, keys):
             self.save()
             return "This agent asks something else now. Look again."
         return ""
@@ -1297,7 +1357,7 @@ class Questions:
         if keys:
             if item["kind"] != "blocked" or not all(k in ALLOWED_KEYS for k in keys) or len(keys) > 6:
                 return False, "Those keys are not allowed here."
-            why = "" if self.type_in else self.still_asked(item, mark)
+            why = "" if self.type_in else self.still_asked(item, mark, keys)
             if why:
                 return False, why
             code, _, err = (self.type_in or hc)("keys", item["address"], *keys)
@@ -1308,6 +1368,9 @@ class Questions:
                 return False, "The answer is empty or too long."
             if item["kind"] == "blocked":
                 return False, "A blocked terminal takes keys, not text."
+            why = "" if self.type_in else self.still_waits(item)
+            if why:
+                return False, why
             code, _, err = (self.type_in or hc)("send", item["address"], text)
             shown = text
         if code != 0:
@@ -1543,6 +1606,7 @@ class State:
         self.dirs, self.dirs_at = [], 0.0
         self.questions, self.hooks, self.notifier = Questions((data_dir or HERE / "data") / "questions.jsonl"), Hooks(), Notifier()
         self.herdr = shutil.which("hc") is not None
+        self.build = office_build()    # of what this process runs, also when the files change under it
         self.targets = set()
         self.working, self.stuck_told = {}, set()
         self.data_dir = data_dir or HERE / "data"
@@ -1699,12 +1763,18 @@ class State:
         return {"tickets": sum(1 for ws in workspaces for t in ws["tickets"] if t["mtime"] >= midnight), "failed": failed,
                 "open": len(self.questions.listing()["open"]), "cost": read_costs(self.root, now, self.cost_sources)["today"]}
 
-    def message(self, address, text):
+    def message(self, address, text, seen=None):
+        """seen: what the page showed of this session, see session_now."""
         text = (text or "").strip()
         if address not in self.targets:
             return False, "That terminal is not one of your agent sessions."
         if not text or len(text) > 8000:
             return False, "The message is empty or too long."
+        now, why = session_now(address, seen)
+        if why:
+            return False, why
+        if now.get("status") in ("blocked", "error"):
+            return False, ASKS_NOW
         code, out, err = hc("send", address, text)
         return (True, "") if code == 0 else (False, send_error(out, err, code))
 
@@ -1712,6 +1782,9 @@ class State:
         with self.lock:
             ok, msg = self.questions.push_answer(qid, secret, keys, time.time(), mark)
             self.cache = None
+            if msg == OLD_PAGE:        # a push cannot show an answer, so another push leads to this question
+                self.notifier.deliver_prompt(next(i for i in self.questions.items if i["id"] == qid))
+                msg = "This push is older than the office. Use the new one."
         self.touch()
         return ok, msg
 
@@ -1975,16 +2048,23 @@ class State:
         self.touch()
         return True, ""
 
-    def control(self, address, action):
-        """Esc in a session, or its end. Only for your agent sessions in Herdr."""
+    def control(self, address, action, seen=None):
+        """Esc in a session, or its end. Only for your agent sessions in Herdr. seen: see session_now."""
         if address not in self.targets:
             return False, "That terminal is not one of your agent sessions."
+        if action not in ("interrupt", "end"):
+            return False, "Unknown action."
+        now, why = session_now(address, seen)
+        if why:
+            return False, why
+        stopped = lambda t: t.get("status") in ("blocked", "error")
+        # Esc answers a prompt, so it needs one that the page knew of
+        if action == "interrupt" and stopped(now) and not (stopped(seen) and seen.get("turn") == now.get("turn")):
+            return False, ASKS_NOW
         if action == "interrupt":
             code, out, err = hc("keys", address, "esc")
-        elif action == "end":
-            code, out, err = hc("kill", address)
         else:
-            return False, "Unknown action."
+            code, out, err = hc("kill", address)
         with self.lock:
             self.cache = None
         self.touch()
@@ -2068,7 +2148,7 @@ class State:
                 self.muted &= {t["address"] for t in agent_terms} | {t["address"] for t in extra}
             questions = {k: [{**q, "customer": whose(q.get("cwd"))} for q in v] for k, v in self.questions.listing().items()}
             self.cache = {
-                "now": now, "root": str(self.root), "herdrError": herdr_error,
+                "now": now, "build": self.build, "root": str(self.root), "herdrError": herdr_error,
                 "recentSeconds": RECENT_SECONDS,
                 "mode": {"herdr": self.herdr, "hooks": bool(self.hooks.sessions), "hookEvents": self.hooks.seen},
                 "customers": [{"id": c["id"], "name": c["name"], "folders": c["folders"]} for c in configs],
@@ -2136,6 +2216,13 @@ def page_files():
     starts is served, so no address can reach another file."""
     return {f"/{folder}/{f.name}": (f, PAGE_TYPES[f.suffix]) for folder in ("ui", "vendor/fonts")
             for f in (HERE / folder).glob("*") if f.suffix in PAGE_TYPES and f.is_file() and not f.is_symlink()}
+
+
+def office_build():
+    """Short name for this version of the office and its page. A page that was loaded from another one
+    loads itself again."""
+    files = [HERE / name for name in ("server.py", "index.html", "followups.js", "office3d.js")] + sorted((HERE / "ui").glob("*"))
+    return hashlib.sha256(b"\0".join(f.name.encode() + b"\0" + f.read_bytes() for f in files if f.is_file())).hexdigest()[:12]
 
 
 def make_handler(state: State, tailnet: Tailnet):
@@ -2228,7 +2315,7 @@ def make_handler(state: State, tailnet: Tailnet):
                 item = int(item) if re.fullmatch(r"[0-9]{1,18}", item) else None       # 18: still fits in SQLite
                 self.followups(customer, lambda: state.pm_messages(customer, item))
             elif path in ("/", "/index.html"):
-                page = (HERE / "index.html").read_text().replace("__OFFICE_TOKEN__", state.token)
+                page = (HERE / "index.html").read_text().replace("__OFFICE_TOKEN__", state.token).replace("__OFFICE_BUILD__", state.build)
                 self._send(200, page.encode(), "text/html; charset=utf-8")
             elif path == "/manifest.json":
                 self._send(200, json.dumps({"name": "Agent office", "short_name": "Office", "display": "standalone",
@@ -2279,11 +2366,11 @@ def make_handler(state: State, tailnet: Tailnet):
             if change:
                 return self.followups(customer, lambda: dict(zip(("ok", "error"), change())))
             if path == "/api/message":
-                ok, msg = state.message(str(body.get("address", "")), body.get("text"))
+                ok, msg = state.message(str(body.get("address", "")), body.get("text"), body.get("seen"))
             elif path == "/api/mute":
                 ok, msg = state.mute(str(body.get("address", "")), bool(body.get("on")))
             elif path == "/api/control":
-                ok, msg = state.control(str(body.get("address", "")), body.get("action"))
+                ok, msg = state.control(str(body.get("address", "")), body.get("action"), body.get("seen"))
             elif path == "/api/templates":
                 ok, msg = save_templates(body.get("templates"), state.config_path)
                 if ok:
@@ -2571,8 +2658,8 @@ DEMO_FOLLOWUPS = [
     ("waiting_on_you", "", "pm", "slack", "m1", "Anna", 20, "Anna asks when the faster checkout goes live",
      "Hi Anna, the last review is done. I plan to put it live on [date]. Does that work for the campaign?"),
     ("waiting_on_you", "", "pm", "jira", "SHOP-139", "Ben", 3,
-     "Ben asks why <img src=x onerror=alert(1)> shows up on the gift card page",
-     "Hi Ben, thanks for the report. That text was typed into the card's message field. I am looking into it."),
+     "Ben asks why a gift card cannot pay for a part of an order",
+     "Hi Ben, thanks for the report. The card is only taken when it covers the whole order. I am looking into it."),
     ("waiting_on_you", "", "rule", "gitlab", "acme/webshop!31", "Chris", 46, "acme/webshop!31: review asked. Round refunds per line", ""),
     ("waiting_on_them", "", "pm", "slack", "m2", "Dana", 26, "Dana will send the texts for the gift card email", ""),
     ("to_do", "", "pm", "slack", "m3", "Anna", 28, "You promised Anna a short demo of the new checkout", ""),

@@ -98,36 +98,44 @@ const storage = () => {
     key: i => [...kept.keys()][i], get length() { return kept.size; } };
 };
 
-/* A fresh page: globals a browser would have. state() answers /api/state, list(customer) /api/followups. */
-export function browser({ state, list, ticket = () => null, hash = "", phone = false }) {
+/* A fresh page: globals a browser would have. state() answers /api/state, list(customer) /api/followups.
+   installed: "app" as other browsers say it, "iphone" as Safari does. session: the sessionStorage of the page before, after a reload. */
+export function browser({ state, list, ticket = () => null, hash = "", phone = false, installed = "", session = storage() }) {
   const doc = {};
   const el = tag => new Element(tag, doc);
   doc.documentElement = el("html");
   doc.body = el("body");
   doc.documentElement.append(doc.body);
   const ids = {};
-  for (const [id, tag] of [["title", "b"], ["badge", "i"], ["usage", "div"], ["customer", "select"], ["warn", "div"], ["main", "main"], ["toast", "div"]]) {
+  for (const [id, tag] of [["title", "b"], ["badge", "i"], ["usage", "div"], ["customer", "select"], ["reload", "button"], ["warn", "div"], ["main", "main"], ["toast", "div"]]) {
     ids[id] = el(tag);
     doc.body.append(ids[id]);
   }
   const meta = el("meta");
-  Object.assign(doc, { createElement: el, activeElement: doc.body, getElementById: id => ids[id] || null, addEventListener() {},
+  Object.assign(doc, { createElement: el, activeElement: doc.body, getElementById: id => ids[id] || null, hidden: false,
+    addEventListener(type, f) { page.heard.push([type, f]); },
     querySelector: s => (s.startsWith("meta") ? meta : null), querySelectorAll: () => [] });
 
   const window = { listeners: [], addEventListener(type, f) { this.listeners.push([type, f]); } };
   const posted = [], history = { state: null, entries: [], pushState(s, t, url) { this.state = s; this.entries.push(url || "(item)"); if (url) location.hash = url; },
     replaceState(s, t, url) { this.state = s; if (url) location.hash = url; }, back() {} };
-  const location = { hash, search: "?nolive" };
-  const page = { document: doc, ids, window, history, location, posted, clock: 1_000_000 };
+  const location = { hash, search: "?nolive", reload: () => { page.reloads++; } };
+  const page = { document: doc, ids, window, history, location, posted, clock: 1_000_000, reloads: 0, got: [], heard: [], down: false, session };
+  ids.reload.hidden = true;
+  Object.defineProperty(globalThis, "navigator", { value: { standalone: installed === "iphone" }, configurable: true });
 
   const real = globalThis.setTimeout;
   Object.assign(globalThis, {
-    document: doc, window, history, location, localStorage: storage(), addEventListener: () => {}, confirm: () => true,
-    matchMedia: query => ({ matches: query.includes("max-width") && phone, addEventListener() {} }),
+    document: doc, window, history, location, localStorage: storage(), sessionStorage: session,
+    addEventListener: (type, f) => { page.heard.push([type, f]); }, confirm: () => true,
+    matchMedia: query => ({ matches: query.includes("standalone") ? installed === "app" : query.includes("max-width") && phone, addEventListener() {} }),
     MutationObserver: class { observe() {} },
     setInterval: () => 0,
     setTimeout: Object.assign((f, ms) => { const t = real(f, ms); t.unref?.(); return t; }, { real }),
     fetch: async (url, opts) => {
+      if (page.down) throw new Error("no connection");
+      if (page.slow && opts && opts.method === "POST") await page.slow;
+      page.got.push(url);
       if (opts && opts.method === "POST") { posted.push([url, JSON.parse(opts.body)]); return { ok: true, json: async () => ({ ok: true }) }; }
       const q = new URL(url, "http://x").searchParams;
       const body = url.startsWith("/api/state") ? state() : url.startsWith("/api/followups/item") ? { messages: [] }
@@ -138,6 +146,7 @@ export function browser({ state, list, ticket = () => null, hash = "", phone = f
   Date.now = () => page.clock;
 
   doc.click = target => page.click(target);
+  page.fire = type => { for (const [t, f] of page.heard) if (t === type) f({ type }); };
   page.settle = async () => { for (let i = 0; i < 20; i++) await new Promise(done => setImmediate(done)); };
   /* One click, as a browser makes it: the window's capture listeners see each step first. false: it was swallowed. */
   page.click = target => {

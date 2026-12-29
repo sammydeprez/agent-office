@@ -443,5 +443,7 @@ export function createWork(ctx) {
       drawFigures(); drawSessions(); drawTickets(); drawBoards(); drawStart(); history.update(d); reader.update();
     },
     show() {},
+    // a message or a task that is not sent
+    typed: () => !!task.value.trim() || [...forms.values()].some(f => f !== form && f.task.trim()) || [...sessions.values()].some(s => s.text.trim()) || reader.typed(),
   };
 }

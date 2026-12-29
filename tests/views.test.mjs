@@ -7,7 +7,7 @@ import { createApp } from "../ui/app.js";
 
 const NOW = Math.floor(new Date(2026, 0, 15, 12).getTime() / 1000);
 const WS = "/w/acme/api";
-const session = (address, name, status, more) => ({ address, name, status, agent: "claude", cwd: WS, customer: "acme", parent: null, ...more });
+const session = (address, name, status, more) => ({ address, name, status, turn: 7, agent: "claude", cwd: WS, customer: "acme", parent: null, ...more });
 const target = t => ({ address: t.address, label: t.name, status: t.status, cwd: t.cwd, customer: t.customer, child: false, muted: false });
 const question = (id, address, name, more) => ({ id, address, name, kind: "blocked", ask: true, title: `May ${name}?`, askedAt: NOW - 300, customer: "acme",
   screen: "Do you want to proceed?\n❯ 1. Yes\n  2. No", options: [{ key: "1", label: "Yes" }, { key: "2", label: "No" }], mark: "m" + id, viewOnly: false, ...more });
@@ -43,15 +43,15 @@ const FILES = { id: "A-1", files: [
   { file: "reviewer-opus.md", mtime: NOW - 60, text: "a note", cut: false }, { file: "reviewer.md", mtime: NOW - 120, text: "Status: fail · 81aa03f", cut: false }] };
 
 /* The page as it is, opened on one view. room: what the Office gets instead of the 3D room. */
-async function open(view, { state = made(), phone = false, customer = "", loadRoom } = {}) {
+async function open(view, { state = made(), phone = false, customer = "", loadRoom, build, installed, session, list = emptyList } = {}) {
   let current = state;
   const room = { visible: [], onSelect: null };
-  const page = browser({ state: () => current, list: emptyList, ticket: () => FILES, hash: "#" + view, phone });
+  const page = browser({ state: () => current, list, ticket: () => FILES, hash: "#" + view, phone, installed, session });
   if (customer) localStorage.setItem("office.customer", customer);
   const createOffice = (stage, { onSelect }) => { room.onSelect = onSelect;
     return { update() {}, setFrontDesk() {}, setSelected() {}, resize() {}, dispose() {}, setVisible: v => room.visible.push(v) }; };
   page.room = room;
-  page.ctx = createApp("token", { loadRoom: loadRoom || (async () => ({ createOffice })) });
+  page.ctx = createApp("token", { loadRoom: loadRoom || (async () => ({ createOffice })), build });
   page.next = async change => { if (change) current = change(current); await page.ctx.tick(); await page.settle(); };
   await page.settle();
   page.clock += 5000;
@@ -381,8 +381,160 @@ test("after_send_the_focus_is_back_on_send_and_esc_says_what_it_did", async () =
   page.click(send);
   document.activeElement = document.body;      // a browser drops the focus of a button that goes off
   await page.settle();
+  // the server compares what the page showed with the live session
+  assert.deepEqual(page.posted, [["/api/message", { address: "t2", text: "go on", seen: { agent: "claude", cwd: WS, turn: 7, status: "working" } }]]);
   assert.ok(document.activeElement === send, "the focus is not on Send");      // equal() would print the whole page
   later(page);
   await press(page, at, "Interrupt (Esc)");
   assert.match(at.textContent, /Esc pressed\./);
+});
+
+/* ---------- loading the page again ---------- */
+const button = () => document.getElementById("reload");
+const toast = () => document.getElementById("toast").textContent;
+const reload = async page => { page.click(button()); await page.settle(); };
+const asks = made(d => ({ ...d, build: "one", questions: { open: [question("q1", "t1", "alpha"),
+  question("q2", "t2", "beta", { kind: "reply", options: [], mark: "", screen: "Shall I push?" })], history: [] } }));
+const openBeta = page => page.click(page.view("inbox").querySelectorAll(".row").find(r => r.textContent.includes("beta")));
+const type = (area, text) => { area.value = text; area.oninput?.({ target: area }); };
+
+test("the_installed_app_has_a_reload_button_on_every_view", async () => {
+  assert.equal((await open("inbox"), button().hidden), true, "a browser has its own");
+  for (const installed of ["app", "iphone"]) {
+    for (const view of ["inbox", "office", "work", "settings"]) {
+      const page = await open(view, { installed, phone: true });
+      assert.equal(button().hidden, false, view);
+      page.click(button()); page.click(button());
+      assert.equal(button().getAttribute("aria-busy"), "true", "it turns");
+      await page.settle();
+      assert.equal(page.reloads, 1, "once, also when it is pressed twice");
+      assert.equal(page.location.hash.split("/")[0], "#" + view);
+      assert.equal(button().getAttribute("aria-busy"), "true", "until the new page is there");
+    }
+  }
+});
+
+test("a_reload_keeps_the_half_typed_answer_and_holds_for_a_second", async () => {
+  const page = await open("inbox", { installed: "app", state: asks });
+  openBeta(page);
+  type(page.view("inbox").querySelector("textarea"), "yes, but");
+  await reload(page);
+  assert.equal(page.reloads, 1);
+  const next = await open(page.location.hash.slice(1), { installed: "app", state: asks, session: page.session });
+  assert.equal(next.view("inbox").querySelector("h2[tabindex]").textContent, "May beta?", "at the same question");
+  assert.equal(next.view("inbox").querySelector("textarea").value, "yes, but");
+  // a tap that was on its way reaches nothing of the new page
+  next.clock -= 5000;
+  shut(next, "after a reload");
+  const plain = await open("inbox", { state: asks });
+  plain.clock -= 5000;
+  assert.equal(plain.click(plain.view("inbox").querySelector(".row")), true, "a page that was simply opened does not wait");
+});
+
+test("a_reload_asks_first_when_something_typed_would_be_lost", async () => {
+  const cases = [
+    ["work", page => { page.click(line(page, "beta")); type(panel(line(page, "beta")).querySelector("textarea"), "go on"); }],
+    ["work", page => type(page.view("work").querySelector(".start").querySelector("textarea"), "a new task")],
+    ["work", async page => { page.click(page.view("work").querySelector(".ticket")); await page.settle(); type(page.view("work").querySelector("dialog").querySelector("textarea"), "about it"); }],
+    ["settings", page => press(page, page.view("settings").querySelectorAll(".agent")[1], "Remove")],
+  ];
+  for (const [view, write] of cases) {
+    const page = await open(view, { installed: "app" });
+    const asked = [];
+    globalThis.confirm = text => { asked.push(text); return false; };
+    await write(page); later(page);
+    await reload(page);
+    assert.deepEqual([asked.length, page.reloads], [1, 0], view);
+    assert.equal(button().getAttribute("aria-busy"), null, "it can be pressed again");
+    globalThis.confirm = () => true;
+    await reload(page);
+    assert.equal(page.reloads, 1);
+  }
+});
+
+test("an_office_that_cannot_be_reached_leaves_the_page", async () => {
+  const page = await open("inbox", { installed: "app" });
+  page.down = true;
+  await reload(page);
+  assert.equal(page.reloads, 0);
+  assert.match(toast(), /cannot be reached/);
+  assert.equal(button().getAttribute("aria-busy"), null);
+  page.down = false;
+  await reload(page);
+  assert.equal(page.reloads, 1);
+});
+
+test("a_page_that_is_older_than_the_office_loads_itself_again", async () => {
+  const newer = d => ({ ...d, build: "two" });
+  const page = await open("inbox", { state: asks, build: "one" });
+  await page.next();
+  assert.equal(page.reloads, 0, "the same office");
+  await page.next(newer);
+  assert.equal(page.reloads, 1);
+  // when that did not help it is not done over and over
+  const still = await open("inbox", { state: newer(asks), build: "one", session: page.session });
+  await still.next();
+  assert.equal(still.reloads, 0);
+  assert.match(document.getElementById("warn").textContent, /was updated. Reload this page/);
+
+  // never over what you typed, wherever that is, nor while a click is being saved
+  const writes = [
+    ["inbox", page => { openBeta(page); const a = page.view("inbox").querySelector("textarea"); type(a, "yes, but"); return () => type(a, ""); }],
+    ["inbox", page => { const box = page.view("inbox").querySelector(".find input"); box.focus(); return () => { document.activeElement = document.body; }; }],
+    ["work", page => { page.click(line(page, "beta")); const a = panel(line(page, "beta")).querySelector("textarea"); type(a, "go on"); return () => type(a, ""); }],
+    ["work", page => { const a = page.view("work").querySelector(".start").querySelector("textarea"); type(a, "a new task"); return () => type(a, ""); }],
+    ["settings", async page => { await press(page, page.view("settings").querySelectorAll(".agent")[1], "Remove"); later(page); return () => press(page, page.view("settings"), "Undo changes"); }],
+    ["inbox", page => { let done; page.slow = new Promise(r => { done = r; }); const sent = page.ctx.post("/api/mute", {}); return async () => { done(); await sent; }; }],
+  ];
+  for (const [view, write] of writes) {
+    const at = await open(view, { state: asks, build: "one" });
+    const clear = await write(at);
+    await at.next(newer);
+    await at.next();
+    assert.equal(at.reloads, 0, `${view}: ${write}`);
+    later(at);                                 // the line that says so came above the page: a second of rest
+    await clear(); later(at);
+    await at.next();
+    assert.equal(at.reloads, 1, `${view}, cleared: ${write}`);
+  }
+});
+
+test("coming_back_to_the_page_asks_for_the_state_at_once", async () => {
+  const page = await open("inbox", { state: asks, build: "one" });
+  await page.next();
+  const states = () => page.got.filter(u => u === "/api/state").length, before = states();
+  document.hidden = true; page.fire("visibilitychange");
+  document.hidden = false; page.fire("visibilitychange");
+  await page.settle();
+  assert.equal(states(), before + 1);
+});
+
+test("an_address_with_a_question_opens_it_and_holds", async () => {
+  const page = await open("inbox/q2", { state: asks, phone: true });
+  page.clock -= 5000;
+  const inbox = page.view("inbox");
+  assert.equal(inbox.querySelector("h2[tabindex]").textContent, "May beta?");
+  assert.ok(inbox.classList.contains("open"));
+  assert.equal(page.location.hash, "#inbox");
+  inbox.querySelectorAll(".do button").filter(b => b.textContent === "Dismiss").forEach(b => page.click(b));
+  await page.settle();
+  assert.deepEqual(page.posted, [], "its buttons were never seen");
+  later(page);
+  page.location.hash = "#inbox/q1"; page.fire("hashchange"); await page.settle();
+  assert.equal(inbox.querySelector("h2[tabindex]").textContent, "May alpha?", "the page was open already");
+  later(page);
+  page.location.hash = "#inbox/q9"; page.fire("hashchange"); await page.settle();
+  assert.match(toast(), /answered or closed already/);
+});
+
+test("markup_in_what_others_wrote_stays_text", async () => {
+  const words = "Why does <img src=x onerror=alert(1)> show up?";
+  const it = { id: 1, part: "waiting_on_you", summary: words, draft: words, link: "", source: "slack", author: "<b>Ben</b>", at: NOW, since: NOW, old: false, group: "" };
+  const page = await open("inbox", { state: made(d => ({ ...d, questions: { open: [], history: [] } })),
+    list: id => ({ ...emptyList(id), parts: { ...emptyList(id).parts, waiting_on_you: id === "acme" ? [it] : [] } }) });
+  await page.next();
+  const inbox = page.view("inbox");
+  assert.deepEqual([inbox.querySelector(".row strong").textContent, inbox.querySelector(".row span").textContent], ["<b>Ben</b>", words]);
+  assert.equal(inbox.querySelector("h2[tabindex]").textContent, words);
+  assert.equal(inbox.querySelectorAll("img").length, 0);
 });

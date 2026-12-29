@@ -168,9 +168,25 @@ def menu(*lines, rule=True):
     return "\n".join([*([RULE] if rule else []), *lines, "\u276f 1. Yes", "  2. No"])
 
 
+CODEX_CHOICES = ("Yes, proceed (y)", "Yes, and don't ask again for commands that start with `touch /srv/x` (p)",
+                 "No, and tell Codex what to do differently (esc)")
+
+
+def codex_prompt(*command, activity="    \u25b8 2 tool calls \u00b7 Running sleep 60", asks="Would you like to run the following command?",
+                 reason="Need to write outside the folder. OK?", choices=CODEX_CHOICES, cursor=1):
+    """The screen of Codex 0.180.0 stopped on a prompt while another command of the same turn runs, as it was
+    captured: no border above the prompt, and the line about that other command far above it."""
+    return "\n".join(["  >_ OpenAI Codex (v0.180.0)", "     /w/shop", "", "", "\u203a please go", "", activity, *[""] * 12, "  " + asks, "",
+                      "  Environment: local", "", "  Reason: " + reason, "", "  $ " + command[0], *["  " + c for c in command[1:]], "", "",
+                      *[f"{chr(0x203a) if n == cursor else ' '} {n}. {label}" for n, label in enumerate(choices, 1)],
+                      "", "  Press enter to confirm or esc to cancel"])
+
+
 ELSE = "This agent asks something else now. Look again."
+OLDER = "This page is older than the office. Reload it."
 GONE = "This question is no longer open."
 UNREAD = "The terminal could not be read, so nothing was sent."
+ASKS = "This agent asks something now. Answer it in the Inbox."
 
 
 class QuestionsTest(unittest.TestCase):
@@ -216,25 +232,46 @@ class QuestionsTest(unittest.TestCase):
         codex = lambda command, seconds: menu(f"\u2022 Working ({seconds}s \u2022 esc to interrupt)", "",
                                               "  Would you like to run the following command?", "", "  $ " + command, "", rule=False)
         long = lambda first: menu(" Bash command", "   " + first, *[f"   echo {n}" for n in range(30)], " Do you want to proceed?")
+        ran, heading = "    \u25b8 2 tool calls \u00b7 Ran sleep 60", "Would you like to run the following command?"
         cases = [
             ("another timer, blink and footer", prompt("rm -rf build"),
              prompt("rm -rf build", spinner="\u2736 Waiting\u2026 (47s \u00b7 esc to interrupt)", above="  Bash(", footer=" Esc to cancel \u00b7 Tab to amend"), True),
             ("another command, the same choices", prompt("rm -rf build"), prompt("rm -rf /"), False),
-            ("the cursor moved, so Enter means something else", prompt("ls"), prompt("ls", cursor=3), False),
+            ("the cursor moved, and a number means the same", prompt("ls"), prompt("ls", cursor=3), True),
+            ("and so does Esc", prompt("ls"), prompt("ls", cursor=3), True, "esc"),
+            ("the cursor moved, so Enter means something else", prompt("ls"), prompt("ls", cursor=3), False, "enter"),
+            ("Enter on an unchanged prompt", prompt("ls", cursor=2), prompt("ls", cursor=2, above="  Bash("), True, "enter"),
+            ("the cursor moved, and the command changed", prompt("ls"), prompt("ls /", cursor=3), False),
+            ("the cursor moved, and a choice changed", prompt("ls"), prompt("ls", cursor=3).replace("3. No", "3. Never"), False, "esc"),
             ("a rule between the choices", ask_user("Which way in?"), ask_user("Which way out?"), False),
             ("the same file, another edit", edit(" 10 -a"), edit(" 10 -b"), False),
             ("Codex, only its clock ran", codex("git push", 3), codex("git push", 9), True),
             ("Codex, another command", codex("git push", 3), codex("git push --force", 3), False),
+            ("Codex, the command above the prompt ended", codex_prompt("touch /srv/x"), codex_prompt("touch /srv/x", activity=ran), True),
+            ("Codex, that command says more, below a line of an earlier turn", codex_prompt("touch /srv/x"),
+             codex_prompt("touch /srv/x", activity="\u2500 Worked for 1m 20s " + "\u2500" * 30 + "\n\u2022 Ran sleep 60\n  \u2514 line 1\n    line 2"), True),
+            ("Codex, its cursor moved", codex_prompt("touch /srv/x"), codex_prompt("touch /srv/x", cursor=2), True),
+            ("Codex, its cursor moved and Enter", codex_prompt("touch /srv/x"), codex_prompt("touch /srv/x", cursor=2), False, "enter"),
+            ("Codex, the same words above and another command", codex_prompt("touch /srv/x"), codex_prompt("rm /srv/x"), False),
+            ("Codex, both changed", codex_prompt("touch /srv/x"), codex_prompt("rm /srv/x", activity=ran), False),
+            ("Codex, another reason", codex_prompt("touch /srv/x"), codex_prompt("touch /srv/x", reason="It is quicker."), False),
+            ("Codex, other choices", codex_prompt("touch /srv/x"), codex_prompt("touch /srv/x", choices=CODEX_CHOICES[::2]), False),
+            ("Codex, another question", codex_prompt("touch /srv/x"),
+             codex_prompt("touch /srv/x", asks="Would you like to grant these permissions?"), False),
+            # its own heading as a line of the command: what stands above that line still counts
+            ("Codex, a heading inside the command", codex_prompt("cat <<E", heading, "E"), codex_prompt("rm -r x <<E", heading, "E"), False),
+            ("Claude, that heading inside the command", prompt("cat <<E\n   " + heading), prompt("rm -r x <<E\n   " + heading), False),
             ("a long command that starts differently", long("cd /tmp"), long("cd /"), False),
             ("no menu, another question", "Overwrite a.txt? (y/N)", "Delete a.txt? (y/N)", False),
         ]
-        for name, before, after, typed in cases:
+        for name, before, after, typed, *key in cases:
+            key = key[0] if key else "1"
             with self.subTest(name):
                 shown = self.stop_on(before)
                 self.typed.clear()
                 self.screens["t1"] = after
-                self.assertEqual(self.press(shown), (True, "") if typed else (False, ELSE))
-                self.assertEqual(self.typed, [("keys", "t1", "1")] if typed else [])
+                self.assertEqual(self.press(shown, key), (True, "") if typed else (False, ELSE))
+                self.assertEqual(self.typed, [("keys", "t1", key)] if typed else [])
 
     def test_a_refused_answer_shows_the_new_prompt(self):
         shown = self.stop_on(prompt("rm -rf build"))
@@ -244,7 +281,7 @@ class QuestionsTest(unittest.TestCase):
         self.assertEqual((now["id"], now["screen"], now["options"][2]["label"]), (shown["id"], self.screens["t1"], "Never"))
         self.assertNotEqual(now["mark"], shown["mark"])
         self.assertEqual(self.press(shown), (False, ELSE))             # the old buttons stay refused, also pressed twice
-        self.assertEqual(self.q.answer(shown["id"], None, ["1"], 12.0), (False, ELSE))     # and so does one that names none
+        self.assertEqual(self.q.answer(shown["id"], None, ["1"], 12.0), (False, OLDER))    # one that names none is of an old page
         self.assertEqual(self.typed, [])
         self.assertEqual(self.press(now), (True, ""))
 
@@ -285,6 +322,34 @@ class QuestionsTest(unittest.TestCase):
         self.assertEqual(len(self.news), 3)
         self.assertEqual(self.q.listing()["history"][0]["answer"], "(handled in Herdr, not from this page)")
         self.assertEqual(self.press(second), (False, GONE))
+        # Codex: the command above the prompt ends. That is no other question, and the button of the first push works
+        first = self.stop_on(codex_prompt("touch /srv/x"))
+        self.news.clear()
+        self.screens["t1"] = codex_prompt("touch /srv/x", activity="    \u25b8 2 tool calls \u00b7 Ran sleep 60")
+        self.sync(self.term("blocked"), 100.0)
+        self.assertEqual((self.shown()["id"], self.shown()["mark"], self.news), (first["id"], first["mark"], []))
+        self.screens["t1"] = codex_prompt("rm /srv/x", activity="    \u25b8 2 tool calls \u00b7 Ran sleep 60")
+        self.sync(self.term("blocked"), 130.0)
+        self.assertEqual((self.shown()["id"] == first["id"], self.news), (False, ["blocked"]))
+
+    def test_a_reply_reaches_only_the_turn_it_was_written_for(self):
+        for name, now, why in (
+                ("unchanged", {}, ""), ("looked at in Herdr meanwhile", {"status": "idle"}, ""),
+                ("it works again", {"status": "working"}, GONE), ("a later turn", {"turn": 2}, GONE),
+                ("stopped on a prompt", {"status": "blocked"}, ASKS), ("in error", {"status": "error"}, ASKS),
+                ("another tool", {"agent": "codex"}, GONE), ("another folder", {"cwd": "/w/other"}, GONE),
+                ("ended", None, GONE), ("Herdr does not answer", "down", UNREAD)):
+            with self.subTest(name):
+                self.broken, self.q.items = None, []
+                self.sync(self.term("done", cwd="/w/shop"))
+                qid = self.shown()["id"]
+                self.typed.clear()
+                if now == "down":
+                    self.broken = "hc ls failed"
+                else:
+                    self.terminals = [] if now is None else self.term(**{"status": "done", "cwd": "/w/shop", **now})
+                self.assertEqual(self.q.answer(qid, "go on", None, 12.0), (not why, why))
+                self.assertEqual(self.typed, [] if why else [("send", "t1", "go on")])
 
     def test_still_stopped_a_while_after_an_answer_it_shows_again(self):
         self.screens["t1"] = prompt("make test")
@@ -517,7 +582,7 @@ class NotifierTest(unittest.TestCase):
         server.CONFIG["notify"].update(link="https://box.example/", actions=True)
         item = {"id": "q1", "name": "shop", "kind": "blocked", "pushSecret": "s3cret", "screen": "a\n\nAllow Bash: ls?\n 1. Yes\n 3. No"}
         p = self.n.prompt_payload(item)
-        self.assertEqual(p["topic"], "x")
+        self.assertEqual((p["topic"], p["click"]), ("x", "https://box.example/#inbox/q1"))
         self.assertIn("Allow Bash: ls?", p["message"])
         self.assertEqual([a["label"] for a in p["actions"]], ["Press 1", "Press Esc"])
         self.assertEqual(p["actions"][0]["url"], "https://box.example/api/push-answer")
@@ -748,22 +813,60 @@ class AsksTest(unittest.TestCase):
 
 
 class ControlTest(unittest.TestCase):
+    SEEN = {"agent": "claude", "cwd": "/w/shop", "turn": 4, "status": "working"}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        tmp = Path(tmp.name)
+        self.state = server.State(tmp, data_dir=tmp / "data", state_dir=tmp / "state")
+        self.state.targets = {"t1"}
+        self.calls, self.live, self.broken = [], [], None
+        for name, fake in (("hc", lambda *a, **k: (self.calls.append(a), (0, "", ""))[1]),
+                           ("herdr_terminals", lambda: (None if self.broken else self.live, self.broken))):
+            patch = mock.patch.object(server, name, fake)
+            patch.start()
+            self.addCleanup(patch.stop)
+
     def test_interrupt_and_end_only_for_your_sessions(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            state = server.State(tmp, data_dir=tmp / "data", state_dir=tmp / "state")
-            state.targets = {"t1"}
-            calls, real = [], server.hc
-            server.hc = lambda *a, **k: (calls.append(a), (0, "", ""))[1]
-            try:
-                self.assertFalse(state.control("t2", "end")[0])
-                self.assertFalse(state.control("t1", "format-disk")[0])
-                self.assertTrue(state.control("t1", "interrupt")[0])
-                self.assertTrue(state.control("t1", "end")[0])
-                self.assertEqual(calls, [("keys", "t1", "esc"), ("kill", "t1")])
-                self.assertIsNone(state.screen("t2"))
-            finally:
-                server.hc = real
+        self.live = [{"address": a, **self.SEEN} for a in ("t1", "t2")]
+        self.assertFalse(self.state.control("t2", "end", self.SEEN)[0])
+        self.assertFalse(self.state.control("t1", "format-disk", self.SEEN)[0])
+        self.assertTrue(self.state.control("t1", "interrupt", self.SEEN)[0])
+        self.assertTrue(self.state.control("t1", "end", self.SEEN)[0])
+        self.assertEqual(self.calls, [("keys", "t1", "esc"), ("kill", "t1")])
+        self.assertIsNone(self.state.screen("t2"))
+
+    def test_the_live_session_is_looked_at_right_before_typing(self):
+        other, gone = "Another session has that address now. Nothing was sent.", "That session has ended. Nothing was sent."
+        unread = "The sessions could not be read, so nothing was sent."
+        stopped = {**self.SEEN, "status": "blocked"}
+        # what the page showed, what is there now, and what a message, Esc and End get: "" is typed
+        cases = (
+            ("unchanged", self.SEEN, {}, "", "", ""),
+            ("it went on meanwhile", self.SEEN, {"turn": 6, "status": "idle"}, "", "", ""),
+            ("it stopped on a prompt", self.SEEN, {"status": "blocked"}, ASKS, ASKS, ""),
+            ("it is in error", self.SEEN, {"status": "error"}, ASKS, ASKS, ""),
+            ("the page showed that it is stopped", stopped, {"status": "blocked"}, ASKS, "", ""),
+            ("stopped again, in a later turn", stopped, {"status": "blocked", "turn": 5}, ASKS, ASKS, ""),
+            ("another tool", self.SEEN, {"agent": "codex"}, other, other, other),
+            ("another folder", self.SEEN, {"cwd": "/w/portal"}, other, other, other),
+            ("the same tool and folder, that starts counting anew", self.SEEN, {"turn": 1}, other, other, other),
+            ("only a shell is left", self.SEEN, {"agent": "zsh"}, gone, gone, gone),
+            ("ended", self.SEEN, None, gone, gone, gone),
+            ("Herdr does not answer", self.SEEN, "down", unread, unread, unread),
+            ("a page from before this check", None, {}, OLDER, OLDER, OLDER),
+        )
+        for name, seen, now, *whys in cases:
+            self.broken = "hc ls failed" if now == "down" else None
+            self.live = [] if now in (None, "down") else [{"address": "t9", **self.SEEN}, {"address": "t1", **self.SEEN, **now}]
+            for (what, act, typed), why in zip((("message", lambda: self.state.message("t1", "go on", seen), ("send", "t1", "go on")),
+                                                ("Esc", lambda: self.state.control("t1", "interrupt", seen), ("keys", "t1", "esc")),
+                                                ("End", lambda: self.state.control("t1", "end", seen), ("kill", "t1"))), whys):
+                with self.subTest(name, what=what):
+                    self.calls.clear()
+                    self.assertEqual(act(), (not why, why))
+                    self.assertEqual(self.calls, [] if why else [typed])
 
 
 class HookLogTest(unittest.TestCase):
@@ -1097,7 +1200,7 @@ class DemoTest(unittest.TestCase):
         self.assertEqual({i["group"] for i in acme["parts"]["to_do"]}, {"", "in_progress", "sprint", "assigned", "created"})
         self.assertEqual([s["name"] for s in acme["sources"] if s["error"]], ["gitlab"])
         self.assertEqual([i["madeBy"] for i in acme["closedForYou"]], ["rule"])
-        self.assertTrue(any("<img src=x onerror=alert(1)>" in i["summary"] for i in acme["parts"]["waiting_on_you"]))
+        self.assertNotIn("<", "".join(i["summary"] for i in acme["parts"]["waiting_on_you"]))      # it stands in the README's pictures
         self.assertTrue(any(i["draft"] for i in acme["parts"]["waiting_on_you"]))
         waiting = acme["parts"]["waiting_on_you"]
         self.assertEqual(sum(i["old"] for i in waiting), 1)
@@ -1685,6 +1788,9 @@ class HttpTest(OfficeOverHttp):
         status, page = self.call("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(self.state.token.encode(), page)
+        # the page knows which office it came from, and the state says which one answers
+        build = json.loads(self.call("GET", "/api/state")[1])["build"]
+        self.assertIn(f'build: "{build}"'.encode(), page)
         for script in ("/office3d.js", "/followups.js"):
             status, body = self.call("GET", script)
             self.assertEqual((status, b"export function" in body), (200, True), script)
@@ -1725,9 +1831,18 @@ class HttpTest(OfficeOverHttp):
                 item = self.state.questions.items[-1]
                 mark = server.prompt_mark(item["screen"])
                 press = {"id": item["id"], "secret": item["pushSecret"], "keys": ["1"]}
-                self.assertEqual(self.call("POST", "/api/push-answer", {**press, "mark": "old"})[0], 403)
-                page = lambda m: json.loads(self.call("POST", "/api/answer", {**press, "mark": m}, token=self.state.token)[1])["ok"]
-                self.assertEqual((page("old"), page(mark)), (False, True))
+                page = lambda **more: json.loads(self.call("POST", "/api/answer", {**press, **more}, token=self.state.token)[1])
+                with mock.patch.object(self.state.notifier, "deliver_prompt") as again:
+                    self.assertEqual(self.call("POST", "/api/push-answer", {**press, "mark": "old"})[0], 403)
+                    self.assertEqual(page()["error"], OLDER)
+                    self.assertEqual(self.call("POST", "/api/push-answer", {**press, "secret": "wrong"})[0], 403)
+                    again.assert_not_called()
+                    # a push of before the update has no mark: nothing is typed, and a new push opens the Inbox at this question
+                    status, body = self.call("POST", "/api/push-answer", press)
+                    self.assertEqual((status, json.loads(body)["error"]), (403, "This push is older than the office. Use the new one."))
+                    again.assert_called_once_with(item)
+                self.assertEqual(item["status"], "open")
+                self.assertEqual((page(mark="old")["ok"], page(mark=mark)["ok"]), (False, True))
         finally:
             server.CONFIG["notify"]["actions"] = False
 
@@ -1795,6 +1910,21 @@ class HttpTest(OfficeOverHttp):
         finally:
             server.CONFIG["roster"] = None
             server.load_config(Path("/nonexistent/config.json"))
+
+    def test_a_changed_page_or_server_is_another_build(self):
+        base = Path(self.tmp.name) / "build"
+        (base / "ui").mkdir(parents=True)
+        for name in ("server.py", "index.html", "followups.js", "office3d.js", "ui/app.js", "README.md"):
+            (base / name).write_text(name)
+        with mock.patch.object(server, "HERE", base):
+            first = server.office_build()
+            self.assertEqual(server.office_build(), first)
+            (base / "README.md").write_text("other words")
+            self.assertEqual(server.office_build(), first)
+            for name in ("server.py", "index.html", "followups.js", "ui/app.js"):
+                (base / name).write_text("changed")
+                self.assertNotEqual(server.office_build(), first, name)
+                (base / name).write_text(name)
 
     def test_ui_files_are_a_fixed_list(self):
         base = Path(self.tmp.name) / "page"

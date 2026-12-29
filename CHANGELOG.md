@@ -17,7 +17,13 @@
   the messages and a draft reply to change and copy. Nothing is ever sent.
 - What you close yourself can be undone for an hour.
 - Right before keys are typed into a stopped prompt, from the page or a push, the office reads the
-  terminal again and sends nothing when the prompt has changed or cannot be read.
+  terminal again and sends nothing when the prompt has changed or cannot be read. Output of another
+  command above a Codex prompt, or a moved ❯ when you press a number or Esc, is no change.
+- A reply, a message, Esc and End look at the live session first too, and send nothing when another
+  session has that address by now. A session that is stopped on a prompt or in error takes no message.
+- After an update an open page loads itself again, never over something you typed. A push from before
+  the update presses nothing any more: you get a new one, and a tap on it opens that question.
+- A Reload button in the header when the page is installed as an app, on an iPhone for example.
 - The first Slack check of a customer in a busy workspace asks far less of Slack, and when its time
   runs out the next check gets further instead of stopping at the same place.
 - Settings lists a customer's Slack channels, each with a switch.

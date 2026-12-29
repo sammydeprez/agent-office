@@ -266,6 +266,14 @@ test("messages_are_read_once_until_the_item_changes", async () => {
   await page.followups.messages({ ...it, at: it.at + 1 });
   assert.equal(reads(), 3);
   page.server.said["1"] = { messages: [{ author: "Ann", text: "Hello, edited" }] };
-  await page.update();                       // the list is read again: a message may have been edited
-  assert.deepEqual(await page.followups.messages({ ...it, at: it.at + 1 }), page.server.said["1"]);
+  for (let i = 0; i < 3; i++) await page.update();      // the list is read again and nothing was checked: no message can have changed
+  await page.followups.messages({ ...it, at: it.at + 1 });
+  assert.equal(reads(), 3);
+  const list = page.server.lists.acme;
+  for (const checked of [{ checkedAt: 3000 }, { lastError: { at: 4000, text: "it stopped" } }, { sources: [{ name: "slack", okAt: 5000, error: "" }] }]) {
+    page.server.said["1"] = { messages: [{ author: "Ann", text: "Hello, edited " + JSON.stringify(checked) }] };
+    Object.assign(list, checked);            // a check went on, also one that stopped halfway: a message may have been edited
+    await page.update();
+    assert.deepEqual(await page.followups.messages({ ...it, at: it.at + 1 }), page.server.said["1"]);
+  }
 });

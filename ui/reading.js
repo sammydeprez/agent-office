@@ -9,10 +9,20 @@ const PLAIN_KEYS = [["1", "1"], ["2", "2"], ["3", "3"], ["Enter", "enter"], ["Es
 const safe = link => typeof link === "string" && link.startsWith("https://");
 const set = (node, value) => { if (node.textContent !== value) node.textContent = value; };
 
+// what was typed when the page loaded itself again
+const KEPT = "office.answers";
+function kept() {
+  try {
+    const found = JSON.parse(sessionStorage.getItem(KEPT));
+    sessionStorage.removeItem(KEPT);
+    return Array.isArray(found) ? found : [];
+  } catch (e) { return []; }
+}
+
 export function createReading(ctx, on) {
   const { lists } = ctx;
   const el = h("div", { class: "read" });
-  const answers = new Map();                 // question id -> what you typed
+  const answers = new Map(kept());            // question id -> what you typed
   const errors = new Map(), dates = new Map(), full = new Set();
   let pane = null;                           // { key, kind, update(row, d), row }
   const { changed, keep } = on.drafts;
@@ -200,5 +210,11 @@ export function createReading(ctx, on) {
     },
     focus() { const b = el.querySelector(".back"); if (b) b.focus({ preventScroll: true }); },
     forgetAnswer: id => answers.delete(id),
+    typed: counts => [...answers].some(([id, text]) => text.trim() && counts(id)),
+    // for the page that comes after a reload; false when this browser does not keep it
+    keepAnswers() {
+      const typed = [...answers].filter(([, text]) => text.trim());
+      try { sessionStorage.setItem(KEPT, JSON.stringify(typed)); return true; } catch (e) { return !typed.length; }
+    },
   };
 }
