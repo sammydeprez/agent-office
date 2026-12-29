@@ -381,7 +381,7 @@ export function createOffice(container, { onSelect, colors = null } = {}) {
       view.az = Math.max(0.12, Math.min(1.45, drag.az - (e.clientX - drag.x) * 0.005)); resize();
     } else dom.style.cursor = pick(e) ? "pointer" : "grab";
   });
-  dom.addEventListener("pointerup", e => { if (drag && !moved && onSelect) onSelect(pick(e)); drag = null; });
+  dom.addEventListener("pointerup", e => { if (drag && !moved && onSelect) onSelect(pick(e) || near(e)); drag = null; });
   dom.addEventListener("wheel", e => {
     if (!e.ctrlKey && !e.metaKey) return;      // plain scrolling still scrolls the page
     e.preventDefault(); view.zoom = Math.max(0.7, Math.min(2.2, view.zoom * (e.deltaY < 0 ? 1.08 : 0.93))); resize();
@@ -393,6 +393,18 @@ export function createOffice(container, { onSelect, colors = null } = {}) {
     ray.setFromCamera(mouse, camera);
     const hit = ray.intersectObjects(scene.children, true).find(h => h.object.userData.agent);
     return hit ? hit.object.userData.agent : null;
+  }
+  // A name is small to tap on a phone, so a tap just beside one counts for the nearest. Done here and not with a
+  // bigger box around each name: the boxes would cover the names next to them.
+  function near(e) {
+    if (!narrow()) return null;
+    let best = null, at = 12;
+    for (const [name, el] of tagEls) {
+      const r = el.getBoundingClientRect();
+      const d = Math.hypot(Math.max(r.left - e.clientX, 0, e.clientX - r.right), Math.max(r.top - e.clientY, 0, e.clientY - r.bottom));
+      if (d <= at) { at = d; best = name; }
+    }
+    return best;
   }
 
   /* ---------- extras: a cat and a robot vacuum ---------- */

@@ -52,7 +52,6 @@ main > .office { overflow: hidden; display: grid; grid-template-columns: minmax(
   .office .line { min-height: 44px; }
   /* on a phone the room shows names, and a bubble only for who needs you: the list below says the rest */
   .office .tag.person:not(.blocked) span { display: none; }
-  .office .tag.person::after { content: ""; position: absolute; inset: -12px -6px; }
   .office .tag.person span { font-size: 10px; max-width: 120px; padding: 2px 7px; }
   .office .tag.person b { font-size: 9.5px; }
   .office .tag.person.pm b { max-width: min(110px, 29vw); }
