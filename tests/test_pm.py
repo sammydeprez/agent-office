@@ -1859,13 +1859,32 @@ class SlackTest(CustomerTest):
             self.fake.say("m%d" % n, ts=NOW - 5000 + n)
         everything = {"m%d" % n for n in range(150)}
         for big, lost, said in (({"m20"}, {"m20"}, "1 Slack message could not be read"),
-                                ({"m0", "m149"}, {"m0", "m148", "m149"}, "3 Slack messages could not be read"),
-                                # a page of one message after the hundredth does not exist
-                                ({"m100"}, {"m100", "m101"}, "2 Slack messages could not be read")):
+                                ({"m0", "m149"}, {"m0", "m149"}, "2 Slack messages could not be read"),
+                                # a page of one message after the hundredth does not exist, only from the other end
+                                ({"m100"}, {"m100"}, "1 Slack message could not be read")):
             self.fake.fits = lambda tool, rows: not any(r.get("text") in big for r in rows)
             got, position, meta = self.collect()
             self.assertEqual((everything - set(got), meta["incomplete"]), (lost, said))
             self.assertEqual(json.loads(position)["from"], NOW - DAY)
+        for n in range(150, 1000):      # further on not even half a page exists; the other end is read up to there
+            self.fake.say("m%d" % n, ts=NOW - 5000 + n)
+        self.fake.fits = lambda tool, rows: not any(r.get("text") == "m10" for r in rows) \
+            and len({r.get("text") for r in rows} & {"m900", "m903", "m905"}) < 2
+        self.slow(1.5)
+        for limit, lost, most in ((slack.LIMIT, 1, 95), (300, 17, 85)):         # and only when there is time for it
+            del self.fake.calls[:]
+            with mock.patch.object(slack, "LIMIT", limit):
+                got, _, meta = self.collect()
+            self.assertEqual((1000 - len(got), "incomplete" in meta), (lost, bool(lost)))
+            self.assertLess(len(self.fake.used("SLACK_SEARCH_MESSAGES")), most)
+        # not reached from both ends: once more, when there is a channel to leave out by now
+        self.fake.messages.clear()
+        for n in range(80):
+            self.fake.say("m%d" % n, "C8" if n >= 72 else "C1", ts=NOW - 5000 + n)
+        self.fake.fits = lambda tool, rows: len({r.get("text") for r in rows} & {"m39", "m40"}) < 2
+        with mock.patch.object(slack, "PAGES", 4):
+            got, _, meta = self.collect()
+        self.assertEqual((len(got), meta.get("incomplete")), (72, None))
         old = "5.000001"                            # in a thread from before the first day
         self.fake.messages.clear()
         self.fake.say("and?", thread=old)
@@ -2028,6 +2047,14 @@ class SlackTest(CustomerTest):
         self.assertEqual(len(self.collect()[0]), 150)
         self.assertLess(len(self.fake.used("SLACK_SEARCH_MESSAGES")), 75)
 
+        # more than the pages hold, and a new channel on every page: this day is worth more than five starts
+        self.fake.messages.clear()
+        for n in range(6000):
+            self.fake.say("n%d" % n, "C1" if n % 10 == 0 else "C8%02d" % (n % (1 + min(n // 16, 24))), ts=NOW - 9000 + n)
+        self.slow(3)
+        got, _, meta = self.collect()
+        self.assertEqual((len(got), meta.get("incomplete")), (600, None))
+
         with mock.patch.object(slack, "PAGES", 2):          # 64 messages at most: without the channel all of mine fit
             # the channel is seen at once, or mostly in the part that the pages do not reach
             for total, noise, calls in ((90, range(0, 90, 3), 5), (70, (*range(32, 38), 50), 8)):
@@ -2063,9 +2090,10 @@ class SlackTest(CustomerTest):
         self.assertTrue(1 < runs < 10, runs)
         self.assertLessEqual(mine, {r["text"] for r in self.s.records()})
 
-        # what was known stays known in a run that learns nothing, and a run that gets nowhere forgets nothing
+        # a run that learns nothing keeps what was known, at half the count, so that a channel that went quiet gives up its
+        # place; a run that gets nowhere changes nothing
         start = json.dumps({"from": NOW - DAY, "left_out": {"C800": "other-c800"}, "busy": {"C800": 90}})
-        for limit, kept in ((6, json.loads(start)), (0, None)):
+        for limit, kept in ((6, {**json.loads(start), "busy": {"C800": 45}}), (0, None)):
             with mock.patch.object(slack, "LIMIT", limit), self.assertRaises(http.SourceError) as caught:
                 self.collect(start, now)
             self.assertEqual(caught.exception.position and json.loads(caught.exception.position), kept)
@@ -2160,6 +2188,15 @@ class SlackTest(CustomerTest):
                 got, _, meta = self.collect()
             self.assertEqual((len(got), meta.get("incomplete"), limited), (read, said, [1]))
 
+        # when every call is slow there is only time to start over right after the first page
+        self.fake.messages.clear()
+        for n in range(100):
+            self.fake.say("n%d" % n, "C1" if n % 5 == 4 else "C8", ts=NOW - 5000 + n, filed=slack_day(NOW))
+        self.slow(5)
+        with mock.patch.object(slack, "PAGES", 2), mock.patch.object(slack, "LIMIT", 215):
+            got, _, meta = self.collect()
+        self.assertEqual((len(got), meta.get("incomplete")), (20, None))
+
         # the first page from the other end is not the first page of the day: that takes time again
         self.fake.messages.clear()
         for n in range(80):         # too many for the pages, and without the channel at the end not too many
@@ -2237,6 +2274,13 @@ class SlackTest(CustomerTest):
         for name in ("taken", "x from:me"):                         # the new name may not be used
             self.assertEqual(busy(8, name)[0], {})
             busy(8, "new-name")
+        self.fake.messages.clear()
+        for n in range(100):            # renamed during the day, when it was not worth starting over for yet
+            self.fake.say("m%d" % n if n not in (3, 5, 40) else "noise", "C1" if n not in (3, 5, 40) else "C8", NOW + 10 * DAY - 5000 + n)
+            self.fake.messages[-1]["channel"]["name"] = "old-name" if n < 40 else "caf\u00e9"
+        got, position, meta = self.collect(None, NOW + 10 * DAY)
+        self.assertEqual((len(got), meta.get("incomplete"), json.loads(position)["left_out"]), (97, None, {}))
+        self.fake.messages.clear()
         for day, name in ((0, "new-name"), (1, "old-name"), (2, "new-name")):      # another name on every day read: the last one stays
             for n in range(100):
                 self.fake.say("noise", "C8", NOW + (20 + day) * DAY - 9000 + n)
