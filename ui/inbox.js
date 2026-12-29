@@ -5,6 +5,10 @@ import { h, age, dayClock, place, once } from "./dom.js";
 import { SOURCES, GROUPS } from "../followups.js";
 import { createReading } from "./reading.js";
 import { createDrafts } from "./drafts.js";
+import { guard } from "./guard.js";
+
+export { guard };          // ui/send.js takes it from here
+const UNDO_FOR = 3600 * 1000;
 
 export const INBOX_PARTS = [["waiting_on_you", "Waiting on you"], ["to_do", "To do"], ["waiting_on_them", "Waiting on others"], ["news", "News"]];
 const many = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
@@ -28,10 +32,12 @@ export function elsewhere(d, customer) {
   return `${many(waiting.length, "agent")} stopped ${where}.`;
 }
 
-// After an action has moved the page on, a second click would act on what nobody has read yet
-export function guard(now = () => Date.now()) {
-  let until = 0;
-  return { moved: () => { until = now() + 1000; }, quiet: () => now() < until };
+// what it takes to show one open question, for a button of another view; nothing when it is not open
+export function opening(d, customer, id) {
+  const q = d && d.questions.open.find(x => x.id === id);
+  if (!q) return undefined;
+  return { selected: { key: "q:" + q.id, kind: q.ask ? "agent" : "told", customer: q.customer || "" },
+           otherCustomer: !!customer && (q.customer || "") !== customer, group: q.ask ? "agents" : "finished" };
 }
 
 /* The groups of one part, in order. `count` is what the filter shows: not the older, finished or closed ones.
@@ -76,13 +82,31 @@ export function createInbox(ctx) {
   const unfolded = new Set(), rowEls = new Map(), heads = new Map(), checks = new Map();
   const pending = new Set();                     // keys with a click on its way
   const held = guard(), drafts = createDrafts();
+  const forgets = new Map();                     // question id -> drops the half-typed answer when Undo is over
+  let closing = false, dimmed = 0;
+
+  /* ---------- what has to wait after the page moved on by itself ---------- */
+  // buttons that are held back look like it
+  function dim(ms) {
+    clearTimeout(dimmed);
+    el.classList.toggle("held", ms > 0);
+    if (ms) dimmed = setTimeout(() => el.classList.remove("held"), ms);
+  }
+  function slide(fromElsewhere) { held.moved(fromElsewhere); dim(1000); }
+  function chose() { held.chose(); dim(0); }
+  const locked = () => held.locked(phone.matches), rowsHeld = () => held.rows(phone.matches);
 
   /* ---------- the list column ---------- */
   const filters = h("div", { class: "parts", role: "group", "aria-label": "Part of the inbox" },
     INBOX_PARTS.map(([id, name]) => h("button", { type: "button", "data-part": id, onclick: () => choosePart(id) }, name, h("span", {}))));
   const box = h("input", { type: "search", placeholder: "Search", "aria-label": "Search", oninput: () => { search = box.value; render(); } });
   const problems = h("details", { class: "problems" }), groups = h("div", { class: "groups" }), checked = h("div", { class: "checked" });
-  const showAll = h("button", { type: "button", onclick: () => { if (!held.quiet()) ctx.choose(""); } });
+  const showAll = h("button", { type: "button", onclick: () => {
+    if (rowsHeld()) return;
+    ctx.choose("");
+    const first = flat(view())[0];
+    if (first) focusRow(first.key);              // this button is gone now
+  } });
   const other = h("p", { class: "other" }, showAll);
   const list = h("div", { class: "list" }, filters, h("label", { class: "find" }, box), other, problems, groups, checked);
 
@@ -92,10 +116,11 @@ export function createInbox(ctx) {
     act: (row, action, more) => act(row, action, more),
     send: (row, path, body, label, done) => send(row, path, body, label, done),
     dismiss: row => send(row, "/api/dismiss", { id: row.q.id }, "It was not closed", "Closed. Nothing was sent.",
-      () => (held.quiet() ? false : void undismiss(row))),
+      () => (held.quiet(400) ? false : void undismiss(row))),
     say: (message, undo) => ctx.toast(message, undo),
-    dismissed: () => { held.moved(); selected = null; closePane(); render(); },
-    quiet: () => held.quiet(),
+    dismissed: () => { slide(); selected = null; closePane(); render(); },
+    changed: key => { if (paneShows(key)) slide(); },        // another prompt in the same place
+    locked,
     drafts,
     redraw: () => render(),
   });
@@ -155,7 +180,7 @@ export function createInbox(ctx) {
     const now = flat(view()).filter(r => r.kind !== "mine" && r.kind !== "closed"), at = order.indexOf(key);
     const next = [...order.slice(at + 1), ...order.slice(0, at).reverse()].map(k => now.find(r => r.key === k)).find(Boolean);
     selected = null;
-    held.moved();
+    slide();
     const free = isFree();
     if (phone.matches) closePane();
     else if (next) select(next, false);
@@ -169,11 +194,15 @@ export function createInbox(ctx) {
     row.focus({ preventScroll: true });
     row.scrollIntoView({ block: "nearest" });
   }
-  // after a failure the button you pressed has the focus again
-  const refocus = pressed => { if (pressed && pressed.isConnected && document.activeElement === document.body) pressed.focus({ preventScroll: true }); };
+  // after a failure the button you pressed has the focus again; a new prompt has new buttons, so then its title
+  const refocus = (pressed, key) => {
+    if (document.activeElement !== document.body) return;
+    if (pressed && pressed.isConnected) pressed.focus({ preventScroll: true });
+    else if (paneShows(key)) reading.focusTitle();
+  };
   // what you just took back is what you look at
   function showAgain(row, inPart, kind) {
-    held.moved();
+    slide();
     part = inPart;
     selected = { key: row.key, kind, customer: row.customer };
     render();
@@ -182,7 +211,7 @@ export function createInbox(ctx) {
   const order = () => flat(view()).map(r => r.key);
   // one click on an item. A failure always shows: at the item while it is open, else in the line under the header.
   async function act(row, action, more = {}) {
-    if (held.quiet() || pending.has(row.key)) return;
+    if ((action === "reopen" ? held.quiet(400) : locked()) || pending.has(row.key)) return;
     const before = order(), visit = ctx.visits(), pressed = document.activeElement;
     pending.add(row.key); reading.failed(row.key, ""); render();
     const r = await (action === "reopen" ? lists.undo(row.item) : lists.act(row.item, action, more));
@@ -193,7 +222,7 @@ export function createInbox(ctx) {
         showAgain(row, row.item.part, "item");
       } else {
         ctx.toast(more.toast || (action === "not_mine" ? "Marked as not yours" : row.item.source === "jira" ? "Done here, not changed in Jira" : "Done"),
-          () => (held.quiet() ? false : void act({ ...row, kind: "mine" }, "reopen")));
+          () => (held.quiet(400) ? false : void act({ ...row, kind: "mine" }, "reopen")));
         advance(row.key, before);
       }
     } else if (visit === ctx.visits()) {      // else the lists have told it already
@@ -201,42 +230,51 @@ export function createInbox(ctx) {
       else ctx.failed(row.customer, `"${more.name || { done: "Done", not_mine: "Not mine", reopen: "Undo" }[action]}" was not saved for "${row.text}": ${r.error}`);
     }
     render();
-    if (!r.ok) refocus(pressed);
+    if (!r.ok) refocus(pressed, row.key);
   }
   // a click on a question. `done` is what to say when it worked and the question goes
   async function send(row, path, body, label, done, undo) {
-    // an answer goes only to the question whose button was on the screen
-    if (held.quiet() || pending.has(row.key) || (path === "/api/answer" && body.id !== row.q.id)) return false;
+    // an answer goes only to the question whose button was on the screen. Show in Herdr changes nothing, so it never waits
+    if ((path !== "/api/focus" && locked()) || pending.has(row.key) || (path === "/api/answer" && body.id !== row.q.id)) return false;
     const before = order(), pressed = document.activeElement;
     pending.add(row.key); reading.failed(row.key, ""); render();
     const r = await ctx.post(path, body);
-    if (r.ok) await ctx.tick();
+    // a refused answer too: there may be another prompt by now, or no question any more
+    if (r.ok || path === "/api/answer") await ctx.tick();
     pending.delete(row.key);
     if (!r.ok) {
       const why = r.error || "Failed";
-      if (paneShows(row.key)) reading.failed(row.key, why);
+      if (paneShows(row.key) && find(row.key)) reading.failed(row.key, why);
       else ctx.failed(row.customer, `${label} for ${row.who}: ${why}`);
-    } else if (done) { reading.forgetAnswer(row.q.id); ctx.toast(done, undo); advance(row.key, before); }
+    } else if (done) {
+      // after Undo of Dismiss the half-typed answer is still wanted; it goes when that hour is over
+      if (path === "/api/dismiss") forgets.set(row.q.id, setTimeout(() => reading.forgetAnswer(row.q.id), UNDO_FOR));
+      else reading.forgetAnswer(row.q.id);
+      ctx.toast(done, undo); advance(row.key, before);
+    }
     render();
-    if (!r.ok) refocus(pressed);
+    if (!r.ok) refocus(pressed, row.key);
     return !!r.ok;
   }
   async function closeAll(list) {
-    if (held.quiet()) return;
+    if (closing || locked() || rowsHeld()) return;
+    closing = true;
     let closed = 0;
     for (const r of list) {
       const got = await ctx.post("/api/dismiss", { id: r.q.id });
       if (!got.ok) ctx.failed(r.customer, `"Close all" did not close ${r.who}: ${got.error || "Failed"}`);
       else closed++;
     }
-    if (selected && list.some(r => r.key === selected.key)) { selected = null; held.moved(); }      // closed by you, not elsewhere
+    if (selected && list.some(r => r.key === selected.key)) { selected = null; slide(); }      // closed by you, not elsewhere
     await ctx.tick();
+    closing = false;
     if (closed) ctx.toast(`${closed} closed. Nothing was sent.`);
     render();
   }
   async function undismiss(row) {
     const r = await ctx.post("/api/undismiss", { id: row.q.id });
     if (!r.ok) return ctx.failed(row.customer, `Undo did not work for ${row.who}: ${r.error || "Failed"}`);
+    clearTimeout(forgets.get(row.q.id));
     await ctx.tick();
     ctx.toast("Back on the list");
     showAgain(row, "waiting_on_you", row.kind);
@@ -247,7 +285,7 @@ export function createInbox(ctx) {
     const id = part + ":" + g.id;
     let e = heads.get(id);
     if (!e) {
-      const title = h("span", {}), toggle = h("button", { type: "button", class: "link" }), all = h("button", { type: "button", class: "link" }, "Close all");
+      const title = h("span", {}), toggle = h("button", { type: "button", class: "link" }), all = h("button", { type: "button", class: "link all" }, "Close all");
       e = { box: h("div", { class: "gh" }, h("h2", {}, title), h("div", {}, all, toggle)), title, toggle, all };
       toggle.onclick = () => { if (!unfolded.delete(id)) unfolded.add(id); render(); };
       heads.set(id, e);
@@ -269,7 +307,8 @@ export function createInbox(ctx) {
       rowEls.set(r.key, e);
     }
     e.onclick = event => {
-      if (held.quiet()) return;
+      if (rowsHeld()) return;
+      chose();
       select(r, true);
       if (event.detail === 0) reading.focusTitle();      // opened with the keyboard
     };
@@ -384,6 +423,8 @@ export function createInbox(ctx) {
   document.addEventListener("keydown", e => {
     if (el.hidden || !d || e.metaKey || e.ctrlKey || e.altKey) return;
     const t = e.target;
+    // a key held down presses a button once, not again each time the button gets the focus back
+    if (e.repeat && e.key === "Enter" && t.closest && t.closest("button")) return e.preventDefault();
     if (e.key === "Escape" && !e.defaultPrevented && selected && reading.el.contains(t)) {
       e.preventDefault();
       if (phone.matches) closePane(); else focusRow(selected.key);
@@ -396,17 +437,43 @@ export function createInbox(ctx) {
       const next = shown[at < 0 ? 0 : at + (e.key === "ArrowDown" ? 1 : -1)];
       e.preventDefault();
       if (!next) return;
+      chose();
       select(next, false);
       rowEls.get(next.key).focus({ preventScroll: true });
       rowEls.get(next.key).scrollIntoView({ block: "nearest" });
-    } else if (e.key === "Enter" && t === document.body && selected && !held.quiet()) {
+    } else if (e.key === "Enter" && t === document.body && selected && !rowsHeld()) {
       const r = find(selected.key);
-      if (r) { e.preventDefault(); select(r, true); reading.focusTitle(); }
+      if (r) { e.preventDefault(); chose(); select(r, true); reading.focusTitle(); }
     }
   });
 
+  // on a phone the message is a line under the header: when it comes or goes, the buttons of an open item move
+  const message = document.getElementById("toast");
+  if (message) new MutationObserver(() => { if (phone.matches && !el.hidden && el.classList.contains("open")) slide(); })
+    .observe(message, { attributes: true, attributeFilter: ["hidden"] });
+
+  // For a button of another view ("Answer in Inbox"): shows exactly this question, or does nothing and says false.
+  // Its buttons were never seen and a double click lands on them, so everything waits the full second.
+  function openQuestion(id) {
+    d = ctx.state() || d;                        // the inbox is not updated while another view is shown
+    const found = opening(d, ctx.customer(), id);
+    if (!found) return false;
+    slide(true);
+    if (found.otherCustomer) ctx.choose("");
+    box.value = search = "";
+    part = "waiting_on_you";
+    unfolded.add(part + ":" + found.group);
+    selected = { ...found.selected };
+    render();
+    openPane();
+    // after the caller has shown the inbox, when it had not yet
+    queueMicrotask(() => { rowEls.get(found.selected.key)?.scrollIntoView({ block: "nearest" }); reading.focusTitle(); });
+    return true;
+  }
+
   return {
     el,
+    openQuestion,
     update(next) { d = next; render(); },
     show() { render(); },
   };

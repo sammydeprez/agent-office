@@ -1,7 +1,8 @@
 // What the inbox lists and counts. Run by tests/test_page.py.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { rows, standing, elsewhere, guard } from "../ui/inbox.js";
+import { rows, standing, elsewhere, opening } from "../ui/inbox.js";
+import { guard } from "../ui/guard.js";
 import { createDrafts } from "../ui/drafts.js";
 
 const question = (id, askedAt, more) => ({ id, name: "Bo" + id, address: "t" + id, kind: "blocked", ask: true, title: "Question " + id, askedAt, customer: "acme", ...more });
@@ -78,14 +79,32 @@ test("agents_of_another_customer_are_named", () => {
   assert.equal(elsewhere(state([question(3, 3, { customer: "globex" })]), "globex"), "");
 });
 
-test("nothing_can_be_pressed_for_a_second_after_the_page_moved_on", () => {
+test("a_second_click_never_sends_on_what_you_did_not_choose", () => {
   let clock = 5000;
-  const g = guard(() => clock);
-  assert.equal(g.quiet(), false);
-  g.moved();
-  for (const later of [0, 120, 300, 600, 900]) { clock = 5000 + later; assert.equal(g.quiet(), true, `${later} ms`); }
-  clock = 6000;
-  assert.equal(g.quiet(), false);
+  const g = guard(() => clock), at = ms => { clock = 5000 + ms; };
+  const held = () => [g.locked(false), g.locked(true), g.rows(false), g.rows(true), g.quiet(400)];
+  assert.deepEqual(held(), [false, false, false, false, false]);
+  g.moved();                                          // an action, and the next item slid in
+  for (const later of [0, 120, 300]) { at(later); assert.deepEqual(held(), [true, true, false, true, true], `${later} ms`); }
+  for (const later of [400, 600, 900]) { at(later); assert.deepEqual(held(), [true, true, false, false, false], `${later} ms`); }
+  at(1000); assert.deepEqual(held(), [false, false, false, false, false]);
+  at(0); g.moved(); at(100); g.chose();               // he picked it himself: at once, on a phone after 0.4 s
+  assert.deepEqual([g.locked(false), g.locked(true)], [false, true]);
+  at(400); assert.equal(g.locked(true), false);
+  at(0); g.moved(true);                               // opened from another view: the rows wait too, everywhere
+  for (const later of [0, 500, 999]) { at(later); assert.deepEqual([g.locked(false), g.locked(true), g.rows(false), g.rows(true)], [true, true, true, true], `${later} ms`); }
+  at(1000); assert.deepEqual([g.locked(false), g.rows(false)], [false, false]);
+});
+
+test("one_question_is_opened_by_its_id_wherever_it_is", () => {
+  const d = state([question(1, 1), question(2, 2, { customer: "globex" }), question(3, 3, { ask: false, customer: "" })]);
+  assert.deepEqual(opening(d, "", "1"), undefined, "an id is what the server gave, not a lookalike");
+  assert.deepEqual(opening(d, "", 1), { selected: { key: "q:1", kind: "agent", customer: "acme" }, otherCustomer: false, group: "agents" });
+  assert.equal(opening(d, "acme", 2).otherCustomer, true);
+  assert.equal(opening(d, "globex", 2).otherCustomer, false);
+  assert.deepEqual(opening(d, "acme", 3), { selected: { key: "q:3", kind: "told", customer: "" }, otherCustomer: true, group: "finished" });
+  assert.equal(opening(d, "", 4), undefined, "not open any more");
+  assert.equal(opening(null, "", 1), undefined);
 });
 
 test("a_changed_draft_goes_an_hour_after_closing_or_after_30_days", () => {

@@ -16,9 +16,9 @@ export function createReading(ctx, on) {
   const errors = new Map(), dates = new Map(), full = new Set();
   let pane = null;                           // { key, kind, update(row, d), row }
   const { changed, keep } = on.drafts;
-  // the buttons of a pane that has just taken the place of another one do nothing for a moment
+  // what slid in by itself does not send or save yet; "free" buttons do neither
   el.addEventListener("click", e => {
-    if (on.quiet() && e.target.closest(".do button, .pick button, .until button")) { e.preventDefault(); e.stopPropagation(); }
+    if (on.locked() && e.target.closest(".do button:not(.free), .pick button, .until button")) { e.preventDefault(); e.stopPropagation(); }
   }, true);
 
   const back = () => h("button", { type: "button", class: "back", onclick: on.back }, "‹ Inbox");
@@ -37,7 +37,7 @@ export function createReading(ctx, on) {
     const note = h("p", { class: "mid" }), pick = h("div", { class: "pick" }), err = h("p", { class: "err", role: "alert" });
     const area = h("textarea", { "aria-label": "Your reply to " + row.who });
     const label = h("label", {}, "Your reply. It is typed into this terminal and sent with Enter.", area);
-    const sendBtn = button("Send answer", "main"), focus = button("Show in Herdr"), dismiss = button("Dismiss", "soft"), mute = button("", "soft");
+    const sendBtn = button("Send answer", "main"), focus = button("Show in Herdr", "free"), dismiss = button("Dismiss", "soft"), mute = button("", "soft");
     const keeps = h("p", { class: "mid why", id: "dismiss-does" }), wait = h("p", { class: "mid wait", role: "status" });
     dismiss.setAttribute("aria-describedby", keeps.id);
     mute.title = "No pushes for this session until you unmute it or it ends.";
@@ -47,8 +47,11 @@ export function createReading(ctx, on) {
     more.onclick = () => { if (!full.delete(id)) full.add(id); on.redraw(); };
     const node = h("article", {}, back(), h("div", {}, meta, title), h("div", { class: "term" }, screen, more), note, pick, label,
       h("div", { class: "do" }, sendBtn, focus, dismiss, mute, keeps, wait, err));
+    let mark;                                  // of the prompt that the choices are for
     return { node, update(row, d) {
       const q = row.q, blocked = q.kind === "blocked";
+      if (mark !== undefined && mark !== q.mark) on.changed(row.key);
+      mark = q.mark;
       const ticket = (d.agents || []).flatMap(a => a.now).find(e => e.via === "terminal" && e.address === q.address && e.ticket !== q.address && e.ticket !== row.who);
       set(meta, [[row.who, row.customerName].filter(Boolean).join(", "), [ticket && ticket.ticket, "terminal " + q.address].filter(Boolean).join(", "),
                  `${q.ask ? "waiting" : "finished"} ${age(q.askedAt, d.now)}`].join(" · "));
@@ -63,8 +66,9 @@ export function createReading(ctx, on) {
       const own = (q.options || []).length ? [...q.options.map(o => [`${o.key}. ${o.label}`, o.key]), ["Esc (cancel)", "esc"]] : null;
       const choices = q.viewOnly || !blocked ? [] : own || PLAIN_KEYS;
       pick.hidden = !choices.length; pick.classList.toggle("keys", !own);
-      once(pick, [choices, row.who], () => [own || !choices.length ? null : h("span", { class: "mid" }, "Press:"),
-        ...choices.map(([text, key]) => h("button", { type: "button", onclick: () => on.send(pane.row, "/api/answer", { id, keys: [key] },
+      // another prompt has new buttons, so a press that began on the old ones is void
+      once(pick, [choices, row.who, q.mark], () => [own || !choices.length ? null : h("span", { class: "mid" }, "Press:"),
+        ...choices.map(([text, key]) => h("button", { type: "button", onclick: () => on.send(pane.row, "/api/answer", { id, keys: [key], mark: q.mark },
           `"${text}" was not sent`, "Answer sent to " + pane.row.who) }, text))].filter(Boolean));
       label.hidden = sendBtn.hidden = blocked || q.viewOnly;
       set(keeps, q.ask ? "Dismiss takes it off the list. The agent keeps waiting." : "Dismiss takes it off the list.");
@@ -85,7 +89,7 @@ export function createReading(ctx, on) {
   function item(row) {
     const meta = h("p", { class: "meta" }), title = h("h2", { tabindex: "-1" }), said = h("div", { class: "said" }), status = h("p", { class: "mid" });
     const area = h("textarea", {}), label = h("label", {}, h("span", {}), area);
-    const main = button("", "main"), done = button("Done"), tomorrow = button("Tomorrow", "soft"), when = button("Pick a date", "soft"), not = button("Not mine", "soft"), undo = button("Undo");
+    const main = button("", "main free"), done = button("Done"), tomorrow = button("Tomorrow", "soft"), when = button("Pick a date", "soft free"), not = button("Not mine", "soft"), undo = button("Undo");
     const day = h("input", { type: "date", "aria-label": "Hide until" }), hide = h("button", { type: "submit", class: "b main" }, "Hide");
     const form = h("form", { class: "until", novalidate: "" }, h("span", { class: "mid" }, "Hide until"), day, hide);
     const err = h("p", { class: "err", role: "alert" }), here = h("p", { class: "mid why", id: "only-here" }, ONLY_HERE);
@@ -157,7 +161,7 @@ export function createReading(ctx, on) {
       h("p", {}, q ? "It was closed or answered elsewhere: in its terminal, or in another window."
         : "It was closed or changed elsewhere: by a check, or in another window or on another device."),
       text ? h("label", {}, q ? "What you had typed" : "Your changed draft", area) : null,
-      h("div", { class: "do" }, text ? button("Copy", "main", () => copy(area, "Copied. Nothing was sent.")) : null, button("Close", "", on.dismissed)));
+      h("div", { class: "do" }, text ? button("Copy", "main free", () => copy(area, "Copied. Nothing was sent.")) : null, button("Close", "free", on.dismissed)));
   }
 
   return {
