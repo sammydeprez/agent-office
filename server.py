@@ -1050,11 +1050,33 @@ def agent_lines(item):
             lines, sent = lines[:last], sent[:-1]
     if not sent:
         return lines
-    start = sent[-1] + 1
-    while start < len(lines) and lines[start][:1].isspace() and lines[start].strip() \
-            and not BLOCK_RE.match(lines[start].strip()):       # his prompt goes on
-        start += 1
-    return lines[start:]
+    after = lines[sent[-1] + 1:]
+    spoke = next((i for i, l in enumerate(after) if l.startswith(OUTPUT)), None)
+    if spoke is not None:
+        return after[spoke:]
+    # no mark of the agent: what is empty or indented like his prompt can all be his, so it is not used
+    start = next((i for i, l in enumerate(after) if l.strip() and not l.startswith("  ")), len(after))
+    if item["kind"] == "blocked":
+        start = min(start, asked_above_choices(after))
+    return after[start:]
+
+
+def asked_above_choices(lines):
+    """Where the paragraph directly above a menu's choices starts: that one is the agent's. A command and
+    the reason for it, as Codex shows them, may stand in between. Without a menu: the end of the lines."""
+    choices = [(i, OPTION_RE.match(l).group(1), l) for i, l in enumerate(lines) if OPTION_RE.match(l)]
+    firsts = [i for i, key, _ in choices if key == "1"]
+    # a menu marks its chosen line, a numbered list that the user typed does not
+    if not firsts or not any(l.lstrip().startswith(MARKED) for _, _, l in choices):
+        return len(lines)
+    at = firsts[-1]
+    while True:
+        while at and not lines[at - 1].strip():
+            at -= 1
+        while at and lines[at - 1].strip():
+            at -= 1
+        if not at or not lines[at].strip().startswith(("$ ", "Reason:")):
+            return at
 
 
 def question_title(item) -> str:
@@ -1064,13 +1086,14 @@ def question_title(item) -> str:
     paragraphs = [[]]
     for line in agent_lines(item):
         line = line.strip()
-        apart = not line or line.startswith(MARKED) or BORDER_RE.match(line) or TIMER_RE.match(line)
+        apart = not line or line.startswith(MARKED) or BORDER_RE.match(line) or TIMER_RE.match(line) \
+            or item["kind"] == "blocked" and OPTION_RE.match(line)       # a choice is not what is asked
         if apart or BLOCK_RE.match(line):
             paragraphs.append([])
         if not apart:
             paragraphs[-1].append(line)
     for paragraph in reversed(paragraphs):
-        for sentence in reversed(re.split(r"(?<=[.!?])\s+", " ".join(paragraph))):
+        for sentence in reversed(re.split(r"(?<=[.!?])(?<!e\.g\.)(?<!i\.e\.)\s+", " ".join(paragraph))):
             if re.search(r"\w.*\?[\"')*_`]*$", sentence):
                 title = sentence[:sentence.rindex("?") + 1].lstrip(PROMPT_MARKS)
                 return title if len(title) <= 140 else title[:139] + "…"

@@ -277,6 +277,22 @@ class TitleTest(unittest.TestCase):
         approval = ("› run the tests?\n\n  Would you like to run this command?\n\n  $ npm test\n\n"
                     "› 1. Yes, proceed (y)\n  2. No (esc)")
         self.assertEqual(self.title(approval, "blocked", tool="codex"), "Would you like to run this command?")
+        # a prompt of his with a blank line or a list in it
+        done = "\n\n● Done, two pages now. Let me know if I should cut more."
+        paragraphs = "❯ Fix the login page.\n\n  Also, can the tests run faster?"
+        dialog = "\n\n● Bash(rm -rf build)\n\n Delete 14 files [y/N]"
+        for screen, kind in ((paragraphs + done, "reply"), ("❯ Two things:\n  1. Why is it slow?\n  2. Can it be shorter?" + done, "reply"),
+                             (paragraphs.replace("❯", "›") + done.replace("●", "•"), "reply"),
+                             ("❯ Clean up.\n\n  Can you also drop the cache?" + dialog, "blocked"),
+                             # nothing of the agent's follows: it cannot be told from his, so it is not used
+                             (paragraphs, "reply"), ("❯ Clean up.\n\n  Can you also drop the cache?", "blocked")):
+            fallback = "Stopped on a prompt" if kind == "blocked" else "Waits for your reply"
+            self.assertEqual(self.title(screen, kind), fallback, screen)
+        # the choices of a stopped prompt and the question above them are the agent's, not so an earlier one of his
+        menu = "\n\n› 1. Yes\n  2. No, why?"
+        self.assertEqual(self.title("› Clean up.\n\n  Delete the cache?" + menu, "blocked"), "Delete the cache?")
+        self.assertEqual(self.title("› Can it go?\n\n  Delete the cache" + menu, "blocked"), "Stopped on a prompt")
+        self.assertEqual(self.title("● Delete the cache?\n ❯ 1. Yes\n   2. No, why?", "blocked"), "Delete the cache?")
         # a hook gives the agent's message alone: a quote in it is no prompt of his
         self.assertEqual(self.title("Shall I send this?\n\n> Hi Anna, it is live.", viewOnly=True), "Shall I send this?")
 
@@ -288,6 +304,7 @@ class TitleTest(unittest.TestCase):
                          "Do you want to allow Claude to fetch docs.example.com?")
         self.assertEqual(self.title("All tests pass. " * 12 + "Shall I merge it? (yes/no)"), "Shall I merge it?")
         self.assertEqual(self.title("● **Shall I merge it?**"), "Shall I merge it?")
+        self.assertEqual(self.title("Shall I add a shop page, e.g. basket?"), "Shall I add a shop page, e.g. basket?")
         for above in ("A heading\n\n", "- a point\n● ", "─" * 20 + "\n"):
             self.assertEqual(self.title(above + "Shall I merge it?"), "Shall I merge it?", above)
 
