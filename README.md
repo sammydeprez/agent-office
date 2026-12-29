@@ -1,16 +1,17 @@
 # Agent office
 
-A local page that shows what your coding agents are doing, as a small 3D office, and lets
-you answer the ones that wait on you, also from your phone. It follows Claude Code, Codex
-and Antigravity sessions.
+A local page that shows what your coding agents are doing and lets you answer the ones that
+wait on you, also from your phone: one inbox, a small 3D office, and your sessions and
+tickets. It follows Claude Code, Codex and Antigravity sessions.
 
-![A few seconds of the office: agents walk to their desks, the cat does its round](docs/office.gif)
+![The inbox: two stopped agents and messages from people, and an agent's prompt with its choices](docs/inbox.png)
 
-![The office view: agents at their desks, with who needs you and the latest reports](docs/office.png)
+![The office view: agents at their desks on a blue ground, with who is stopped and who works](docs/office.png)
 
 ## Quick start
 
-You need Python 3.9 or newer and nothing else.
+You need Python 3.9 or newer and nothing else, and a browser from Safari 17.5 or Chrome 123
+on.
 
 ```sh
 git clone https://github.com/sammydeprez/agent-office && cd agent-office
@@ -32,41 +33,41 @@ but cannot type into a terminal.
 
 ## The views
 
-- **Office**: every agent at a desk. You see who is working, who wrote a report, who is on a
-  break and who needs you.
-- **Needs you**: the questions that wait on you, answered with the prompt's own choices or
-  a reply box. A session that ended its turn without asking anything sits in a quiet list
-  below, with no push and not in the badge; the office judges that from its last lines (a
-  question mark, numbered choices, words such as "should I"). Any card can be closed without
-  an answer, and a session's pushes can be muted.
-  Under **Your sessions** you read a session's recent output, send it a message, press Esc
-  in it or end it. **Start a new session** runs your agent in a repo, with saved tasks as
-  templates. A click on a ticket opens its brief and reports, and can send a message about
-  it to a session. Beside it: failed reports, sessions that work unusually long, board
-  lines that wait on you, and the question log. With **answer here** in the Office view the
-  question cards sit beside the room, so you answer without leaving it.
+Four views: in the header on a computer, at the bottom on a phone.
 
-- **Follow-ups** (only when you have [customers](#customers-and-follow-ups)): what waits on
-  you, what you wait for, what is still to do and what is new for one customer, with a draft
-  reply to copy.
-- **Board**: every agent session on one line, the ones that need you first, and the tickets
-  of the last 7 days in columns by their newest report: briefed, in progress, failed or
-  blocked, passed, and quiet (no Status line and untouched for a day). Each repo has a
-  colour and a filter chip; below the columns, every report per ticket.
-- **Today**: a timeline of the day. Briefs and reports as the agents write them, each
-  question with how long it waited for your answer, the totals, what the last night
-  delivered, the last 7 days, and the spend per project and per ticket.
-- **Settings**: light or dark and the view the page opens on, kept in your browser; the team;
-  and the last 300 hook events as the tools sent them (tool, event, session, folder, never a
+- **Inbox**: everything that waits on you, in one list. First the agents that are stopped
+  until you answer, the longest wait first, then messages from people (with
+  [customers](#customers-and-follow-ups)), the newest first. Folded below: what is older than
+  two weeks, and sessions that ended their turn without asking anything, with no push and
+  not in the badge; the office judges that from the last lines (a question mark, numbered
+  choices, words such as "should I"). A stopped prompt is answered with its own choices, or
+  with plain keys when the screen shows none; a finished session that asks something gets a
+  reply box. Right before keys are typed the office reads the terminal again, and sends
+  nothing when the prompt has changed or cannot be read. You can also dismiss a question
+  without an answer, show it in Herdr, or mute that session's pushes. On a computer the up
+  and down arrows move through the list, Enter opens and `/` goes to the search field.
+- **Office**: every agent at a desk, and one panel that says who is stopped and who works on
+  what. A click on an agent in the room shows its details; a click on a stopped one's line in the
+  panel opens its question in the Inbox.
+- **Work**: what passed today, what stands failed or blocked, and the spend; your sessions, where you read a
+  session's recent output, send it a message, press Esc in it or end it; the tickets of the
+  last 7 days by where they stand (failed or blocked, in progress, briefed, passed, quiet),
+  each with its brief and reports and a message about it to a session; **Start a new
+  session**, which runs your agent in a repo, with saved tasks as templates; and, folded
+  under **History**, today's timeline, waiting times, the last night, the last 7 days, spend
+  per project and ticket, the question log and every report per ticket.
+- **Settings**: light, dark or as your device, and the view the page opens on, kept in your
+  browser; the Slack channels of each customer; the team; a test push; and under Advanced
+  the last 300 hook events as the tools sent them (tool, event, session, folder, never a
   prompt or a reply), for when a session does not show up.
 
-![The needs-you view: an open question, failed reports, spend and tickets](docs/needs.png)
+![The Work view in the light look: sessions, and tickets with two failed or blocked](docs/work.png)
 
-![The Today view: totals, waiting times and a timeline of reports](docs/today.png)
+<img src="docs/phone.png" width="300" alt="The inbox on a phone, with the four views at the bottom">
 
 The page updates by itself: the server pushes the new state right after every agent event.
 
-The screenshots show made-up projects.
+The pictures show made-up projects.
 
 There is no build step and no dependency to install: Python 3.9 or newer, plus `jq` and
 `curl` for the two small shell scripts. Three.js is included in `vendor/`.
@@ -186,45 +187,51 @@ A subagent whose type is not on the roster visits as a guest.
 `start.templates` holds the saved tasks for **Start a new session**, as
 `[{ "name", "task" }]`. The page writes them for you with **Save as template**.
 
-`themes` gives the room colours of your own, to pick on the Settings page:
+The page is light or dark as your device is, unless you choose one on the Settings page.
+`themes` gives the 3D room colours of your own, to pick there under **Room colours**:
 
 ```json
 { "id": "night", "name": "Night shift",
   "room": { "wall": "#27314f", "trim": "#f2b94b", "desk": "#3b4a78", "chair": "#f2b94b" } }
 ```
 
-- `id`: lower-case letters, digits and dashes.
+- `id`: lower-case letters, digits and dashes; not `office`, `bricks` or `adventure`.
 - `room` colours: `wall`, `trim`, `desk`, `deskLegs`, `chair`, `sofa`, `sofaBack`, `rug`,
   `shelf`. Every colour is `#rrggbb`; anything else is ignored. Restart the office after a change.
+- `base` and `page`, which older versions read, are ignored.
 
 ## Customers and follow-ups
 
 Do you work for several customers? Give each one a project manager. It reads that customer's
-tickets, merge requests, Slack messages and boards every weekday morning and keeps one list: **Waiting on
-you**, **You're waiting on**, **Still to do** and **New and changed**. Without customers the
-page looks as it always did. `python3 server.py demo` shows two made-up ones.
+tickets, merge requests, Slack messages and boards every weekday morning and keeps its list,
+shown in the Inbox: **Waiting on you**, **To do**, **Waiting on others** and **News**. Without
+customers the Inbox holds only your agents. `python3 server.py demo` shows two made-up ones.
 
-**The page.** A switch above the room picks **All** or one customer, and your browser
-remembers it. The number on each is what waits on you there: questions of agents plus
-follow-ups. **All** has the total, also of sessions that belong to no customer. `3+` or `?`
-means that not everything was checked. The number of a customer that is not chosen can be up
-to a minute old. With a customer chosen, every tab shows only that
+**The page.** A select in the header picks **All customers** or one customer, and your browser
+remembers it. The number beside each is what waits on you there: questions of agents plus
+follow-ups that are not older than two weeks. The number on **Inbox** is that of your choice;
+under **All customers** it is the total, also of sessions that belong to no customer. `3+` or
+`?` means that not everything was checked. The number of a customer that is not chosen can be up
+to a minute old. With a customer chosen, the Inbox, the Office and Work show only that
 customer's sessions, questions, tickets and spend, and the project manager sits at the front
 desk with the number of items that wait on you. Plan limits stay those of your whole plan.
 Waiting times, the last night and the last 7 days are only counted for all customers together,
-so they show under **All**. What you typed for a session stays with the customer you typed it for.
+so they show under **All customers**. What you typed for a session stays with the customer you
+typed it for.
 
-In the **Follow-ups** tab, **Done**, **Not mine**, **Tomorrow** and **Pick a date** act at
-once and leave an **Undo** in place. **Show draft** opens a reply for you to copy: a draft is
-never sent, here or anywhere else. What a rule closed (you answered, or the ticket is
-finished) stays under **Closed for you** for 7 days. One new reply of yours in a chat closes all
-open questions there, so have a look at that list. A reply that the project manager had already
-read when it listed the question closes nothing. A question in a GitLab discussion also leaves
-the list when that discussion is resolved, unless you brought it back with **Undo**. The top
-of the tab says when the list was checked and what went wrong: a source that failed, a check that stopped, messages that are not
-judged yet, and what to do about it. An empty part says "Nothing here" only when everything
-was checked since the last weekday morning. With **All** chosen the tab has one line per
-customer.
+In the Inbox an item opens with the messages it is about and, at level `draft`, a reply that
+you can change. **Copy and open** copies it and opens the source: a draft is never sent, here
+or anywhere else. A changed draft stays in your browser until an hour after its item was closed. **Done**,
+**Not mine**, **Tomorrow** and **Pick a date** act at once; what you closed yourself stays for
+an hour under **Closed by you**, with **Undo**. What a rule closed (you answered, or the ticket
+is finished) stays under **Closed for you** for 7 days. One new reply of yours in a chat closes
+all open questions there, so have a look at that list. A reply that the project manager had
+already read when it listed the question closes nothing. A question in a GitLab discussion also
+leaves the list when that discussion is resolved, unless you brought it back with **Undo**. The
+end of the list says when each customer was checked, with **Refresh**. A line above the list
+says what went wrong: a source that failed, a check that stopped, messages that are not judged
+yet, and what to do about it. "All clear" shows only when everything was checked since the
+last weekday morning.
 
 **Setup.** Each customer has a private folder on this computer, outside every repo:
 `~/.agent-office/customers/<id>/`. The id is made of lower-case letters, digits and dashes.
@@ -332,13 +339,13 @@ on the phone with the same account and open `https://<computer>.<tailnet>.ts.net
 Tailscale user that owns the computer is let in. Do not use `tailscale funnel`: that would
 put a page that can type into your terminals on the public internet.
 
-The Today view also shows the last night (`night_from` to `morning_at`, 19:00 to 07:00 unless
-you set them) and the last 7 days. With `morning_at` set, for example `"07:30"`, you get one
-push at that time with the night's result.
+Under **History** in Work you also find the last night (`night_from` to `morning_at`, 19:00 to
+07:00 unless you set them) and the last 7 days. With `morning_at` set, for example `"07:30"`,
+you get one push at that time with the night's result.
 
 Warnings are off until you set a line in `notify`: `spend_day` (dollars a day),
 `spend_ticket` (dollars per ticket) and `limit_left` (percent left of a Claude or Codex plan
-limit). Each crossed line gives one push and shows under "Worth a look".
+limit). Each crossed line gives one push and shows in a line under the header.
 
 ## A second computer
 
@@ -374,7 +381,8 @@ from the main computer only.
 ## Tests
 
 They run on every push (see `.github/workflows/tests.yml`). Changes per version are in
-[CHANGELOG.md](CHANGELOG.md).
+[CHANGELOG.md](CHANGELOG.md). The tests of the page's JavaScript need node 18 or newer and are
+skipped without it.
 
 ```sh
 python3 -m unittest discover tests

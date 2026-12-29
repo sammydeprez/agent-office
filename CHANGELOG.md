@@ -3,27 +3,30 @@
 ## Unreleased
 
 - Restart the office after updating: the new page does not work with the old server.
-- Customers: a switch above the room shows one customer's sessions, questions, tickets and
-  spend on every tab, with that customer's project manager at the front desk. The number on it
-  is what waits on you per customer.
-- Follow-ups tab: one list per customer of what waits on you, what you wait for, what is still
-  to do and what is new, from Jira, GitLab, Slack and the boards. Checked every weekday morning
-  and on Refresh, with draft replies to copy. Nothing is ever sent.
+- Four views: Inbox, Office, Work and Settings, at the bottom on a phone. Old addresses such as
+  `#needs` and `#board`, also in earlier pushes, still lead to the right one.
+- One inbox for what waits on you: agents that are stopped first, then people. What is older than
+  two weeks is folded and not in the badge.
+- Work takes the place of Board and Today: figures of today, your sessions, the tickets of the
+  last 7 days by where they stand, a new session, and History.
+- A new look, light and dark: as your device, or as you choose in Settings.
+- Customers: a select in the header shows one customer's sessions, questions, tickets and spend,
+  with that customer's project manager at the front desk. The number on it is what waits on you.
+- Follow-ups, in the Inbox: what waits on you, what you wait for, what is still to do and what is
+  new, from Jira, GitLab, Slack and the boards. Checked every weekday morning and on Refresh, with
+  the messages and a draft reply to change and copy. Nothing is ever sent.
+- What you close yourself can be undone for an hour.
+- Right before keys are typed into a stopped prompt, from the page or a push, the office reads the
+  terminal again and sends nothing when the prompt has changed or cannot be read.
 - The first Slack check of a customer in a busy workspace asks far less of Slack, and when its time
   runs out the next check gets further instead of stopping at the same place.
 - Settings lists a customer's Slack channels, each with a switch.
 - The demo has two made-up customers.
-- Small talk: agents on a break who stand close to each other chat in made-up words, with
-  speech bubbles. Can be switched off in Settings.
-- Board tab: one line per session, and the tickets in columns by their newest report.
-  Each repo has its own colour, with filter chips on top; a click on a session line shows
-  only the tickets of that session's folder.
-- Answer panel in the Office view: "answer here" puts the question cards beside the room.
-- A slimmer Needs you tab: spend moved to Today, the ticket list to Board, the phone setup
-  to Settings.
-- On a phone the parts of a page are tabs instead of one long page: "To answer" and "To
-  review" in Needs you, and one tab per column on the Board.
 - Hook events in Settings: the last 300 events as they arrived, with a filter.
+- Removed: the toy bricks theme, the adventure village theme, and the small talk of agents on a
+  break, with their switches. In `themes` in config.json, `base` and `page` are now ignored; the
+  room colours still work.
+- The page needs Safari 17.5 or Chrome 123, or newer.
 
 ## 0.2.0 (2026-12-24)
 
