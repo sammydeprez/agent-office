@@ -1,6 +1,7 @@
 // The follow-up lists of all customers: reading, saving, undo, failures and counts. Nothing here draws.
-// No imports: tests/test_server.py runs this file on its own.
 // Summaries, drafts, names and errors come from other people: whoever shows them puts them in as text only.
+
+import { clock, date, day, dayClock } from "./ui/dom.js";
 
 export const SOURCES = { boards: "Boards", jira: "Jira", gitlab: "GitLab", github: "GitHub", slack: "Slack" };
 export const PARTS = [["waiting_on_you", "Waiting on you"], ["waiting_on_them", "You're waiting on"], ["to_do", "Still to do"],
@@ -14,14 +15,6 @@ const UNDO_FOR = 3600 * 1000;        // how long a line with Undo stays
 const OTHERS_AFTER = 60 * 1000;      // how old the list gets of a customer that is not on the page, because another one is chosen
 const OTHERS_AT_ONCE = 3;            // a browser has six connections: a slow customer may not hold up the rest, or a click
 
-const midnight = (t, days = 0) => new Date(t.getFullYear(), t.getMonth(), t.getDate() + days);
-const clock = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
-const date = t => t.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" });
-function day(ts) {
-  const t = new Date(ts * 1000), is = back => midnight(new Date(), -back).toDateString() === t.toDateString();
-  return is(0) ? "today" : is(1) ? "yesterday" : date(t);
-}
-const dayClock = ts => `${day(ts)} ${clock(ts)}`;
 const sentence = text => (text ? text.replace(/^[a-z]+(?= )/, w => w[0].toUpperCase() + w.slice(1)).replace(/\.$/, "") + "." : "");
 const and = list => (list.length < 2 ? list.join() : list.slice(0, -1).join(", ") + " and " + list[list.length - 1]);
 const some = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;

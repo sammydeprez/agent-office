@@ -12,6 +12,24 @@ export function h(tag, attrs, ...kids) {
   for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
   return el;
 }
+// dates and times as the page writes them; ts in seconds
+export const midnight = (t, days = 0) => new Date(t.getFullYear(), t.getMonth(), t.getDate() + days);
+export const clock = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+export const date = t => t.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" });
+export function day(ts) {
+  const t = new Date(ts * 1000), is = back => midnight(new Date(), -back).toDateString() === t.toDateString();
+  return is(0) ? "today" : is(1) ? "yesterday" : date(t);
+}
+export const dayClock = ts => `${day(ts)} ${clock(ts)}`;
+// how long ago, short enough for the end of a row
+export function age(ts, now) {
+  const s = Math.max(0, now - ts);
+  if (s < 90) return "now";
+  if (s < 3600) return Math.round(s / 60) + " min";
+  if (s < 86400) return Math.round(s / 3600) + " h";
+  return Math.round(s / 86400) + " d";
+}
+
 export function ago(ts, now) {
   const s = Math.max(0, now - ts);
   if (s < 90) return "just now";

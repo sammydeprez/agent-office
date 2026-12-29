@@ -966,7 +966,8 @@ class CustomerViewTest(unittest.TestCase):
         script = (server.HERE / "followups.js").read_text() + """
             const state = %s;
             console.log(JSON.stringify(["acme", "globex", "new"].map(id => forCustomer(state, { id, name: id }))));""" % json.dumps(state)
-        done = server.subprocess.run(["node", "--input-type=module"], input=script, capture_output=True, text=True, timeout=60)
+        done = server.subprocess.run(["node", "--input-type=module"], input=script, cwd=server.HERE,     # it imports ui/dom.js
+                                     capture_output=True, text=True, timeout=60)
         self.assertEqual(done.stderr, "")
         acme, globex, new = json.loads(done.stdout)
         for view, cid, ticket, address, n in ((acme, "acme", "SHOP-142", "t1", 1), (globex, "globex", "PORT-12", "t2", 1), (new, "new", "", "", 0)):

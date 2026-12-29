@@ -2114,7 +2114,7 @@ def make_handler(state: State, tailnet: Tailnet):
                 self._send(200, page.encode(), "text/html; charset=utf-8")
             elif path == "/manifest.json":
                 self._send(200, json.dumps({"name": "Agent office", "short_name": "Office", "display": "standalone",
-                                            "start_url": "/", "background_color": "#12122a", "theme_color": "#12122a",
+                                            "start_url": "/", "background_color": "#17171a", "theme_color": "#17171a",
                                             "icons": [{"src": f"/icons/icon-{n}.png", "sizes": f"{n}x{n}", "type": "image/png",
                                                        "purpose": "any maskable"} for n in (192, 512)]}).encode(),
                            "application/manifest+json")
