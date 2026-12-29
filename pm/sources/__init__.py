@@ -3,8 +3,9 @@
     collect(customer, position, now, known=()) -> (records, new position, meta)
 
 It only reads. It returns everything or raises SourceError, so that after a failure the position
-of the source stays where it was. Two go on and say so in their meta: boards past a bad file
-("board_problems"), and Slack when its time is up or messages cannot be read ("incomplete").
+of the source stays where it was, unless the error has a position of its own (Slack, which keeps
+what it learned). Two go on and say so in their meta: boards past a bad file ("board_problems"),
+and Slack when its time is up or messages cannot be read ("incomplete").
 known: keys of the live items, so that a ticket or merge request
 that left the queries is still followed; keys of other sources are ignored.
 """
@@ -22,7 +23,7 @@ def reading(name):
         yield
         return
     except SourceError as e:
-        failed = SourceError("%s %s" % (name, e), e.status)
+        failed = SourceError("%s %s" % (name, e), e.status, e.position)
     except config.ConfigError as e:
         failed = SourceError(str(e))
     except (KeyError, TypeError, ValueError, AttributeError, IndexError):

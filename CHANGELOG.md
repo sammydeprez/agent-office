@@ -9,6 +9,8 @@
 - Follow-ups tab: one list per customer of what waits on you, what you wait for, what is still
   to do and what is new, from Jira, GitLab, Slack and the boards. Checked every weekday morning
   and on Refresh, with draft replies to copy. Nothing is ever sent.
+- The first Slack check of a customer in a busy workspace asks far less of Slack, and when its time
+  runs out the next check gets further instead of stopping at the same place.
 - Settings lists a customer's Slack channels, each with a switch.
 - The demo has two made-up customers.
 - Small talk: agents on a break who stand close to each other chat in made-up words, with

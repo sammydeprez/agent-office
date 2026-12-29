@@ -1941,8 +1941,18 @@ class SlackTest(CustomerTest):
         for most, lost in ((5, 11), (15, 1), (0, 16)):
             got, position, meta = self.collect()
             self.assertEqual((len(got), meta["incomplete"]),
-                             (40 - lost, "%d Slack message%s could not be read" % (lost, "" if lost == 1 else "s")))
+                             (40 - lost, "Slack counts %d message%s that it does not show" % (lost, "" if lost == 1 else "s")))
             self.assertEqual(json.loads(position)["from"], NOW - DAY)
+        most = 16
+        self.change_answers(lambda a, rows: [r for r in rows if r["text"] not in ("m20", "m30")])
+        self.fake.fits = lambda tool, rows: not any(r.get("text") == "m5" for r in rows)       # and one that is too big
+        self.assertEqual(self.collect()[2]["incomplete"],
+                         "Slack counts 2 messages that it does not show. 1 Slack message could not be read")
+        self.fake.fits = lambda tool, rows: True
+        for n in range(40, 50):
+            self.fake.say("m%d" % n, ts=NOW - 5000 + n)
+        with mock.patch.object(slack, "PAGES", 2):          # both ends show that m20 is not there: it is one message
+            self.assertEqual(self.collect()[2]["incomplete"], "Slack counts 2 messages that it does not show")
         self.fake.answer = lambda tool, a, whole=self.fake.answer: ([], {"messages": {"total": None, "matches": []}}) \
             if tool == "SLACK_SEARCH_MESSAGES" else whole(tool, a)
         self.fails("cannot be read")                    # without a total nobody knows what is missing
@@ -1986,6 +1996,86 @@ class SlackTest(CustomerTest):
             for _ in range(3):
                 position = self.collect(position)[1]
                 self.assertEqual(list(json.loads(position)["left_out"]), ["C9BUSY"])
+
+    def busy_day(self, day=NOW):
+        """3,000 messages, 600 of them mine; the others are in 30 channels that show up one by one. Returns mine."""
+        for n in range(3000):
+            mine = n % 5 == 0
+            self.fake.say("m%d" % n if mine else "noise", "C1" if mine else "C8%02d" % (n % (1 + min(n // 80, 29))),
+                          ts=day - 9000 + n, filed=slack_day(day))
+        return {m["text"] for m in self.fake.messages if m["channel"]["id"] == "C1"}
+
+    def test_slack_learns_the_busy_channels_with_few_calls(self):
+        mine = self.busy_day()
+        got, position, meta = self.collect()
+        self.assertEqual((set(got), meta.get("incomplete"), len(json.loads(position)["left_out"])), (mine, None, 30))
+        self.assertLess(len(self.fake.used("SLACK_SEARCH_MESSAGES")), 150)      # one reading that leaves out nothing takes 188
+
+        # every page shows only one channel, so that each time leaving it out seems to be enough
+        self.fake.messages.clear()
+        for n in range(600):
+            self.fake.say("noise", "C8%02d" % (n // 20), ts=NOW - 9000 + n)
+        del self.fake.calls[:]
+        self.collect()
+        self.assertEqual(len({a["query"] for a in self.fake.used("SLACK_SEARCH_MESSAGES") if slack_day(NOW) in a["query"]}), 6)
+
+        # quiet channels first: what they save is not worth starting over for, what the loud one saves later is
+        self.fake.messages.clear()
+        for n in range(1000):
+            channel = "C8LOUD" if n >= 160 else "C8%02d" % n if n % 16 == 5 else "C1"
+            self.fake.say("n%d" % n, channel, ts=NOW - 9000 + n)
+        del self.fake.calls[:]
+        self.assertEqual(len(self.collect()[0]), 150)
+        self.assertLess(len(self.fake.used("SLACK_SEARCH_MESSAGES")), 75)
+
+        with mock.patch.object(slack, "PAGES", 2):          # 64 messages at most: without the channel all of mine fit
+            # the channel is seen at once, or mostly in the part that the pages do not reach
+            for total, noise, calls in ((90, range(0, 90, 3), 5), (70, (*range(32, 38), 50), 8)):
+                self.fake.messages.clear()
+                for n in range(total):
+                    self.fake.say("n%d" % n, "C8" if n in noise else "C1", ts=NOW - 9000 + n)
+                del self.fake.calls[:]
+                got, _, meta = self.collect()
+                self.assertEqual((len(got), meta.get("incomplete")), (total - len(noise), None))
+                self.assertEqual(len([a for a in self.fake.used("SLACK_SEARCH_MESSAGES") if slack_day(NOW) in a["query"]]), calls)
+
+    def test_slack_day_that_takes_too_long_is_learned_from(self):
+        self.fake.say("still open?", "D1", ts=NOW - 60)
+        self.day()
+        before, ok_at = json.loads(self.s.sources()["slack"]["position"]), self.s.sources()["slack"]["ok_at"]
+        self.fake.messages.clear()
+        mine, now, known, runs = self.busy_day(NOW - DAY), NOW + DAY, 0, 0
+        self.slow(1.5)
+        with mock.patch.object(slack, "LIMIT", 100):
+            while runs < 10:
+                result, items = self.day(now + runs * 60)
+                source, runs = self.s.sources()["slack"], runs + 1
+                position = json.loads(source["position"])
+                if not result["failed"]:
+                    break
+                # like every source that failed: nothing saved, nothing closed, and the page says so
+                self.assertEqual((result["failed"], result["incomplete"], result["no_source"], result["new"]), (["slack"], [], True, 0))
+                self.assertEqual((set(items), source["ok_at"], position["from"]), ({"still open?"}, ok_at, before["from"]))
+                self.assertEqual(source["error"], "Slack took longer than 1 minutes, so no message was saved")
+                self.assertGreater(len(position["left_out"]), known)            # every run gets further
+                self.assertEqual(set(position["busy"]), set(position["left_out"]))
+                known = len(position["left_out"])
+        self.assertTrue(1 < runs < 10, runs)
+        self.assertLessEqual(mine, {r["text"] for r in self.s.records()})
+
+        # what was known stays known in a run that learns nothing, and a run that gets nowhere forgets nothing
+        start = json.dumps({"from": NOW - DAY, "left_out": {"C800": "other-c800"}, "busy": {"C800": 90}})
+        for limit, kept in ((6, json.loads(start)), (0, None)):
+            with mock.patch.object(slack, "LIMIT", limit), self.assertRaises(http.SourceError) as caught:
+                self.collect(start, now)
+            self.assertEqual(caught.exception.position and json.loads(caught.exception.position), kept)
+
+        # all places taken by quiet channels: a busier one gets a place, also when the day is not finished
+        quiet = {"C7%02d" % n: "quiet-%d" % n for n in range(30)}
+        start = json.dumps({"from": NOW - DAY, "left_out": quiet, "busy": dict.fromkeys(quiet, 2)})
+        with mock.patch.object(slack, "LIMIT", 60), self.assertRaises(http.SourceError) as caught:
+            self.collect(start, now)
+        self.assertIn("C800", json.loads(caught.exception.position)["left_out"])
 
     def slow(self, seconds):
         """Every call takes this long, on a clock of its own. Returns the clock: clock[0] is the time."""
@@ -2072,13 +2162,12 @@ class SlackTest(CustomerTest):
 
         # the first page from the other end is not the first page of the day: that takes time again
         self.fake.messages.clear()
-        for n in range(60):
-            self.fake.say("n%d" % n, ts=NOW - 5000 + n, filed=slack_day(NOW))
-        self.fake.say("noise", "C8", filed=slack_day(NOW), ts=NOW - 100)
+        for n in range(80):         # too many for the pages, and without the channel at the end not too many
+            self.fake.say("n%d" % n, "C1" if n < 60 else "C8", ts=NOW - 5000 + n, filed=slack_day(NOW))
         self.slow(10)
         del self.fake.calls[:]
         with mock.patch.object(slack, "PAGES", 2), mock.patch.object(slack, "LIMIT", 250):
-            self.assertEqual(len(self.collect()[0]), 60)
+            self.assertEqual(len(self.collect()[0]), 44)
         self.assertEqual(len([a for a in self.fake.used("SLACK_SEARCH_MESSAGES") if "on:" + slack_day(NOW) in a["query"]]), 4)
 
     def test_slack_mention_text_does_not_depend_on_the_run(self):
