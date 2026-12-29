@@ -2,13 +2,14 @@
 // others write: they go in as text only.
 
 import { h, ago, age, clock, dayClock, once } from "./dom.js";
-import { sessionKey } from "./send.js";
 
 const HOUR = 3600;
 export const money = v => "$" + (v >= 100 ? Math.round(v) : v.toFixed(2));
 const tokens = n => (n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n));
 export const where = ws => [ws.customer, ws.repo].filter(Boolean).join(" · ");
 export const titleOf = t => (t.title || "").replace(/^Brief · /, "");
+// a reason without the commit it was checked at: that is in the report itself
+export const reason = why => (why || "").replace(/\s*·\s*[0-9a-f]{7,40}$/, "");
 const span = sec => { const m = Math.round(sec / 60); return m < 1 ? "under a minute" : m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`; };
 const resets = ts => {
   const t = new Date(ts * 1000);
@@ -44,12 +45,13 @@ export function createReader(ctx, sender) {
       const all = ctx.state(), terminals = new Map((all.terminals || []).map(x => [x.address, x]));
       return (all.targets || []).filter(x => x.status !== "blocked" && (!ctx.customer() || x.customer === ctx.customer()))
         .sort((a, b) => (here(b) - here(a)) || (a.child - b.child))
-        .map(x => ({ address: x.address, who: sessionKey(terminals.get(x.address)), text: `${x.label} (${x.address})${here(x) ? ", in this repo" : ""}` }));
+        .map(x => ({ address: x.address, who: ctx.sessions.of(terminals.get(x.address)), text: `${x.label} (${x.address})${here(x) ? ", in this repo" : ""}` }));
     };
     if (!sessions().length) return [];
     const newest = t.reports.reduce((a, b) => (!a || b.mtime > a.mtime ? b : a), null);
     const failed = newest && (newest.status === "fail" || newest.status === "blocked") ? newest : null;
-    const usual = failed ? `Please pick up ${t.id} again: ${failed.agent} reported ${failed.status}${failed.why ? " (" + failed.why + ")" : ""}.`
+    const why = failed ? reason(failed.why) : "";
+    const usual = failed ? `Please pick up ${t.id} again: ${failed.agent} reported ${failed.status}${why ? " (" + why + ")" : ""}.`
       : `Please give me a short status on ${t.id}.`;
     const kept = typed.get(key);
     const to = h("select", { "aria-label": "Session" }), words = h("textarea", { "aria-label": "Message about this ticket" });
@@ -88,6 +90,7 @@ export function createReader(ctx, sender) {
     el: dlg,
     update() { if (dlg.open && refresh) refresh(); },
     async open(ws, t) {
+      ctx.hold();                                // it opens over the line you clicked
       refresh = null;
       const key = ws.path + "|" + t.id;
       const body = h("div", { class: "body" }, "Loading…");
@@ -102,9 +105,18 @@ export function createReader(ctx, sender) {
       } catch (e) {}
       if (dlg.dataset.key !== key || !body.isConnected) return;      // another ticket was opened meanwhile
       if (!data) return body.replaceChildren("Could not read this ticket.");
-      body.replaceChildren(...form(ws, t, key), ...data.files.flatMap(f => [
-        h("h3", {}, f.file, h("span", { class: "mid" }, new Date(f.mtime * 1000).toLocaleString())),
-        h("pre", {}, f.text + (f.cut ? "\n… (cut here; the file is longer)" : ""))]),
+      sender.moved();                            // the message box and its button arrive only now
+      // first the report that decides the ticket's group, then what you can say about it, then the rest
+      const newest = list => [...list].sort((a, b) => b.mtime - a.mtime);
+      const decides = newest(t.reports.filter(r => r.file !== "brief.md"))[0];
+      const lead = decides && data.files.find(f => f.file === decides.file), brief = data.files.find(f => f.file === "brief.md");
+      const others = newest(data.files.filter(f => f !== lead && f !== brief));
+      const when = f => h("span", { class: "mid" }, dayClock(f.mtime));
+      const text = f => h("pre", {}, f.text + (f.cut ? "\n… (cut here; the file is longer)" : ""));
+      const whole = f => [h("h3", {}, f.file, when(f)), text(f)];
+      body.replaceChildren(...(lead ? whole(lead) : []), ...form(ws, t, key), ...others.flatMap(whole),
+        // the brief is last and folded, unless it is all there is
+        ...(!brief ? [] : lead || others.length ? [h("details", { class: "brief" }, h("summary", {}, brief.file, when(brief)), text(brief))] : whole(brief)),
         ...(data.files.length ? [] : ["This ticket has no files yet."]));
     },
   };
@@ -160,15 +172,22 @@ function nightAndWeek(d) {
 // the rows of the largest projects are those of everyone, so they can add up to less than this
 const onlyTotal = (d, text) => (d.only ? kv(`${d.only.name}, all projects`, text) : null);
 
+// what each customer cost, above the projects
+function perCustomer(d, c) {
+  const names = new Map((d.customers || []).map(x => [x.id, x.name]));
+  return (c.byCustomer || []).map(r => kv(names.get(r.customer) || r.customer, `${money(r.today)} today · ${money(r.week)} in 7 days`));
+}
+
 function spend(d) {
   const c = d.cost || {}, x = d.codex;
   const costly = d.workspaces.flatMap(ws => ws.tickets).filter(t => t.cost >= 0.5).sort((a, b) => b.cost - a.cost).slice(0, 6);
   const projects = c.byProject || [];
-  const out = [block("Spend by project", c.note,
-    c.today != null ? onlyTotal(d, `${money(c.today || 0)} today · ${money(c.week || 0)} in 7 days`) : null,
+  const out = [block("Spend", c.note,
+    ...(c.today == null ? [] : d.only ? [onlyTotal(d, `${money(c.today || 0)} today · ${money(c.week || 0)} in 7 days`)] : perCustomer(d, c)),
+    projects.length ? h("h3", {}, "By project") : null,
+    ...projects.map(r => kv(r.project, `${money(r.today)} today · ${money(r.week)} in 7 days`)),
     costly.length ? kv("Most expensive tickets, 7 days", costly.map(t => `${t.id} ~${money(t.cost)}`).join(" · ")) : null,
     costly.length ? none(`A session in a folder named after a ticket counts for that ticket; otherwise its spend goes to the tickets that were active in its folder at that moment, which is an estimate.${d.only ? "" : ` ${money(c.unassigned || 0)} belongs to no ticket: coordination between tickets, and tickets older than 7 days.`}`) : null,
-    ...projects.map(r => kv(r.project, `${money(r.today)} today · ${money(r.week)} in 7 days`)),
     projects.length ? null : none(d.only && c.today != null ? "None of the largest projects is this customer's." : "No cost data yet."))];
   if (x) out.push(block("Codex", "From Codex's own session logs: tokens, not money. A session counts for the day it last wrote.",
     x.windows.length ? kv("Plan limits", x.windows.map(limitLine).join(" · ")) : null,
@@ -184,7 +203,7 @@ function questionLog(d) {
 }
 
 export function createHistory(ctx, reader) {
-  const parts = { today: h("div", {}), night: h("div", {}), spend: h("div", {}), log: h("div", {}), reports: h("div", {}) };
+  const parts = { spend: h("div", {}), today: h("div", {}), night: h("div", {}), log: h("div", {}), reports: h("div", {}) };
   const el = h("details", { class: "history" }, h("summary", {}, h("h2", {}, "History")), ...Object.values(parts));
   let d = null;
 

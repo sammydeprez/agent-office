@@ -16,9 +16,15 @@ main > .office { overflow: hidden; display: grid; grid-template-columns: minmax(
 .office .line strong, .office .line span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .office .line strong { font-weight: 600; }
 .office .line small { font-size: 13px; color: var(--mid); white-space: nowrap; }
+/* a stopped agent's question gets a line of its own: it is what you read here */
+.office .line.stopped { grid-template-columns: 8px minmax(0, 1fr) auto; gap: 0 10px; min-height: 48px; padding-block: 4px; }
+.office .line.stopped span { grid-column: 2 / 4; grid-row: 2; }
+.office .line.stopped small { grid-column: 3; grid-row: 1; }
+.office .line.stopped u { grid-row: 1 / 3; align-self: start; margin-top: 7px; }
 .office .who { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; margin: 4px 0; padding: 4px 8px 10px; border-bottom: 1px solid var(--line); }
 .office .who .head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .office .who .work-line { font-size: 14px; }
+.office .who .sub { font-size: 14px; font-weight: 600; padding-top: 4px; }
 .office .who .b { justify-self: start; margin-top: 4px; }
 
 /* name tags and speech bubbles over the room: light bubbles and dark names, in either look */
@@ -44,6 +50,9 @@ main > .office { overflow: hidden; display: grid; grid-template-columns: minmax(
   .office .stage { height: min(100vw, 56vh); }
   .office aside { align-self: stretch; max-height: none; margin: 0; border-radius: 0; padding-inline: 8px; }
   .office .line { min-height: 44px; }
+  /* on a phone the room shows names, and a bubble only for who needs you: the list below says the rest */
+  .office .tag.person:not(.blocked) span { display: none; }
+  .office .tag.person::after { content: ""; position: absolute; inset: -12px -6px; }
   .office .tag.person span { font-size: 10px; max-width: 120px; padding: 2px 7px; }
   .office .tag.person b { font-size: 9.5px; }
   .office .tag.person.pm b { max-width: min(110px, 29vw); }

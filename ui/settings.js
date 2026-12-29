@@ -15,9 +15,10 @@ export function createSettings(ctx) {
 
   /* ---------- the look, kept in this browser ---------- */
   const kept = h("p", { class: "err", role: "alert" });
+  // only light or dark is in force without being stored; the other two are read again when they are needed
   const keep = (key, value) => {
     prefs.set(key, value);
-    kept.textContent = prefs.get(key, "") === value ? "" : "This browser did not keep the choice: it holds until the page is closed.";
+    kept.textContent = prefs.get(key, "") === value ? "" : `This browser did not keep the choice${key === "look" ? ": it holds until the page is closed" : ""}.`;
   };
   const choice = (label, options, onchange) => {
     const select = h("select", { "aria-label": label, onchange: () => onchange(select.value) }, ...options.map(option));
@@ -112,11 +113,14 @@ export function createSettings(ctx) {
     };
     const robot = h("input", { type: "checkbox", "data-k": "robot" });
     robot.checked = !!r.robot;
+    const technical = h("details", { class: "advanced" }, h("summary", {}, "Advanced"), h("div", { class: "fields" },
+      text("file", "Report file"), pick("tool", "Tool", [["", "Claude Code"], ["codex", "Codex"], ["antigravity", "Antigravity"]]),
+      text("match", "Prompt word"), h("label", { class: "check" }, robot, "Robot")),
+      h("p", { class: "mid" }, "“Report file” is the name of the report an agent writes in a ticket folder (builder.md is “builder”) and its agent type. For Codex or Antigravity entries, “Prompt word” picks the entry whose word is in the session's prompt."));
+    // the agents below move up into its place, under the pointer
+    const remove = h("button", { type: "button", class: "b soft", onclick: () => { ctx.hold(); box.remove(); mark(); } }, "Remove");
     const summary = h("summary", {}), box = h("details", { class: "agent" }, summary, h("div", { class: "fields" },
-      text("name", "Name"), text("role", "Role"), text("file", "Report file"), pick("room", "Room", d.rooms.map(x => [x, x])),
-      pick("tool", "Tool", [["", "Claude Code"], ["codex", "Codex"], ["antigravity", "Antigravity"]]), text("match", "Prompt word"),
-      h("label", { class: "check" }, robot, "Robot"),
-      h("button", { type: "button", class: "b soft", onclick: () => box.remove() }, "Remove")));
+      text("name", "Name"), text("role", "Role"), pick("room", "Room", d.rooms.map(x => [x, x])), technical, remove));
     const title = () => {
       const value = k => box.querySelector(`[data-k="${k}"]`).value;
       summary.replaceChildren(h("b", {}, value("name") || "New agent"), h("span", { class: "mid" }, [value("role"), value("room")].filter(Boolean).join(" · ")));
@@ -127,30 +131,41 @@ export function createSettings(ctx) {
   }
   const read = () => [...agents.children].map(box => Object.fromEntries([...box.querySelectorAll("[data-k]")].map(x =>
     [x.dataset.k, x.type === "checkbox" ? x.checked : x.value])));
+  // what is on disk, as far as this page knows; anything else is not saved yet
+  let onDisk = [];
+  const unsaved = h("span", { class: "unsaved", hidden: "" }, h("span", { class: "mid" }, "Not saved yet"),
+    h("button", { type: "button", class: "link", onclick: () => { ctx.hold(); show(onDisk); } }, "Undo changes"));
+  function mark() { unsaved.hidden = JSON.stringify(read()) === JSON.stringify(onDisk); }
+  function show(entries) { agents.replaceChildren(...entries.map(agent)); said.textContent = ""; mark(); }
+  agents.oninput = mark;
   async function save(roster) {
     said.className = "mid"; said.textContent = "Saving…";
     const r = await ctx.post("/api/roster", { roster });
     said.className = r.ok ? "good" : "err";
-    said.textContent = r.ok ? "Saved. The room follows within a few seconds; reload the page to seat everyone afresh." : (r.error || "Failed");
+    said.textContent = r.ok ? "Saved." : (r.error || "Failed");
+    if (r.ok && roster) { onDisk = roster; mark(); }
     if (!r.ok && !visible(said)) ctx.failed("", `The team was not saved: ${said.textContent}`);
     return r.ok;
   }
   const add = h("button", { type: "button", class: "b", onclick: () => {
     const box = agent({ room: d.rooms[d.rooms.length - 1] });
-    agents.append(box); box.open = true; box.querySelector("input").focus();
+    agents.append(box); box.open = true; mark();
+    box.querySelector(".advanced").open = true;      // without a report file it cannot be saved
+    box.querySelector("input").focus();
   } }, "Add an agent");
   const usual = h("button", { type: "button", class: "b soft", onclick: async () => {
-    if (!confirm("Put the default team back?") || !await save(null)) return;
+    if (!confirm("Replace your team with the default one? Your changes are lost.") || !await save(null)) return;
     built = false; await ctx.tick();
-  } }, "Default team");
+  } }, "Reset to the default team");
   const team = h("section", {}, heading("Team"),
-    h("p", { class: "mid" }, "Who sits in the office. “Report file” is the name of the report an agent writes in a ticket folder (builder.md is “builder”) and its agent type. For Codex or Antigravity entries, “Prompt word” picks the entry whose word is in the session's prompt. Saved to config.json on the computer that runs the office."),
-    agents, h("div", { class: "do" }, add, h("button", { type: "button", class: "b main", onclick: () => save(read()) }, "Save team"), usual), said);
+    h("p", { class: "mid" }, "Who sits in the office. Saved to config.json on the computer that runs the office."),
+    agents, h("div", { class: "do" }, add, h("button", { type: "button", class: "b main", onclick: () => save(read()) }, "Save team"), unsaved, usual), said);
   function drawTeam() {
     team.hidden = !d.roster;
     if (built || !d.roster) return;          // built once: a live update must not wipe what you are typing
     built = true;
     agents.replaceChildren(...d.roster.map(agent));
+    onDisk = read(); mark();
   }
 
   /* ---------- phone pushes ---------- */
@@ -179,7 +194,7 @@ export function createSettings(ctx) {
     const seen = Object.entries(data.seen).map(([tool, s]) => `${tool}: ${s.count} since the office started, last ${ago(s.last, data.now)}`).join(" · ");
     events.replaceChildren(h("p", { class: "mid" }, seen || "No hook event has arrived since the office started."),
       list.length ? h("div", { class: "scroll" }, h("table", {}, h("tr", {}, ...["When", "Tool", "Event", "Session", "Folder", "Detail"].map(x => h("th", {}, x))),
-        ...list.map(e => h("tr", {}, ...[new Date(e.ts * 1000).toLocaleTimeString(), e.tool, e.event, e.session, e.folder + (e.machine ? " @" + e.machine : ""),
+        ...list.map(e => h("tr", {}, ...[new Date(e.ts * 1000).toLocaleTimeString([], { hourCycle: "h23" }), e.tool, e.event, e.session, e.folder + (e.machine ? " @" + e.machine : ""),
           [e.agent, e.note].filter(Boolean).join(" · ")].map(x => h("td", {}, x)))))) : h("p", { class: "mid" }, "Nothing matches."));
   }
 
@@ -187,9 +202,9 @@ export function createSettings(ctx) {
     h("section", {}, heading("Look"), h("p", { class: "mid" }, "Kept in this browser only."), look.row, start.row, colours.row, kept),
     followups, team,
     h("section", {}, heading("Phone pushes"), on, off),
-    h("section", {}, heading("Hook events"),
+    h("section", {}, h("details", { class: "advanced hooks" }, h("summary", {}, heading("Advanced")), h("h3", {}, "Hook events"),
       h("p", { class: "mid" }, "The last 300 events as the tools sent them: which tool, which event, which session and folder. No prompts and no replies. For when a session does not show up."),
-      h("div", { class: "block" }, filter, h("div", { class: "do" }, load), events))));
+      h("div", { class: "block" }, filter, h("div", { class: "do" }, load), events)))));
 
   return {
     el,

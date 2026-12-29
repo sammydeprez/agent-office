@@ -1,0 +1,382 @@
+// The real page in a made-up browser (tests/fakedom.mjs): what a click that jumps may do next, and what the views keep and show.
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { browser } from "./fakedom.mjs";
+import { createApp } from "../ui/app.js";
+
+const NOW = Math.floor(new Date(2026, 0, 15, 12).getTime() / 1000);
+const WS = "/w/acme/api";
+const session = (address, name, status, more) => ({ address, name, status, agent: "claude", cwd: WS, customer: "acme", parent: null, ...more });
+const target = t => ({ address: t.address, label: t.name, status: t.status, cwd: t.cwd, customer: t.customer, child: false, muted: false });
+const question = (id, address, name, more) => ({ id, address, name, kind: "blocked", ask: true, title: `May ${name}?`, askedAt: NOW - 300, customer: "acme",
+  screen: "Do you want to proceed?\n❯ 1. Yes\n  2. No", options: [{ key: "1", label: "Yes" }, { key: "2", label: "No" }], mark: "m" + id, viewOnly: false, ...more });
+const report = (file, ago, status = null, why = "") => ({ file, agent: { "builder.md": "Bo", "reviewer.md": "Remy", "brief.md": "Cora" }[file], mtime: NOW - ago, status, why, round: 1 });
+const ticket = (id, reports) => ({ id, title: "Ticket " + id, mtime: Math.max(...reports.map(r => r.mtime)), cost: 0, reports });
+
+function made(change = x => x) {
+  const terminals = [session("t1", "alpha", "blocked"), session("t2", "beta", "working"), session("t3", "gamma", "idle"), session("t4", "delta", "idle")];
+  return change({
+    now: NOW, mode: { herdr: true }, canStart: true, canFocus: false, startWith: "claude", herdrError: null, warnings: [], stuck: [],
+    customers: [{ id: "acme", name: "Acme" }, { id: "globex", name: "Globex" }], brokenCustomers: [], templates: [], themes: [], notify: {},
+    rooms: ["Lead", "Workshop"], roster: [{ file: "coordinator", name: "Cora", role: "coordinator", room: "Lead", robot: false, tool: "", match: "" },
+      { file: "builder", name: "Bo", role: "builder", room: "Workshop", robot: false, tool: "", match: "" }],
+    usage: { windows: [] }, codex: null, week: [], night: null, today: { events: [], waited: { count: 0, total: 0, longest: 0 } },
+    cost: { today: 13.55, week: 61.2, unassigned: 0, byProject: [{ project: "api", customer: "acme", today: 13.55, week: 61.2 }],
+      byCustomer: [{ customer: "acme", today: 11, week: 50 }, { customer: "globex", today: 2.55, week: 11.2 }] },
+    terminals, targets: terminals.map(target),
+    workspaces: [{ customer: "acme", repo: "api", path: WS, needs: [], tickets: [
+      ticket("A-1", [report("brief.md", 900), report("builder.md", 600, "pass", "81aa03f"), report("reviewer.md", 120, "fail", "rounding error · 81aa03f")]),
+      ticket("A-2", [report("builder.md", 60, "pass")])] }],
+    agents: [
+      { name: "Cora", role: "coordinator", state: "blocked", now: [{ ticket: "A-1", address: "t1", status: "blocked", via: "terminal" }] },
+      { name: "Bo", role: "builder", state: "working", now: [{ ticket: "A-1", via: "report", mtime: NOW - 60, repo: "api", customer: "acme" },
+        { ticket: "A-2", via: "subagent", mtime: NOW - 30, status: "working" }] },
+      { name: "Vera", role: "verifier", state: "blocked", now: [{ ticket: "A-2", address: "t9", status: "blocked", via: "terminal" }] }],
+    questions: { open: [question("q1", "t1", "alpha")], history: [] },
+  });
+}
+const emptyList = id => ({ level: "draft", checkedAt: NOW, plannedAt: 1, workedAt: NOW, running: false, left: 0, notJudged: "", lastError: null,
+  boardProblems: [], sources: [], channels: [], closedForYou: [], closedByYou: [], later: [], parts: { waiting_on_you: [], to_do: [], waiting_on_them: [], news: [] } });
+const FILES = { id: "A-1", files: [
+  { file: "brief.md", mtime: NOW - 900, text: "the brief", cut: false }, { file: "builder.md", mtime: NOW - 600, text: "built", cut: false },
+  { file: "reviewer-opus.md", mtime: NOW - 60, text: "a note", cut: false }, { file: "reviewer.md", mtime: NOW - 120, text: "Status: fail · 81aa03f", cut: false }] };
+
+/* The page as it is, opened on one view. room: what the Office gets instead of the 3D room. */
+async function open(view, { state = made(), phone = false, customer = "", loadRoom } = {}) {
+  let current = state;
+  const room = { visible: [], onSelect: null };
+  const page = browser({ state: () => current, list: emptyList, ticket: () => FILES, hash: "#" + view, phone });
+  if (customer) localStorage.setItem("office.customer", customer);
+  const createOffice = (stage, { onSelect }) => { room.onSelect = onSelect;
+    return { update() {}, setFrontDesk() {}, setSelected() {}, resize() {}, dispose() {}, setVisible: v => room.visible.push(v) }; };
+  page.room = room;
+  page.ctx = createApp("token", { loadRoom: loadRoom || (async () => ({ createOffice })) });
+  page.next = async change => { if (change) current = change(current); await page.ctx.tick(); await page.settle(); };
+  await page.settle();
+  page.clock += 5000;
+  return page;
+}
+const lines = page => page.view("work").querySelectorAll(".session").filter(l => l.offsetParent);
+const line = (page, name) => lines(page).find(l => l.querySelector("strong").textContent === name);
+const panel = line => line.parentNode.children[1];
+const later = (page, ms = 1100) => { page.clock += ms; };
+const press = async (page, within, text) => {
+  const [button] = page.buttons(within, text);
+  assert.ok(button, `no button "${text}"`);
+  assert.ok(page.click(button), `"${text}" was swallowed`);
+  await page.settle();
+  return button;
+};
+
+// The second click of a double click lands on whatever lies there now: nothing gets it for a second, then all works.
+function shut(page, what) {
+  const at = page.clock, probe = document.createElement("button");
+  let pressed = 0;
+  probe.onclick = () => pressed++;
+  for (const ms of [0, 300, 900, 999]) {
+    page.clock = at + ms;
+    assert.equal(page.click(probe), false, `${what}: a click after ${ms} ms gets through`);
+    for (const b of document.getElementById("main").querySelectorAll("button")) assert.equal(page.click(b), false, `${what}: "${b.textContent}" at ${ms} ms`);
+  }
+  page.clock = at + 1000;
+  assert.equal(page.click(probe), true, `${what}: still shut after a second`);
+  assert.equal(pressed, 1);
+  assert.deepEqual(page.posted, [], `${what}: something was sent`);
+}
+
+test("answer_in_inbox_on_work_opens_that_question_and_holds", async () => {
+  for (const phone of [false, true]) {
+    const page = await open("work", { phone, state: made(d => ({ ...d, questions: { open: [question("q0", "t5", "older", { askedAt: NOW - 900 }),
+      question("q1", "t1", "alpha")], history: [] } })) });
+    page.click(line(page, "alpha")); later(page);
+    await press(page, page.view("work"), "Answer in Inbox");
+    assert.equal(page.shown(), "inbox");
+    assert.equal(page.view("inbox").querySelector("h2[tabindex]").textContent, "May alpha?", "not the one on top of the list");
+    assert.deepEqual(page.history.entries, phone ? ["#inbox", "(item)"] : ["#inbox"], "Back returns to Work, on a phone by way of the list");
+    shut(page, "Answer in Inbox");
+  }
+});
+
+test("a_stopped_agent_in_the_office_panel_holds", async () => {
+  const page = await open("office");
+  const stopped = page.view("office").querySelectorAll(".line").find(l => l.textContent.includes("alpha"));
+  page.click(stopped); await page.settle();
+  assert.equal(page.shown(), "inbox");
+  assert.deepEqual(page.history.entries, ["#inbox"]);
+  shut(page, "stopped line");
+});
+
+test("answer_in_inbox_of_an_agent_holds_and_so_do_the_details_that_slide_in", async () => {
+  const page = await open("office");
+  page.room.onSelect("Cora"); await page.settle();
+  shut(page, "details opened");
+  later(page);
+  await press(page, page.view("office"), "Answer in Inbox");
+  assert.equal(page.shown(), "inbox");
+  shut(page, "agent details");
+  const back = await open("office");
+  for (const name of ["Vera", "Bo"]) {
+    back.click(back.view("office").querySelectorAll(".line").find(l => l.textContent.includes(name)));
+    shut(back, `the line of ${name}`);
+    later(back);
+  }
+});
+
+test("the_project_managers_figure_holds_though_it_opens_no_question", async () => {
+  const page = await open("office", { phone: true });
+  page.room.onSelect("pm:acme"); await page.settle();
+  assert.equal(page.shown(), "inbox");
+  assert.deepEqual(page.history.entries, ["#inbox"]);
+  shut(page, "front desk");
+});
+
+test("the_lines_that_move_the_page_hold", async () => {
+  const away = await open("inbox", { phone: true, customer: "globex" });
+  await press(away, away.view("inbox"), /Show all customers/);
+  shut(away, "elsewhere line");
+
+  const page = await open("work");
+  page.ctx.failed("", "something was not saved");
+  await press(page, document.getElementById("warn"), "Dismiss");
+  shut(page, "warnings");
+  later(page);
+  page.click(page.view("work").querySelector(".ticket"));
+  shut(page, "a ticket opens");
+  later(page);
+  await press(page, page.view("work").querySelector("dialog"), "Close");
+  page.click(line(page, "beta")); later(page);
+  await press(page, page.view("work"), "Show its tickets");
+  shut(page, "Show its tickets");
+});
+
+// a made-up layout: a line is 44 high, an open panel adds 356
+function measure(page) {
+  const view = page.view("work");
+  for (const l of view.querySelectorAll(".session")) l.getBoundingClientRect = () => {
+    let y = 0;
+    for (const wrap of l.parentNode.parentNode.children) { if (wrap === l.parentNode) break; y += wrap.children[1].hidden ? 44 : 400; }
+    return { top: y - view.scrollTop };
+  };
+  return view;
+}
+
+test("one_session_panel_at_a_time_and_its_text_stays", async () => {
+  const page = await open("work"), view = measure(page);
+  page.click(line(page, "alpha"));
+  later(page);
+  page.click(line(page, "beta"));
+  assert.deepEqual(lines(page).map(l => [l.querySelector("strong").textContent, !panel(l).hidden]).filter(x => x[1]), [["beta", true]]);
+  panel(line(page, "beta")).querySelector("textarea").value = "half a sentence";
+  shut(page, "the panel above closed and the line could not stay where it was");
+  later(page);
+  view.scrollTop = 500;
+  page.click(line(page, "alpha"));      // above beta: nothing to make up for
+  later(page);
+  view.scrollTop = 500;
+  const there = line(page, "beta").getBoundingClientRect().top;
+  page.click(line(page, "beta"));
+  assert.equal(line(page, "beta").getBoundingClientRect().top, there, "the page scrolls so that the line stays under the pointer");
+  assert.equal(page.click(line(page, "beta")), true, "it did not move, so nothing waits");
+  later(page);
+  page.click(line(page, "beta"));
+  assert.equal(panel(line(page, "beta")).querySelector("textarea").value, "half a sentence");
+});
+
+test("an_ended_session_keeps_its_text_to_itself", async () => {
+  const page = await open("work"), without = d => ({ ...d, terminals: d.terminals.filter(t => t.address !== "t2"), targets: d.targets.filter(t => t.address !== "t2") });
+  page.click(line(page, "beta"));
+  panel(line(page, "beta")).querySelector("textarea").value = "drop the test table";
+  page.click(line(page, "beta"));
+  page.click(line(page, "beta"));
+  await page.next(without);
+  // the same tool in the same folder gets the address
+  await page.next(d => ({ ...d, terminals: [...d.terminals, session("t2", "other", "working")], targets: [...d.targets, target(session("t2", "other", "working"))] }));
+  later(page);
+  const ended = panel(line(page, "beta")), other = panel(line(page, "other"));
+  assert.equal(line(page, "beta").querySelector(".says").textContent.startsWith("ended"), true);
+  assert.equal(other.querySelector("textarea").value, "");
+  assert.equal(ended.querySelector("textarea").value, "drop the test table");
+  assert.ok(page.buttons(ended, "Copy text").length, "Copy text on the ended line");
+  assert.equal(page.buttons(ended, "Send").length, 0);
+});
+
+test("today_in_figures_and_idle_sessions_folded", async () => {
+  const page = await open("work"), view = page.view("work");
+  const figures = view.querySelector(".figures").children.map(c => c.textContent);
+  assert.equal(figures.length, 3);
+  assert.match(figures[0], /^1passed today$/);
+  assert.match(figures[1], /^1failed$/);
+  assert.equal(view.querySelector(".figures").children[1].querySelector("b").className, "red");
+  assert.match(figures[2], /\$13\.55.*today · \$61\.20 in 7 days/);
+  assert.doesNotMatch(view.textContent, /need you/);
+
+  assert.deepEqual(lines(page).map(l => l.querySelector("strong").textContent), ["alpha", "beta"]);
+  assert.match(view.textContent, /2 idle/);
+  const toggle = view.querySelectorAll(".fold").flatMap(f => page.buttons(f, "Show"))[0];
+  page.click(toggle);
+  assert.deepEqual(lines(page).map(l => l.querySelector("strong").textContent), ["alpha", "beta", "gamma", "delta"]);
+  assert.equal(toggle.textContent, "Hide");
+
+  // the figure shows the group: whatever hid it goes, the page moves there and holds
+  page.click(line(page, "beta"));
+  later(page);
+  await press(page, view, "Show its tickets");
+  later(page);
+  view.querySelector("select").value = "";
+  view.scrollTop = 0;
+  page.click(view.querySelector(".figures").children[1]);
+  assert.ok(view.scrollTop > 0, "jumped to the group");
+  shut(page, "the failed figure");
+
+  const calm = await open("work", { state: made(d => ({ ...d, workspaces: [] })) });
+  assert.equal(calm.view("work").querySelector(".figures").children[1].querySelector("b").className, "");
+});
+
+test("a_panel_that_is_open_keeps_its_line_out_of_the_fold", async () => {
+  const page = await open("work");
+  page.click(line(page, "beta"));
+  await page.next(d => ({ ...d, terminals: d.terminals.map(t => (t.address === "t2" ? { ...t, status: "idle" } : t)),
+    targets: d.targets.map(t => (t.address === "t2" ? { ...t, status: "idle" } : t)) }));
+  assert.deepEqual(lines(page).map(l => l.querySelector("strong").textContent), ["alpha", "beta"]);
+});
+
+test("a_line_says_no_program_no_address_no_commit_and_one_time", async () => {
+  const page = await open("work"), view = page.view("work");
+  assert.equal(line(page, "beta").textContent, "betaworking");
+  page.click(line(page, "beta"));
+  assert.match(panel(line(page, "beta")).querySelector("p").textContent, /claude.*terminal t2/);
+  const failed = view.querySelectorAll(".ticket").find(t => t.textContent.includes("A-1"));
+  assert.match(failed.textContent, /rounding error/);
+  assert.doesNotMatch(failed.textContent + failed.title, /81aa03f| ago/);
+  assert.equal(failed.querySelector("small").textContent, "2 min");
+});
+
+test("a_ticket_opens_on_the_report_that_decides_its_group", async () => {
+  const page = await open("work"), view = page.view("work");
+  page.click(view.querySelectorAll(".ticket").find(t => t.textContent.includes("A-1")));
+  await page.settle();
+  const body = view.querySelector("dialog .body");
+  const named = text => text.split(/(?<=\.md)/)[0];
+  const what = body.children.map(c => (c.tagName === "H3" ? named(c.textContent) : c.tagName === "PRE" ? "-" : c.tagName === "DETAILS"
+    ? "folded " + named(c.querySelector("summary").textContent) : c.className));
+  assert.deepEqual(what, ["reviewer.md", "-", "Tell a session about this ticket", "form", "reviewer-opus.md", "-", "builder.md", "-", "folded brief.md"]);
+  assert.match(body.querySelector("h3 span").textContent, /^(today|yesterday|.+) \d\d:\d\d$/);
+  assert.equal(body.querySelector("details").open, false);
+  assert.doesNotMatch(body.querySelector("textarea").value, /81aa03f/);
+  assert.match(body.querySelector("textarea").value, /Remy reported fail \(rounding error\)/);
+  assert.match(body.textContent, /81aa03f/, "whole in the report");
+});
+
+test("history_has_spend_first_with_a_line_per_customer", async () => {
+  const page = await open("work"), history = page.view("work").querySelector("details.history");
+  history.open = true;
+  history.listeners.toggle.forEach(f => f());
+  const first = history.children.find(c => c.tagName === "DIV");
+  assert.equal(first.querySelector("h3").textContent, "Spend");
+  const rows = first.querySelectorAll(".kv").map(k => k.textContent);
+  assert.deepEqual(rows.slice(0, 3), ["Acme$11.00 today · $50.00 in 7 days", "Globex$2.55 today · $11.20 in 7 days", "api$13.55 today · $61.20 in 7 days"]);
+});
+
+test("the_details_of_an_agent_show_what_runs_first", async () => {
+  const page = await open("office");
+  page.room.onSelect("Bo"); await page.settle();
+  const who = page.view("office").querySelector(".who");
+  assert.deepEqual(who.children.slice(1).map(c => c.textContent.split(" ")[0]), ["Working", "A-2", "Reports", "A-1"]);
+});
+
+test("the_room_says_what_is_wrong_and_rests_behind_another_view", async () => {
+  let down = true;
+  const createOffice = () => ({ update() {}, setFrontDesk() {}, setSelected() {}, resize() {}, dispose() {}, setVisible: v => seen.push(v) }), seen = [];
+  const page = await open("office", { loadRoom: async () => { if (down) throw new Error("the office restarts"); return { createOffice }; } });
+  const stage = page.view("office").querySelector(".stage");
+  assert.match(stage.textContent, /could not be loaded/);
+  down = false;
+  await page.next();
+  assert.equal(stage.textContent, "");
+  page.ctx.open("work");
+  assert.deepEqual(seen.slice(-1), [false]);
+  location.hash = "#office"; page.ctx.open("office");
+  assert.deepEqual(seen.slice(-1), [true]);
+
+  const none = await open("office", { loadRoom: async () => ({ createOffice: () => { throw new Error("no context"); } }) });
+  assert.match(none.view("office").querySelector(".stage").textContent, /WebGL/);
+});
+
+test("the_team_says_what_is_not_saved_and_folds_the_technical_fields", async () => {
+  const page = await open("settings"), view = page.view("settings");
+  const team = () => view.querySelectorAll(".agent");
+  const advanced = team()[0].querySelector(".advanced");
+  assert.equal(advanced.open, false);
+  assert.deepEqual(advanced.querySelectorAll("[data-k]").map(x => x.dataset.k), ["file", "tool", "match", "robot"]);
+  assert.ok(view.querySelectorAll("details.advanced").some(d => d.textContent.includes("Hook events")), "Hook events under Advanced");
+  assert.doesNotMatch(view.textContent, /Default team(?!\?)/);
+  assert.ok(page.buttons(view, "Reset to the default team").length);
+  assert.ok(!view.querySelector(".unsaved").offsetParent, "nothing to save yet");
+
+  await press(page, team()[1], "Remove");
+  assert.equal(team().length, 1);
+  shut(page, "Remove moves the next agent into place");
+  later(page);
+  assert.ok(view.querySelector(".unsaved").offsetParent);
+  await press(page, view, "Undo changes");
+  assert.equal(team().length, 2);
+  assert.ok(!view.querySelector(".unsaved").offsetParent);
+  later(page);
+  await press(page, view, "Add an agent");
+  assert.equal(team()[2].querySelector(".advanced").open, true, "a new agent needs a report file");
+});
+
+test("a_question_that_is_not_open_leaves_nothing_chosen", async () => {
+  // beta stopped on a prompt, but its question was dismissed; alpha's is still open and on top of the list
+  const state = made(d => ({ ...d, targets: d.targets.map(t => ({ ...t, status: t.address === "t2" ? "blocked" : t.status })),
+    terminals: d.terminals.map(t => ({ ...t, status: t.address === "t2" ? "blocked" : t.status })) }));
+  for (const phone of [false, true]) {
+    const page = await open("work", { state, phone });
+    page.click(line(page, "beta")); later(page);
+    await press(page, page.view("work"), "Answer in Inbox");
+    const inbox = page.view("inbox"), nothing = () => {
+      assert.equal(page.shown(), "inbox");
+      assert.equal(inbox.querySelectorAll(".row").filter(r => r.getAttribute("aria-current")).length, 0);
+      assert.equal(inbox.querySelectorAll(".pick button").length, 0, "no choice to press");
+      assert.ok(!inbox.classList.contains("open"));
+    };
+    nothing();
+    assert.match(document.getElementById("toast").textContent, /answered or closed already/);
+    await page.next();
+    nothing();
+    later(page);
+    page.click(inbox.querySelector(".row"));      // a row you choose yourself opens as always
+    assert.equal(inbox.querySelectorAll(".pick button").length > 0, true);
+  }
+});
+
+test("a_new_session_starts_in_no_repo_you_did_not_choose", async () => {
+  const page = await open("work"), view = page.view("work"), start = view.querySelector(".start");
+  const repo = start.querySelector("select"), task = start.querySelector("textarea");
+  assert.equal(repo.value, "");
+  assert.equal(repo.options[0].textContent, "Choose a repo");
+  task.value = "do the thing";
+  await press(page, start, "Start session");
+  assert.deepEqual(page.posted, []);
+  assert.match(start.textContent, /Pick a repo first/);
+  repo.value = WS; repo.onchange();
+  await press(page, start, "Start session");
+  assert.deepEqual(page.posted, [["/api/start", { ws: WS, task: "do the thing" }]]);
+  assert.equal(localStorage.getItem("office.repo."), WS, "the next one starts there");
+});
+
+test("after_send_the_focus_is_back_on_send_and_esc_says_what_it_did", async () => {
+  const page = await open("work");
+  page.click(line(page, "beta"));
+  const at = panel(line(page, "beta"));
+  at.querySelector("textarea").value = "go on";
+  const [send] = page.buttons(at, "Send");
+  page.click(send);
+  document.activeElement = document.body;      // a browser drops the focus of a button that goes off
+  await page.settle();
+  assert.ok(document.activeElement === send, "the focus is not on Send");      // equal() would print the whole page
+  later(page);
+  await press(page, at, "Interrupt (Esc)");
+  assert.match(at.textContent, /Esc pressed\./);
+});

@@ -21,7 +21,7 @@ export function panel(d) {
 }
 
 export function createOfficeView(ctx) {
-  let d = null, lib = null, room = null, building = false, broken = false, colours = "", selected = null;
+  let d = null, lib = null, room = null, building = false, broken = false, tries = 0, colours = "", selected = null;
   const stage = h("div", { class: "stage" }), detail = h("div", { class: "who", hidden: "" });
   const stoppedHead = h("h2", {}), stopped = h("div", {}), workingHead = h("h2", {}), working = h("div", {});
   const side = h("aside", { "aria-label": "Who works on what" }, detail, stoppedHead, stopped, workingHead, working);
@@ -30,44 +30,59 @@ export function createOfficeView(ctx) {
   const wanted = () => (d.themes || []).find(t => t.id === prefs.get("theme", ""));      // room colours of your own
 
   function select(name) {
+    ctx.hold();                                  // the details come or go above the lines: what was under the pointer moves
     selected = selected === name ? null : name;
     if (room) room.setSelected(selected);
     draw();
     if (selected) side.scrollTop = 0;
   }
+  const say = text => stage.replaceChildren(h("p", { class: "nogl" }, text));
   async function start() {
     if (building || room || broken) return;
     building = true;
     try {
-      lib = lib || await import("../office3d.js");
+      // a browser keeps a failed import as failed: another try asks under another address
+      if (!lib) lib = await ctx.loadRoom("/office3d.js" + (tries ? "?again=" + tries : ""));
+    } catch (e) {
+      tries++; building = false;
+      return say("The room could not be loaded. It is tried again at the next update. The list still works.");
+    }
+    try {
+      stage.replaceChildren();
       const own = wanted();
       colours = JSON.stringify(own ? own.room : null);
       room = lib.createOffice(stage, { colors: own && own.room,
         onSelect: name => { if (name && name.startsWith("pm:")) ctx.open("inbox"); else if (name || selected) select(name || selected); } });
       room.setSelected(selected);
+      if (!el.offsetParent) room.setVisible(false);      // another view was opened while it loaded
     } catch (e) {
       broken = true;
-      stage.replaceChildren(h("p", { class: "nogl" }, "This browser could not start 3D graphics (WebGL), so the room cannot be drawn. The list still works."));
+      say("This browser could not start 3D graphics (WebGL), so the room cannot be drawn. The list still works.");
     }
     building = false;
     if (room) draw();
   }
 
+  // what runs now comes first; a report that was just written is listed apart, so it does not look like work
   function details(a) {
-    const lines = a.now.slice(0, 6).map(e => [e.ticket, e.via === "terminal" ? `terminal ${e.address}, ${e.status}`
-      : e.via === "subagent" ? `running as a subagent, ${ago(e.mtime, d.now)}` : `${where(e)}, ${ago(e.mtime, d.now)}`]);
-    if (!lines.length && a.last) lines.push([`Last: ${a.last.ticket}`, `${where(a.last)}, ${ago(a.last.mtime, d.now)}`]);
+    const said = e => [e.ticket, e.via === "terminal" ? `terminal ${e.address}, ${e.status}`
+      : e.via === "subagent" ? `running as a subagent, ${ago(e.mtime, d.now)}` : `${where(e)}, ${ago(e.mtime, d.now)}`];
+    const running = a.now.filter(e => e.via !== "report").slice(0, 6).map(said), reports = a.now.filter(e => e.via === "report").slice(0, 6).map(said);
+    if (!a.now.length && a.last) running.push([`Last: ${a.last.ticket}`, `${where(a.last)}, ${ago(a.last.mtime, d.now)}`]);
     const asked = d.questions.open.find(q => q.ask && a.now.some(e => e.address === q.address));
-    once(detail, [a.name, a.role, a.state, a.now.length, lines, asked && asked.id], () => [
+    const work = ([what, more]) => h("p", { class: "work-line" }, h("b", {}, what), " ", h("span", { class: "mid" }, more));
+    once(detail, [a.name, a.role, a.state, running, reports, asked && asked.id], () => [
       h("div", { class: "head" }, h("p", {}, h("b", {}, a.name), " ", h("span", { class: "mid" }, a.role)),
         h("button", { type: "button", class: "link", onclick: () => select(a.name) }, "Close")),
-      h("p", { class: a.state === "blocked" ? "red" : "mid" }, STATE_TEXT[a.state] + (a.now.length > 1 ? ` (${a.now.length})` : "")),
-      ...(lines.length ? lines.map(([what, more]) => h("p", { class: "work-line" }, h("b", {}, what), " ", h("span", { class: "mid" }, more)))
-        : [h("p", { class: "mid" }, "Nothing in the last 7 days")]),
+      h("p", { class: a.state === "blocked" ? "red" : "mid" }, STATE_TEXT[a.state] + (running.length > 1 ? ` (${running.length})` : "")),
+      ...running.map(work),
+      reports.length ? h("p", { class: "mid sub" }, "Reports") : null,
+      ...reports.map(work),
+      running.length || reports.length ? null : h("p", { class: "mid" }, "Nothing in the last 7 days"),
       asked ? h("button", { type: "button", class: "b main", onclick: () => ctx.open("inbox", asked.id) }, "Answer in Inbox") : null].filter(Boolean));
   }
 
-  const line = (r, kind, onclick) => h("button", { type: "button", class: "line " + kind, onclick },
+  const line = (r, kind, onclick) => h("button", { type: "button", class: "line " + kind, title: r.text || "", onclick },
     h("u", { "aria-hidden": "true" }), h("strong", {}, r.name), h("span", {}, r.text || ""), h("small", {}, r.ts ? age(r.ts, d.now) : ""));
 
   function draw() {
@@ -97,6 +112,7 @@ export function createOfficeView(ctx) {
       draw();
       start();
     },
-    show() {},
+    show() { if (room) room.setVisible(true); },
+    hide() { if (room) room.setVisible(false); },
   };
 }

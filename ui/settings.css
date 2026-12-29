@@ -8,20 +8,27 @@
 .settings .set span { overflow-wrap: anywhere; }
 .settings .set select { flex: none; max-width: 60%; }
 .settings input[type="checkbox"] { width: 22px; height: 22px; flex: none; margin: 0; accent-color: var(--acc); }
+/* outside the box: inside it the ring has the colour of a checked box */
+.settings input[type="checkbox"]:focus-visible { outline-offset: 2px; border-radius: 4px; }
 .settings input[type="search"], .settings input[type="text"], .settings .fields select { width: 100%; height: 40px; background: var(--up);
   border: 1px solid var(--line); border-radius: 9px; padding: 0 12px; font-size: 16px; font-weight: 400; color: var(--ink); }
 .settings .block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .settings .block p { font-size: 14px; }
 .settings .good { color: var(--go); font-weight: 600; }
 .settings code { font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--up); border: 1px solid var(--line); border-radius: 8px;
-  padding: 4px 8px; overflow-wrap: anywhere; }
+  padding: 4px 8px; overflow-wrap: anywhere; display: inline-block; max-width: 100%; }
 
 .settings .agent { border-top: 1px solid var(--line); }
-.settings .agent summary { cursor: pointer; display: flex; align-items: center; gap: 12px; min-height: 44px; list-style: none; }
-.settings .agent summary::-webkit-details-marker { display: none; }
-.settings .agent summary::before { content: "›"; color: var(--mid); }
-.settings .agent[open] summary::before { transform: rotate(90deg); }
+.settings .agent summary, .settings .advanced summary { cursor: pointer; display: flex; align-items: center; gap: 12px; min-height: 44px; list-style: none; }
+.settings .agent summary::-webkit-details-marker, .settings .advanced summary::-webkit-details-marker { display: none; }
+.settings .agent summary::before, .settings .advanced summary::before { content: "›"; color: var(--mid); }
+.settings .agent[open] > summary::before, .settings .advanced[open] > summary::before { transform: rotate(90deg); }
 .settings .agent summary b { font-weight: 600; min-width: 64px; overflow-wrap: anywhere; }
+.settings .fields .advanced { grid-column: 1 / -1; }
+.settings .advanced > p { font-size: 14px; }
+.settings .hooks { margin-top: 26px; border-top: 1px solid var(--line); }
+.settings .hooks h2 { padding: 0; }
+.settings .unsaved { display: inline-flex; align-items: center; gap: 10px; font-size: 14px; }
 .settings .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: end; padding: 4px 0 14px; }
 .settings .fields .check { display: flex; align-items: center; gap: 8px; min-height: 44px; }
 .settings .fields .b { justify-self: start; }

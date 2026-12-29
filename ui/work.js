@@ -2,11 +2,11 @@
 // ticketGroups() and sessionRows() only work things out; createWork() draws. Names, titles and reports come from
 // other people and from terminals: they go in as text only.
 
-import { h, age, ago, midnight, once, place } from "./dom.js";
+import { h, age, midnight, once, place } from "./dom.js";
 import { forCustomer } from "../followups.js";
-import { standing } from "./inbox.js";
+import { dimmer } from "./guard.js";
 import { createSender, sessionKey } from "./send.js";
-import { createHistory, createReader, limitLine, money, titleOf, where } from "./history.js";
+import { createHistory, createReader, limitLine, money, reason, titleOf, where } from "./history.js";
 
 const DAY = 86400, SHOWN = 30;           // of one group of tickets
 const SHELLS = ["sh", "bash", "zsh", "fish"];
@@ -41,8 +41,8 @@ export function passedToday(d) {
   return done ? done.rows.filter(r => r.last.mtime >= start).length : 0;
 }
 
-/* Your sessions, the ones that need you first. */
-export function sessionRows(d) {
+/* Your sessions, the ones that need you first. keyOf: which session a terminal holds. */
+export function sessionRows(d, keyOf = sessionKey) {
   const open = new Map(d.questions.open.map(q => [q.address, q]));
   const stuck = new Map((d.stuck || []).map(x => [x.address, x.minutes]));
   const order = ["need", "working", "told", "idle"];
@@ -50,7 +50,7 @@ export function sessionRows(d) {
     const q = open.get(t.address), need = q && q.ask;
     const state = t.status === "blocked" ? "need" : t.status === "working" ? "working" : need ? "need" : q ? "told" : "idle";
     const says = t.status === "blocked" ? "stopped on a prompt" : t.status === "working" ? "working" : need ? "waits for your reply" : q ? "finished, nothing asked" : (t.status || "idle");
-    return { key: sessionKey(t), address: t.address, label: t.name || t.where || t.address, parent: t.parent, agent: t.agent, cwd: t.cwd, customer: t.customer || "",
+    return { key: keyOf(t), address: t.address, label: t.name || t.where || t.address, parent: t.parent, agent: t.agent, cwd: t.cwd, customer: t.customer || "",
              state, says, minutes: stuck.get(t.address) || 0, repos: t.cwd ? d.workspaces.filter(ws => inFolder(ws.path, t.cwd)) : [] };
   }).sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state));
 }
@@ -82,50 +82,89 @@ const kept = (map, key, make) => { if (!map.has(key)) map.set(key, make()); retu
 
 export function createWork(ctx) {
   let all = null, d = null, filter = "", filterName = "";      // all: everyone's state; d: the chosen customer's
-  const sender = createSender(ctx.post, () => (all && all.terminals) || []);
+  const keyOf = ctx.sessions.of;
+  const sender = createSender(ctx.post, () => (all && all.terminals) || [], undefined, { keyOf, held: () => dim() });
   const reader = createReader(ctx, sender), history = createHistory(ctx, reader);
   const visible = node => !!node.offsetParent;
 
   /* ---------- today in figures ---------- */
-  const passed = h("b", {}), need = h("b", {}), needWord = h("span", { class: "mid" }, "need you"), spent = h("b", {}), limits = h("div", { class: "limits mid" });
-  const needBox = h("button", { type: "button", onclick: () => ctx.open("inbox") }, need, needWord);
-  const figures = h("div", { class: "figures" }, h("div", {}, passed, h("span", { class: "mid" }, "passed today")), needBox,
-    h("div", { title: "What today's sessions would cost at API prices. On a subscription you do not pay this." }, spent, h("span", { class: "mid" }, "spent today, API prices")));
+  const passed = h("b", {}), failed = h("b", {}), spent = h("b", {}), spentWords = h("span", { class: "mid" }), limits = h("div", { class: "limits mid" });
+  const failedBox = h("button", { type: "button", onclick: showFailed }, failed, h("span", { class: "mid" }, "failed"));
+  const figures = h("div", { class: "figures" }, h("div", {}, passed, h("span", { class: "mid" }, "passed today")), failedBox,
+    h("div", { title: "What the sessions would cost at API prices. On a subscription you do not pay this." }, spent, spentWords));
+  let failures = 0;
 
   function drawFigures() {
     set(passed, String(passedToday(d)));
-    const s = standing(all, ctx.lists, ctx.customer());
-    set(need, s.text); need.className = s.n ? "red" : "";
-    needBox.title = s.words; needBox.setAttribute("aria-label", `Inbox: ${s.words}`);
-    set(spent, d.cost && d.cost.today != null ? money(d.cost.today) : "–");
+    failures = ticketGroups(d, "").find(g => g.id === "failed")?.rows.length || 0;
+    set(failed, String(failures)); failed.className = failures ? "red" : "";
+    failedBox.setAttribute("aria-disabled", String(!failures));
+    failedBox.setAttribute("aria-label", failures ? `${failures} failed or blocked: show them` : "Nothing failed or blocked");
+    const cost = d.cost && d.cost.today != null ? d.cost : null;
+    set(spent, cost ? money(cost.today) : "–");
+    set(spentWords, cost ? `today · ${money(cost.week || 0)} in 7 days` : "spent today");
     // the header has no room for the limits on a phone: they are here
     const u = d.usage || {}, windows = u.windows || [];
     once(limits, [windows, u.note], () => [...windows.map(w => h("p", {}, limitLine(w))), u.note ? h("p", {}, u.note) : null].filter(Boolean));
+  }
+  // the page moves to a place further down, under the pointer: then it holds
+  function jumpTo(node) {
+    const at = el.scrollTop;
+    node.scrollIntoView({ block: "start" });
+    if (el.scrollTop !== at) ctx.hold();
+  }
+  function showFailed() {
+    if (!failures) return;
+    filter = "";
+    drawTickets();
+    jumpTo(heads.get("failed").box);
   }
 
   /* ---------- your sessions ---------- */
   const sessions = new Map();                  // sessionKey -> its line and panel, kept so that what you typed stays
   let order = [];                              // the keys as the lines were last drawn
   const sessionCount = h("small", { class: "mid" }), sessionList = h("div", {}), noSessions = h("p", { class: "mid" });
+  // the sessions that do nothing are folded away, with their number
+  let under = new Map(), idleOpen = false;      // key -> it stood below the fold when last drawn
+  const idleWords = h("h3", {}), idleToggle = h("button", { type: "button", class: "link", onclick: () => {
+    idleOpen = !idleOpen;
+    if (!idleOpen) for (const [key, below] of under) if (below && sessions.has(key)) sessions.get(key).open = false;
+    drawSessions();
+  } });
+  const idleHead = h("div", { class: "group fold" }, idleWords, idleToggle);
 
   function session(key, address) {
     const dot = h("u", { "aria-hidden": "true" }), name = h("strong", {}), says = h("span", {}), long = h("span", { class: "red" }), meta = h("small", {});
     const line = h("button", { type: "button", class: "session", "aria-expanded": "false" }, dot, name, h("span", { class: "says" }, says, long), meta);
     const info = h("p", { class: "mid" }), area = h("textarea", {}), label = h("label", {}, h("span", {}), area);
     const why = h("p", { class: "mid" }), answer = button("Answer in Inbox", "main", () => {
+      if (sender.quiet()) return;                // it can take the place of Send while you click
       const q = all.questions.open.find(x => x.address === address && x.kind === "blocked");
       ctx.open("inbox", q ? q.id : "closed");
     });
     const send = button("Send", "main"), look = button("Show output"), esc = button("Interrupt (Esc)"), end = button("End session"),
-      mute = button("", "soft"), tickets = button("Show its tickets"), note = h("p", { role: "status" });
+      mute = button("", "soft"), tickets = button("Show its tickets"), copy = button("Copy text"), note = h("p", { role: "status" });
     const out = h("pre", { class: "screen", hidden: "" });
     esc.title = "Presses Esc in this session, which stops what it is doing.";
     end.title = "Ends this session's program. Its terminal closes.";
     mute.title = "No pushes for this session until you unmute it or it ends.";
-    const panel = h("div", { class: "panel", hidden: "" }, info, why, label, h("div", { class: "do" }, send, answer, look, esc, end, mute, tickets), note, out);
-    const s = { el: h("div", {}, line, panel), line, panel, dot, name, says, long, meta, info, area, label, why, answer, send, look, esc, end, mute, tickets, note, out,
+    const panel = h("div", { class: "panel", hidden: "" }, info, why, label, h("div", { class: "do" }, send, copy, answer, look, esc, end, mute, tickets), note, out);
+    const s = { el: h("div", {}, line, panel), line, panel, dot, name, says, long, meta, info, area, label, why, answer, send, look, esc, end, mute, tickets, copy, note, out,
                 open: false, sending: false, row: null, shape: "", get text() { return area.value; } };
-    line.onclick = () => { s.open = !s.open; drawSessions(); };
+    // one panel is open at a time; what was typed in another stays there
+    line.onclick = () => {
+      const open = !s.open, at = line.getBoundingClientRect().top, others = [...sessions.values()].filter(x => x !== s && x.open);
+      for (const x of others) x.open = false;
+      s.open = open;
+      drawSessions();
+      // a panel above closed: the page follows, so that the line stays under the pointer. Where it cannot, it holds.
+      if (others.length) el.scrollTop += line.getBoundingClientRect().top - at;
+      if (Math.abs(line.getBoundingClientRect().top - at) > 2) ctx.hold();
+    };
+    copy.onclick = async () => {
+      try { await navigator.clipboard.writeText(area.value); note.className = "good"; note.textContent = "Copied."; }
+      catch (e) { area.focus(); area.select(); note.className = "err"; note.textContent = "Not copied. Select the text and copy it yourself."; }
+    };
     area.oninput = () => drawSession(s);
     // the answer to a click shows at the session; a failure also in the line under the header when the session is out of sight
     const tell = (r, good, what) => {
@@ -148,13 +187,21 @@ export function createWork(ctx) {
       s.sending = false;
       if (r.ok && area.value === text) area.value = "";
       tell(r, "Sent.", what); drawSession(s);
+      // the button was off while it sent, so the focus fell to the page
+      if (document.activeElement === document.body && s.open) send.focus({ preventScroll: true });
     };
     look.onclick = async () => {
+      // the box has its full height at once, so nothing moves under the pointer when the text arrives
+      if (out.hidden) out.textContent = "Reading…";
+      out.hidden = false;
+      const at = el.scrollTop;
+      out.scrollIntoView({ block: "nearest" });
+      if (el.scrollTop !== at) ctx.hold();
       let text = null;
       try { const r = await ctx.get("/api/screen?address=" + encodeURIComponent(address)); text = r.ok ? (await r.json()).text : null; } catch (e) {}
-      out.hidden = false; out.textContent = text == null ? "Could not read this terminal." : (text || "(screen is empty)"); out.scrollTop = out.scrollHeight;
+      out.textContent = text == null ? "Could not read this terminal." : (text || "(screen is empty)"); out.scrollTop = out.scrollHeight;
     };
-    esc.onclick = () => click("/api/control", { address, action: "interrupt" }, "Done.", `Esc did not reach ${named()}`);
+    esc.onclick = () => click("/api/control", { address, action: "interrupt" }, "Esc pressed.", `Esc did not reach ${named()}`);
     end.onclick = async () => {
       const what = `${named()} was not ended`;
       if (sender.quiet() || !confirm(`End the session ${named()}? What it has not saved or committed is lost.`)) return;
@@ -169,7 +216,7 @@ export function createWork(ctx) {
     tickets.onclick = () => {
       filter = filter === s.row.cwd ? "" : s.row.cwd; filterName = s.row.label;
       drawTickets();
-      if (filter) ticketSection.scrollIntoView({ block: "start" });
+      if (filter) jumpTo(ticketSection);
     };
     return s;
   }
@@ -184,10 +231,10 @@ export function createWork(ctx) {
     s.says.className = row.state === "need" && !gone ? "red" : "";
     set(s.long, !gone && row.minutes ? `${row.says === "working" ? "" : " · "}working ${row.minutes} min on one turn` : "");
     s.says.hidden = !gone && !!row.minutes && row.says === "working";
-    set(s.meta, [row.parent ? "started by " + row.parent : "", row.agent, row.address].filter(Boolean).join(" · "));
+    set(s.meta, row.parent ? "started by " + row.parent : "");
     s.line.setAttribute("aria-expanded", String(s.open));
     s.panel.hidden = !s.open;
-    set(s.info, [`terminal ${row.address}`, row.repos.length ? "in " + row.repos.map(where).join(", ") : ""].filter(Boolean).join(" · "));
+    set(s.info, [row.agent, `terminal ${row.address}`, row.repos.length ? "in " + row.repos.map(where).join(", ") : ""].filter(Boolean).join(" · "));
     const why = gone ? (all.herdrError ? "Herdr is not reachable just now." : "This session has ended.") + (s.area.value ? " What you typed is still here." : "")
       : blocked ? "It is stopped on a prompt: answer that first. A message typed into a prompt could choose something by accident."
         : !target ? (all.mode.herdr ? "This session cannot be reached from here." : "Without Herdr this page lists the session; it cannot type into it or end it.") : "";
@@ -197,10 +244,11 @@ export function createWork(ctx) {
     const shape = s.open ? `${write} ${blocked} ${!!gone}` : "";
     if (s.shape && shape && s.shape !== shape) sender.moved();
     s.shape = shape;
-    set(s.label.firstChild, `Message to ${row.label} (${row.address}). It is typed into this session and sent with Enter.`);
+    set(s.label.firstChild, gone ? "What you typed for this session" : `Message to ${row.label} (${row.address}). It is typed into this session and sent with Enter.`);
     s.area.setAttribute("aria-label", `Message to ${row.label}`);
     s.label.hidden = !(write || (gone && s.area.value));
     s.send.hidden = !write; s.send.disabled = s.sending;
+    s.copy.hidden = !(gone && s.area.value);
     s.answer.hidden = !blocked;
     s.look.hidden = s.esc.hidden = s.end.hidden = s.mute.hidden = !target;
     if (target) { set(s.mute, target.muted ? "Unmute pushes" : "Mute pushes"); s.mute.dataset.on = target.muted ? "" : "1"; }
@@ -209,12 +257,19 @@ export function createWork(ctx) {
   }
 
   function drawSessions() {
-    const rows = sessionLines(sessionRows(d), sessions, order, ctx.customer());
-    const drawnKeys = new Set(rows.map(r => r.key)), everywhere = new Set((all.terminals || []).map(sessionKey));
+    const rows = sessionLines(sessionRows(d, keyOf), sessions, order, ctx.customer());
+    const drawnKeys = new Set(rows.map(r => r.key)), everywhere = new Set((all.terminals || []).map(keyOf));
     for (const key of sessions.keys()) if (!everywhere.has(key) && !drawnKeys.has(key) && !sessions.get(key).text) sessions.delete(key);
     const nodes = rows.map(row => { const s = kept(sessions, row.key, () => session(row.key, row.address)); s.row = row; return s; });
     order = rows.map(r => r.key);
-    keepFocus(() => place(sessionList, nodes.map(s => s.el)));
+    // while a panel is open no line crosses the fold, also when what it does changes
+    const frozen = nodes.some(s => s.open);
+    under = new Map(nodes.map(s => [s.row.key, frozen && under.has(s.row.key) ? under.get(s.row.key) : !s.row.gone && s.row.state === "idle" && !s.text]));
+    const above = nodes.filter(s => !under.get(s.row.key)), below = nodes.filter(s => under.get(s.row.key));
+    set(idleWords, `${below.length} idle`);
+    set(idleToggle, idleOpen ? "Hide" : "Show");
+    idleToggle.setAttribute("aria-expanded", String(idleOpen)); idleToggle.setAttribute("aria-label", `${idleOpen ? "Hide" : "Show"} the idle sessions`);
+    keepFocus(() => place(sessionList, [...above.map(s => s.el), ...(below.length ? [idleHead] : []), ...(idleOpen ? below.map(s => s.el) : [])]));
     nodes.forEach(drawSession);
     set(sessionCount, String(rows.filter(r => !r.gone).length));
     noSessions.hidden = !!rows.length;
@@ -238,16 +293,17 @@ export function createWork(ctx) {
     set(e.id_, r.t.id);
     set(e.ttl, titleOf(r.t));
     const report = r.last;
-    const says = report ? `${report.agent}${report.round > 1 ? " r" + report.round : ""}: ${report.status || "writing"}${failed && report.why ? ": " + report.why : ""}` : "no report yet";
-    const since = failed ? ago(report.mtime, d.now) : "";
+    const why = report ? reason(report.why) : "";
+    const says = report ? `${report.agent}${report.round > 1 ? " r" + report.round : ""}: ${report.status || "writing"}${failed && why ? ": " + why : ""}` : "no report yet";
     const note = r.earlier.length ? r.earlier.map(x => `${x.agent} ${x.status === "fail" ? "failed" : "is blocked"}`).join(" and ") + " earlier" : "";
-    const rest = [note, since, where(r.ws)].filter(Boolean).join(" · ");
+    const rest = [note, where(r.ws)].filter(Boolean).join(" · ");
     once(e.who, [says, rest, r.rounds, failed], () => [
       r.rounds ? h("strong", { class: "red" }, `round ${r.rounds} · `) : null,
       h("span", { class: failed ? "says red" : "says" }, says), h("span", { class: "rest" }, ` · ${rest}`)].filter(Boolean));
     e.who.classList.toggle("loud", !!(failed || note || r.rounds));
     e.title = [titleOf(r.t), says, rest].filter(Boolean).join(" · ");
-    set(e.when, [r.t.cost >= 0.5 ? "~$" + Math.round(r.t.cost) : "", age(r.t.mtime, d.now)].filter(Boolean).join(" · "));
+    // one time per line: of a failed ticket that of the failure
+    set(e.when, [r.t.cost >= 0.5 ? "~$" + Math.round(r.t.cost) : "", age(failed ? report.mtime : r.t.mtime, d.now)].filter(Boolean).join(" · "));
     return e;
   }
 
@@ -316,14 +372,15 @@ export function createWork(ctx) {
   }
   go.onclick = async () => {
     if (sender.quiet()) return;
-    const text = task.value, ws = d.workspaces.find(w => w.path === repo.value) || {};
+    if (!repo.value) { said.className = "err"; said.textContent = "Pick a repo first."; return; }
+    const text = task.value, ws = d.workspaces.find(w => w.path === repo.value) || {}, chosen = repo.value;
     const c = click(ws.customer, `The new session in ${ws.repo} was not started`), mine = c.from;
     mine.starting = true; startButtons();
     const r = await sender.send("/api/start", { ws: repo.value, task: text });
     mine.starting = false; startButtons();
     if (!r) return;
     c.answer(r, "Started. It appears in the office in a moment.");
-    if (r.ok) { if (mine.task === text) mine.task = ""; if (mine === form && task.value === text) task.value = ""; }
+    if (r.ok) { ctx.prefs.set("repo." + mine.id, chosen); if (mine.task === text) mine.task = ""; if (mine === form && task.value === text) task.value = ""; }
   };
   repo.onchange = () => { said.textContent = ""; form.noRepo = false; startButtons(); };
   keep.onclick = async () => {
@@ -361,12 +418,13 @@ export function createWork(ctx) {
     set(how, `Runs "${d.startWith}" in a new Herdr terminal in the repo you pick, with your task as its first prompt.`);
     const repos = d.workspaces.map(ws => [ws.path, where(ws)]), sig = JSON.stringify(repos);
     if (switched || repo.dataset.sig !== sig) {
-      // a repo that is gone while you typed for it leaves the choice empty: the first would get what was meant for another
-      const want = switched ? form.ws : repo.value;
-      repo.replaceChildren(...repos.map(([value, text]) => h("option", { value }, text))); repo.dataset.sig = sig;
-      const there = !!want && repos.some(r => r[0] === want);
+      // Nothing is chosen for you but the repo of the last start. A repo that is gone while you typed for it leaves the
+      // choice empty.
+      const want = switched ? form.ws : repo.value, last = ctx.prefs.get("repo." + id, ""), has = value => repos.some(r => r[0] === value);
+      repo.replaceChildren(...[["", "Choose a repo"], ...repos].map(([value, text]) => h("option", { value }, text))); repo.dataset.sig = sig;
+      const there = !!want && has(want);
       form.noRepo = !there && !!task.value && !!d.customers.length && !!(want || form.noRepo);
-      if (there) repo.value = want; else if (form.noRepo) repo.selectedIndex = -1;
+      repo.value = there ? want : !want && !form.noRepo && has(last) ? last : "";
     }
     startButtons();
   }
@@ -374,6 +432,7 @@ export function createWork(ctx) {
   const ticketSection = h("section", {}, heading("Tickets, last 7 days", select), noTickets, ticketList, boards);
   const el = h("section", { class: "work", id: "view-work" }, h("div", { class: "wrap" }, h("h1", { class: "sr" }, "Work"), figures, limits,
     h("section", {}, heading("Sessions", sessionCount), noSessions, sessionList), ticketSection, startSection, history.el, reader.el));
+  const dim = dimmer(el);
 
   return {
     el,

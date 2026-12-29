@@ -2,6 +2,7 @@
 .work .figures { display: flex; flex-wrap: wrap; gap: 8px 36px; padding-top: 20px; }
 .work .figures > * { display: grid; }
 .work .figures b { font-size: 26px; line-height: 1.2; font-family: var(--head); }
+.work .figures > [aria-disabled="true"] { cursor: default; }
 .work .limits { display: none; padding-top: 12px; font-size: 14px; }
 .work .title { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 12px; padding: 26px 0 8px; }
 .work h2 { font-size: 18px; font-family: var(--head); margin: 0; }
@@ -29,7 +30,8 @@
 .ticket .who strong { flex: none; }
 .panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 6px 4px 18px 24px; }
 .panel p:empty { display: none; }
-.work .screen { max-height: 280px; overflow: auto; }
+/* a fixed height: nothing moves under the pointer when the text arrives */
+.work .screen { height: 240px; overflow: auto; }
 .work .form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; max-width: 660px; }
 .work .form select { height: 44px; }
 
@@ -45,6 +47,7 @@
 
 .templates { display: flex; flex-wrap: wrap; gap: 8px; }
 .templates:empty { display: none; }
+.start > p { padding-bottom: 10px; }
 .templates span { display: inline-flex; gap: 2px; }
 
 /* history */
@@ -80,9 +83,15 @@
 .reader::backdrop { background: color-mix(in srgb, var(--bg) 75%, transparent); }
 .reader .bar { flex: none; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
 .reader .bar b { overflow-wrap: anywhere; }
+.reader .bar button { flex: none; }
 .reader .body { overflow: auto; padding: 4px 16px 20px; }
 .reader h3 { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; font-size: 14px; margin: 16px 0 6px; }
-.reader h3 span { font-weight: 400; }
+.reader h3 span, .reader summary span { font-weight: 400; color: var(--mid); }
+.reader summary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-height: 44px; margin-top: 10px; cursor: pointer;
+  font-size: 14px; font-weight: 600; }
+.reader summary::before { content: "›"; color: var(--mid); }
+.reader summary span { margin-left: auto; }
+.reader details[open] summary::before { transform: rotate(90deg); }
 .reader pre { margin: 0; padding: 12px; background: var(--up); border: 1px solid var(--line); border-radius: 10px; white-space: pre-wrap; overflow-wrap: anywhere;
   font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .reader .form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }

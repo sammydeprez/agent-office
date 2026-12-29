@@ -3,6 +3,8 @@
 import { h, post, prefs, clock, place, once } from "./dom.js";
 import { createLists } from "../followups.js";
 import { createInbox, standing } from "./inbox.js";
+import { shield } from "./guard.js";
+import { createLives } from "./send.js";
 import { createWork } from "./work.js";
 import { createOfficeView } from "./office.js";
 import { createSettings } from "./settings.js";
@@ -35,7 +37,8 @@ function usage(host) {
   };
 }
 
-export function createApp(token) {
+// loadRoom: the 3D room, loaded when the Office is first opened
+export function createApp(token, { loadRoom = url => import(url) } = {}) {
   const $ = id => document.getElementById(id);
   const send = (path, body) => post(path, body, token);
   let all = null, choice = prefs.get("customer", ""), visits = 0, current = "", lastUpdate = 0, offline = false, stream = null;
@@ -43,6 +46,8 @@ export function createApp(token) {
   let toastTimer = 0;
   const lists = createLists({ post: send, token, fetch: (url, opts) => fetch(url, opts), onChange: () => draw() });
   const customer = () => (all && all.customers.some(c => c.id === choice) ? choice : "");
+  const hold = shield(window, $("main"));
+  const sessions = createLives();                // sees every state, also while another view is shown
 
   const toast = $("toast"), toastText = h("span", {}), undo = h("button", { type: "button" }, "Undo");
   toast.append(toastText, undo);
@@ -60,10 +65,18 @@ export function createApp(token) {
     hideLater();
   }
 
+  /* The one way a click changes view. The page holds first, then the view changes, with an entry of its own so that
+     Back returns; then the question that was asked for, if one was. */
+  function open(view, question) {
+    hold();
+    if (view !== current) history.pushState(null, "", "#" + view);
+    go(view);
+    if (question && !views.inbox.openQuestion(question)) say("That question is answered or closed already.");
+  }
+
   const ctx = {
-    h, post: send, prefs, lists, toast: say, customer, tick,
+    h, post: send, prefs, lists, toast: say, customer, tick, open, hold, sessions, loadRoom,
     get: path => fetch(path, { headers: { "X-Office-Token": token } }),     // for what is not in the state: a screen, a ticket
-    open: (view, target) => { go(view); if (target) showQuestion(target); },
     state: () => all,
     visits: () => visits,           // how often another customer was chosen
     choose,
@@ -73,14 +86,6 @@ export function createApp(token) {
       draw();
     },
   };
-  // one question in the inbox, by its own filter, search and row: the inbox has no call for it
-  function showQuestion(id) {
-    const box = views.inbox.el.querySelector("input[type=search]");
-    if (box.value) { box.value = ""; box.oninput(); }
-    views.inbox.el.querySelector('[data-part="waiting_on_you"]').click();
-    const row = views.inbox.el.querySelector(`.row[data-key="q:${CSS.escape(id)}"]`);
-    if (row) row.click(); else say("That question is answered or closed already.");
-  }
   const views = { inbox: createInbox(ctx), office: createOfficeView(ctx), work: createWork(ctx), settings: createSettings(ctx) };
   for (const v of Object.values(views)) { v.el.hidden = true; $("main").append(v.el); }
 
@@ -127,7 +132,7 @@ export function createApp(token) {
       : out.map(t => h("p", {}, t))));
     const failed = [...lists.failures(), ...lost].map(f => f.text);
     once(failures, failed, () => (failed.length ? [...failed.map(t => h("p", { class: "red" }, t)),
-      h("button", { type: "button", class: "link", onclick: () => { lost = []; lists.dismissFailures(); draw(); } }, "Dismiss")] : []));
+      h("button", { type: "button", class: "link", onclick: () => { hold(); lost = []; lists.dismissFailures(); draw(); } }, "Dismiss")] : []));
     warn.hidden = !out.length && !failed.length;
   }
 
@@ -144,7 +149,9 @@ export function createApp(token) {
     views[current].update(all);
   }
   function go(name) {
+    const was = current;
     current = viewOf(name) || "inbox";
+    if (was && was !== current) views[was].hide?.();
     for (const [id, v] of Object.entries(views)) v.el.hidden = id !== current;
     for (const a of document.querySelectorAll("nav a")) {
       if (a.hash === "#" + current) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
@@ -164,6 +171,7 @@ export function createApp(token) {
   /* ---------- live updates ---------- */
   function apply(d) {
     all = d; lastUpdate = Date.now(); offline = false;
+    sessions.see(d.terminals || [], !d.herdrError);
     lists.setState(all, choice);
     draw();
   }

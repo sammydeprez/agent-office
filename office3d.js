@@ -326,17 +326,22 @@ export function createOffice(container, { onSelect, colors = null } = {}) {
   const narrow = () => container.clientWidth < 600;      // a phone
   function placeTags() {
     // lowest on screen first; a tag that would cover one already placed is lifted above it
+    // (on a phone it steps aside or down instead, never far from its agent)
     const items = [...tagEls].map(([name, el]) => { const p = people.get(name).g.position, [x, y] = screen(p.x, p.y + 1.78, p.z);
       return { el, x, y, w: el.offsetWidth || 60, h: el.offsetHeight || 20, first: narrow() && el.classList.contains("blocked") }; })
       .sort((a, b) => b.first - a.first || b.y - a.y);      // on a phone "I need you!" stays with its agent
     const placed = [];
+    const hits = it => placed.find(o => Math.abs(o.x - it.x) < (o.w + it.w) / 2 && it.y > o.y - o.h - 2 && it.y - it.h < o.y + 2);
     for (const it of items) {
-      for (let pass = 0; pass < 4; pass++) {
-        const hit = placed.find(o => Math.abs(o.x - it.x) < (o.w + it.w) / 2 && it.y > o.y - o.h - 2 && it.y - it.h < o.y + 2);
+      if (narrow()) {
+        const { x, y, w, h } = it, spots = [[0, 0], [0, -1], [0, 1], [-.6, 0], [.6, 0], [-.6, -1], [.6, -1], [-.6, 1], [.6, 1]];
+        const free = spots.find(([dx, dy]) => (it.x = x + dx * w, it.y = Math.max(h, y + dy * (h + 3)), !hits(it)));
+        if (!free) { it.x = x; it.y = Math.max(h, y); }      // over one another is better than far off
+      } else for (let pass = 0; pass < 4; pass++) {
+        const hit = hits(it);
         if (!hit) break;
         it.y = hit.y - hit.h - 3;
       }
-      if (narrow()) it.y = Math.max(it.h, it.y);        // over one another is better than out of sight
       placed.push(it); put(it.el, it.x, it.y);
     }
   }
@@ -410,7 +415,7 @@ export function createOffice(container, { onSelect, colors = null } = {}) {
 
   /* ---------- animation ---------- */
   const clockT = new THREE.Clock();
-  let selected = null, lastWander = 0, visible = true;
+  let selected = null, lastWander = 0;
   function animatePerson(p, dt, t) {
     const walking = p.path.length > 0;
     if (walking) {
@@ -454,7 +459,7 @@ export function createOffice(container, { onSelect, colors = null } = {}) {
   let loopId = 0;
   function frame() {
     loopId = requestAnimationFrame(frame);
-    if (!visible || document.hidden || !container.clientWidth) return;
+    if (document.hidden || !container.clientWidth) return;
     const dt = Math.min(clockT.getDelta(), 0.1), t = clockT.elapsedTime;
     view.drift = reduceMotion || drag ? view.drift : Math.sin(t * 0.18) * 0.07;
     aim();
@@ -539,8 +544,13 @@ export function createOffice(container, { onSelect, colors = null } = {}) {
   const sized = new ResizeObserver(resize);
   sized.observe(container);
   resize(); aim(); frame();
+  // behind another view the loop stops altogether
+  function setVisible(on) {
+    cancelAnimationFrame(loopId); loopId = 0;
+    if (on) { clockT.getDelta(); resize(); frame(); }
+  }
   function dispose() {                    // before the room is built again with other colours
     cancelAnimationFrame(loopId); sized.disconnect(); renderer.dispose(); renderer.forceContextLoss(); dom.remove(); tags.remove();
   }
-  return { update, setFrontDesk, setSelected, resize, setVisible: v => { visible = v; if (v) { clockT.getDelta(); resize(); } }, dispose };
+  return { update, setFrontDesk, setSelected, resize, setVisible, dispose };
 }

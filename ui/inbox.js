@@ -7,7 +7,6 @@ import { createReading } from "./reading.js";
 import { createDrafts } from "./drafts.js";
 import { guard } from "./guard.js";
 
-export { guard };          // ui/send.js takes it from here
 const UNDO_FOR = 3600 * 1000;
 
 export const INBOX_PARTS = [["waiting_on_you", "Waiting on you"], ["to_do", "To do"], ["waiting_on_them", "Waiting on others"], ["news", "News"]];
@@ -83,7 +82,7 @@ export function createInbox(ctx) {
   const pending = new Set();                     // keys with a click on its way
   const held = guard(), drafts = createDrafts();
   const forgets = new Map();                     // question id -> drops the half-typed answer when Undo is over
-  let closing = false, dimmed = 0;
+  let closing = false, dimmed = 0, unchosen = false;   // unchosen: what was asked for is closed, so nothing is picked for you
 
   /* ---------- what has to wait after the page moved on by itself ---------- */
   // buttons that are held back look like it
@@ -103,6 +102,7 @@ export function createInbox(ctx) {
   const problems = h("details", { class: "problems" }), groups = h("div", { class: "groups" }), checked = h("div", { class: "checked" });
   const showAll = h("button", { type: "button", onclick: () => {
     if (rowsHeld()) return;
+    ctx.hold();                                  // the list grows and this line goes: rows slide under the pointer
     ctx.choose("");
     const first = flat(view())[0];
     if (first) focusRow(first.key);              // this button is gone now
@@ -137,7 +137,7 @@ export function createInbox(ctx) {
     return null;
   }
   function choosePart(id) {
-    part = id; list.scrollTop = 0;
+    part = id; list.scrollTop = 0; unchosen = false;
     const first = flat(view())[0];
     selected = first && !phone.matches ? { key: first.key, kind: first.kind, customer: first.customer } : null;
     render();
@@ -167,6 +167,7 @@ export function createInbox(ctx) {
   phone.addEventListener("change", () => { if (!phone.matches) shut(); render(); });
 
   function select(row, open) {
+    unchosen = false;
     selected = { key: row.key, kind: row.kind, customer: row.customer };
     render();
     if (open) openPane();
@@ -203,7 +204,7 @@ export function createInbox(ctx) {
   // what you just took back is what you look at
   function showAgain(row, inPart, kind) {
     slide();
-    part = inPart;
+    part = inPart; unchosen = false;
     selected = { key: row.key, kind, customer: row.customer };
     render();
     if (!phone.matches && isFree()) focusRow(row.key);
@@ -388,7 +389,7 @@ export function createInbox(ctx) {
     // what is chosen: not another customer's; on a computer something is, as soon as there is a list
     let row = selected ? find(selected.key) : null;
     if (selected && customer && selected.customer !== customer) selected = null;       // not shown any more, which is not "gone"
-    if (!selected && !phone.matches && flat(got).length) { row = flat(got)[0]; selected = { key: row.key, kind: row.kind, customer: row.customer }; }
+    if (!selected && !unchosen && !phone.matches && flat(got).length) { row = flat(got)[0]; selected = { key: row.key, kind: row.kind, customer: row.customer }; }
     if (row) selected.customer = row.customer;
 
     const nodes = [], used = new Set();
@@ -452,13 +453,19 @@ export function createInbox(ctx) {
   if (message) new MutationObserver(() => { if (phone.matches && !el.hidden && el.classList.contains("open")) slide(); })
     .observe(message, { attributes: true, attributeFilter: ["hidden"] });
 
-  // For a button of another view ("Answer in Inbox"): shows exactly this question, or does nothing and says false.
+  // For a button of another view ("Answer in Inbox"): shows exactly this question, or nothing at all and says false.
   // Its buttons were never seen and a double click lands on them, so everything waits the full second.
   function openQuestion(id) {
     d = ctx.state() || d;                        // the inbox is not updated while another view is shown
     const found = opening(d, ctx.customer(), id);
-    if (!found) return false;
     slide(true);
+    if (!found) {
+      shut();                                    // an item left open on a phone is not what was asked for
+      selected = null; unchosen = true;
+      render();
+      return false;
+    }
+    unchosen = false;
     if (found.otherCustomer) ctx.choose("");
     box.value = search = "";
     part = "waiting_on_you";

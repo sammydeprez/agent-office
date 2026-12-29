@@ -71,6 +71,9 @@ class NodeTest(unittest.TestCase):
     def test_office(self):
         self.node("tests/office.test.mjs")
 
+    def test_views(self):
+        self.node("tests/views.test.mjs")
+
 
 if __name__ == "__main__":
     unittest.main()

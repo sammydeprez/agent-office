@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { ticketGroups, sessionRows, sessionLines, passedToday } from "../ui/work.js";
-import { createSender, sessionKey } from "../ui/send.js";
+import { createLives, createSender, sessionKey } from "../ui/send.js";
 import { foldEvents } from "../ui/history.js";
 import { forCustomer } from "../followups.js";
 
@@ -135,6 +135,18 @@ test("an_address_that_another_session_has_gets_neither_the_text_nor_the_message"
     assert.deepEqual(lines.map(r => [r.key === was.key, !!r.gone]), [[false, false], [true, true]], "the text stays with the ended line");
   }
   assert.equal(sessionKey(mine), sessionKey(renamed), "a new title is the same session");
+  // the same tool in the same folder is told apart by the gap: it was gone while Herdr answered
+  const lives = createLives();
+  lives.see([mine]);
+  const who = lives.of(mine);
+  lives.see([], false);      // Herdr does not answer: nothing ended
+  lives.see([renamed]);
+  assert.equal(lives.of(renamed), who);
+  lives.see([]);
+  lives.see([mine]);
+  assert.notEqual(lives.of(mine), who);
+  const sender = createSender(async () => ({ ok: true }), () => [mine], undefined, { keyOf: lives.of });
+  assert.equal((await sender.send("/api/message", { address: "t1", text: "x" }, who)).ok, false, "the old one's words go nowhere");
 });
 
 test("passed_today_counts_the_report_that_passed_today", () => {
