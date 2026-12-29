@@ -916,9 +916,10 @@ class CustomerRunTest(unittest.TestCase):
         return self.result
 
     def at(self, day, hhmm):
-        """A time in the week of Monday 28 December 2026: day 0 is that Monday."""
+        """A time in the week of Monday 1 January 2024: day 0 is that Monday. In the past, because a
+        Refresh runs at the real time and counts for the real day."""
         h, m = map(int, hhmm.split(":"))
-        return time.mktime((2026, 12, 28 + day, h, m, 0, 0, 0, -1))
+        return time.mktime((2024, 1, 1 + day, h, m, 0, 0, 0, -1))
 
     def settle(self):
         deadline = time.time() + 30
@@ -1206,10 +1207,10 @@ class CustomerRunTest(unittest.TestCase):
 
     def test_old_or_damaged_schedule_file_blocks_nothing(self):
         later = self.at(42, "07:30")
-        good = [["2026-12-28", 1.0]]
+        good = [["2024-01-01", 1.0]]
         for content in ("{", "[1]", "null", *(json.dumps({"acme": entry}) for entry in (
-                {"tries": [later, later], "done": later}, 5, {"tries": 5}, {"tries": [["2026-12-28", None]]},
-                {"tries": [["2026-12-28"]]}, {"tries": good * 2, "error": 5}, {"tries": good * 2, "error": {"at": 1}}))):
+                {"tries": [later, later], "done": later}, 5, {"tries": 5}, {"tries": [["2024-01-01", None]]},
+                {"tries": [["2024-01-01"]]}, {"tries": good * 2, "error": 5}, {"tries": good * 2, "error": {"at": 1}}))):
             (self.tmp / "data").mkdir(exist_ok=True)
             (self.tmp / "data" / "pm-runs.json").write_text(content)
             self.state = self.office()
@@ -1257,7 +1258,7 @@ class CustomerRunTest(unittest.TestCase):
         folder = self.tmp / "state" / "customers"
         for works in (True, False):
             self.state, self.started = self.office(), []
-            self.state.pm_runs = {"acme": {"tries": [["2026-12-28", self.at(0, "07:30")]]}}     # the old office started it
+            self.state.pm_runs = {"acme": {"tries": [["2024-01-01", self.at(0, "07:30")]]}}     # the old office started it
             shutil.rmtree(folder)
             self.customer("acme")
             busy, go_on = threading.Event(), threading.Event()
@@ -1306,7 +1307,7 @@ class CustomerRunTest(unittest.TestCase):
         self.tick(self.at(0, "07:48"))
         self.result = worked
         self.tick(self.at(0, "07:49"))
-        self.assertEqual((len(self.started), self.state.pm_runs["acme"]["done"]), (6, "2026-12-28"))
+        self.assertEqual((len(self.started), self.state.pm_runs["acme"]["done"]), (6, "2024-01-01"))
 
     def test_refresh_starts_one_run_at_a_time_and_wakes_the_pages(self):
         going = threading.Event()
