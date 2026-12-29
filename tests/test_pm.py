@@ -796,6 +796,14 @@ class RulesTest(CustomerTest):
             {"key": "SHOP-1", "jira": "Done", "board": "In Progress", "path": "/w/acme/board.md"},
             {"key": "SHOP-2", "jira": "To Do", "board": "Done (Jira, read 2026-11-28)", "path": "/w/acme/board.md"}])
 
+    def test_board_status_that_starts_with_the_tracker_or_the_ticket(self):
+        for status, done in (("Jira Done", True), ("Jira: **Done** (read today)", True), ("Jira In Progress", False),
+                             ("SHOP-1 and SHOP-2 Done (!3 merged); SHOP-3 waits", True), ("SHOP-2, SHOP-1: merged", True),
+                             ("SHOP-1 waits for SHOP-2, which is done", False), ("SHOP-2 Done, this one waits", False),
+                             ("SHOP-12 Done, this one waits", False), ("Refined (Jira), the parts are Done", False),
+                             ("SHOP-1", False), ("", False)):
+            self.assertEqual(rules.finished(status, "SHOP-1"), done, status)
+
     def test_ticket_listed_twice_on_a_board(self):
         def row(key, status, path="/w/acme/board.md"):
             return {"key": key, "status": status, "path": path}

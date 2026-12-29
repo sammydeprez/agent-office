@@ -183,7 +183,7 @@ def _differences(store, records):
 def _board_tickets(store, records):
     """The tickets to look up for the boards: those of rows that are not finished, and those that differ
     from the ticket as it was last read, because it can have changed since."""
-    return [r["key"] for r in records if not rules.finished(r["data"]["status"])] + \
+    return [r["key"] for r in records if not rules.finished(r["data"]["status"], r["key"])] + \
            [d["key"] for d in _differences(store, records)[1]]
 
 

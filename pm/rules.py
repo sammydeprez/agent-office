@@ -198,9 +198,14 @@ def _news(store, r, old, seen_before, now, me):
     return "%s: %s; %s" % (key, changes, unread[0][len(key):].lstrip(": "))
 
 
-def finished(status):
-    """Whether a status as written on a board means finished: its first word counts."""
-    return re.match(r"[^a-z]*([a-z]*)", status.lower()).group(1) in FINISHED
+def finished(status, key):
+    """Whether a status as written on a board means finished: its first word counts, after "Jira" and
+    after a list of tickets with this one in it. Behind other tickets it is not about this one."""
+    text = status.lower()
+    tickets = re.match(r"[^a-z]*(?:[a-z][a-z0-9_]*-\d+(?:\W+and\b)?[^a-z]*)+", text)
+    if tickets and key.lower() in re.findall(r"[a-z][a-z0-9_]*-\d+", tickets.group()):
+        text = text[tickets.end():]
+    return re.match(r"[^a-z]*(?:jira\b[^a-z]*)?([a-z]*)", text).group(1) in FINISHED
 
 
 def board_differences(tickets: list, rows: list) -> list:
@@ -216,7 +221,7 @@ def board_differences(tickets: list, rows: list) -> list:
         if data is None:
             continue
         done = data["category"] == "done"
-        if all(finished(s) != done for s in statuses):
+        if all(finished(s, key) != done for s in statuses):
             found.append({"key": key, "jira": data["status"], "board": statuses[0], "path": path})
     return found
 
