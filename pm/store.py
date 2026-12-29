@@ -263,15 +263,33 @@ class Store:
 
     def items(self, now) -> list:
         """Open items, snoozed ones that are due, and what a rule closed in the last 7 days."""
+        return self._items("""WHERE i.state = 'open' OR (i.state = 'snoozed' AND i.until <= ?)
+               OR (i.closed_by = 'rule' AND i.closed_at >= ?) ORDER BY i.id""", (now, now - 7 * DAY))
+
+    def closed_by_me(self, now, within) -> list:
+        """What the user set to done, not mine or later in the last `within` seconds and is still so, the newest
+        first, each with the time of that click as closed_at."""
+        clicked = """(SELECT MAX(at) FROM item_log WHERE item_id = i.id AND by = 'me'
+                      AND (change LIKE '%state=%' OR change LIKE '%until=%'))"""
+        rows = self._items("""WHERE (i.state IN ('done', 'not_mine') OR (i.state = 'snoozed' AND i.until > ?))
+               AND %s >= ? ORDER BY %s DESC, i.id DESC""" % (clicked, clicked), (now, now - within))
+        for row in rows:
+            row["closed_at"] = self.db.execute("SELECT " + clicked.replace("i.id", "?"), (row["id"],)).fetchone()[0]
+        return rows
+
+    def later(self, now) -> list:
+        """The ids of what is put off and not due yet."""
+        return [r[0] for r in self.db.execute("SELECT id FROM items WHERE state = 'snoozed' AND until > ? ORDER BY id", (now,))]
+
+    def _items(self, where, values) -> list:
+        """Items, each with the source, author, time and link of its newest record."""
         return [dict(r) for r in self.db.execute("""
             SELECT i.id, i.part, i."group", i.summary, i.draft, i.state, i.until, i.closed_by, i.closed_at, i.thread,
                    i.made_by, i.opened_at, i.reopened_at, r.source, r.author, r.ts, r.link
             FROM items i LEFT JOIN records r ON r.id = (
                 SELECT n.id FROM records n JOIN item_records l ON l.record_id = n.id
                 WHERE l.item_id = i.id ORDER BY n.ts DESC, n.id DESC LIMIT 1)
-            WHERE i.state = 'open' OR (i.state = 'snoozed' AND i.until <= ?)
-               OR (i.closed_by = 'rule' AND i.closed_at >= ?)
-            ORDER BY i.id""", (now, now - 7 * DAY))]
+            """ + where, values)]
 
     def has_item(self, item_id) -> bool:
         return self.db.execute("SELECT 1 FROM items WHERE id = ?", (item_id,)).fetchone() is not None

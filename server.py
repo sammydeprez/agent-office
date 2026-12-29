@@ -1140,7 +1140,7 @@ class Questions:
     def __init__(self, path=QLOG):
         self.path, self.items, self.prev, self.screen_at = path, [], {}, {}
         self.type_in = None            # what answer() types with instead of Herdr: only the demo sets it
-        self.started, self.hooked = False, set()
+        self.started, self.hooked, self.waiting = False, set(), {}     # waiting: address -> key, at the last look
         try:
             self.items = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
         except (OSError, ValueError):
@@ -1205,6 +1205,7 @@ class Questions:
                 if screen and screen != i["screen"]:
                     i["screen"], changed = screen, True
         self.started = True            # questions found at startup are not news
+        self.waiting = waiting
         if changed:
             self.save()
 
@@ -1240,6 +1241,22 @@ class Questions:
         if not item or item["status"] != "open":
             return False, "This question is no longer open."
         item.update(status="dismissed", answer="(closed without an answer)", answeredAt=now)
+        self.save()
+        return True, ""
+
+    def undismiss(self, qid, now):
+        """Opens a question again that was dismissed by mistake. Nobody is told again."""
+        at = next((n for n, i in enumerate(self.items) if i["id"] == qid), None)
+        item = None if at is None else self.items[at]
+        if not item or item["status"] != "dismissed":
+            return False, "This question was not dismissed."
+        if now - item["answeredAt"] > PM_UNDO:
+            return False, "It was dismissed more than an hour ago."
+        if any(i["address"] == item["address"] for i in self.items[at + 1:]):
+            return False, "That terminal has a newer question."
+        if self.waiting.get(item["address"]) != item["key"]:
+            return False, "The agent no longer waits."
+        item.update(status="open", answer=None, answeredAt=None)
         self.save()
         return True, ""
 
@@ -1411,6 +1428,9 @@ def pm_item(item, level, now):
             "link": https_only(item["link"]), "source": item["source"], "author": item["author"],
             "at": item["ts"], "until": item["until"], "group": item["group"], "madeBy": item["made_by"],
             "since": pm_rules.since(item, now), "old": pm_rules.is_old(item, now)}
+
+
+PM_UNDO = 3600        # seconds in which a click on an item, or a dismissed question, can be undone
 
 
 class UnknownItem(Exception):
@@ -1631,6 +1651,7 @@ class State:
         with contextlib.closing(Store(cfg)) as store:
             last, worked = store.last_run(), store.last_run(worked=True)
             items, sources = store.items(now), store.sources()
+            mine, later = store.closed_by_me(now, PM_UNDO), store.later(now)
             problems, channels = store.meta("board_problems", []), pm_channels(cfg, store)
             # a source that failed after an incomplete run has another error than the one kept here
             incomplete = {n for n, s in sources.items() if s["error"] and s["error"] == store.meta("incomplete_" + n)}
@@ -1648,7 +1669,9 @@ class State:
                 "channels": channels,
                 "parts": {part: [pm_item(i, cfg["level"], now) for i in listed if i["part"] == part]
                           for part in ("waiting_on_you", "to_do", "waiting_on_them", "news")},
-                "closedForYou": [pm_item(i, cfg["level"], now) for i in items if i["state"] == "closed"]}
+                "closedForYou": [pm_item(i, cfg["level"], now) for i in items if i["state"] == "closed"],
+                "closedByYou": [{**pm_item(i, cfg["level"], now), "state": i["state"], "closedAt": i["closed_at"]} for i in mine],
+                "later": later}
 
     def pm_messages(self, customer, item):
         """The messages one item is about, for the page only: never part of the state. Raises ConfigError
@@ -1906,6 +1929,13 @@ class State:
     def dismiss(self, qid):
         with self.lock:
             ok, msg = self.questions.dismiss(qid, time.time())
+            self.cache = None
+        self.touch()
+        return ok, msg
+
+    def undismiss(self, qid):
+        with self.lock:
+            ok, msg = self.questions.undismiss(qid, time.time())
             self.cache = None
         self.touch()
         return ok, msg
@@ -2174,6 +2204,8 @@ def make_handler(state: State, tailnet: Tailnet):
                     state.touch()
             elif path == "/api/dismiss":
                 ok, msg = state.dismiss(str(body.get("id", "")))
+            elif path == "/api/undismiss":
+                ok, msg = state.undismiss(str(body.get("id", "")))
             elif path == "/api/roster":
                 ok, msg = save_roster(body.get("roster") if "roster" in body else False, state.config_path)
                 if ok:

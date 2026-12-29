@@ -230,8 +230,20 @@ class QuestionsTest(unittest.TestCase):
         self.q.sync(done(1), 20.0)
         self.assertEqual(self.q.listing()["open"], [])                # the same turn stays closed
         self.assertEqual(self.q.listing()["history"][0]["status"], "dismissed")
+        self.assertFalse(self.q.undismiss(qid, 11.0 + 3601)[0])       # an hour later it is too late
+        self.assertEqual(self.q.undismiss(qid, 21.0), (True, ""))
+        self.assertEqual([(q["id"], q["answer"]) for q in self.q.listing()["open"]], [(qid, None)])
+        self.assertFalse(self.q.undismiss(qid, 22.0)[0])              # it is open already
+        self.q.dismiss(qid, 23.0)
         self.q.sync(done(2), 30.0)
         self.assertEqual(len(self.q.listing()["open"]), 1)            # its next turn is a new one
+        self.assertIn("newer", self.q.undismiss(qid, 31.0)[1])
+        newest = self.q.listing()["open"][0]["id"]
+        self.q.dismiss(newest, 32.0)
+        self.q.sync([{"address": "t1", "agent": "claude-code", "status": "working", "turn": 3, "name": "shop"}], 40.0)
+        self.assertIn("no longer waits", self.q.undismiss(newest, 41.0)[1])
+        self.assertFalse(self.q.undismiss("nothing", 41.0)[0])
+        self.assertEqual(self.q.listing()["open"], [])
 
     def test_log_survives_restart(self):
         self.sync(self.term("done", msg="shall I push?"))
@@ -1739,7 +1751,7 @@ class FollowupsTest(OfficeOverHttp):
             "customer": "acme", "level": "draft", "checkedAt": None, "running": False, "left": 0, "notJudged": "", "lastError": None,
             "workedAt": None, "plannedAt": server.pm_planned({"run_at": "07:30"}, time.time()),
             "boardProblems": [], "sources": [{"name": "boards", "okAt": None, "error": "", "failedSince": None, "incomplete": False}], "channels": [],
-            "parts": {"waiting_on_you": [], "to_do": [], "waiting_on_them": [], "news": []}, "closedForYou": []}))
+            "parts": {"waiting_on_you": [], "to_do": [], "waiting_on_them": [], "news": []}, "closedForYou": [], "closedByYou": [], "later": []}))
         first, second = self.add(), self.add(key="m2", link="javascript:alert(1)")
         ticket, closed = self.add("to_do", "m3", by="rule", group="In progress", link=None), self.add("news", "m4")
         with self.store() as s:
@@ -1819,6 +1831,23 @@ class FollowupsTest(OfficeOverHttp):
             self.assertEqual((status, out["ok"], bool(out["error"])), (200, False, True), bad)
         self.assertEqual((row(), self.state.version), (("snoozed", tomorrow), before))
         self.assertEqual(row("globex"), ("open", None))
+
+    def test_what_you_closed_is_listed_for_an_hour(self):
+        done, put_off, reopened = self.add(), self.add(key="m2"), self.add(key="m3")
+        self.add(key="m4")
+        self.post("act", item=done, action="done")
+        self.post("act", item=put_off, action="snooze", until=time.time() + 86400)
+        self.post("act", item=reopened, action="not_mine")
+        self.post("act", item=reopened, action="reopen")
+        out = self.get()[1]
+        self.assertEqual([(i["id"], i["state"], i["part"]) for i in out["closedByYou"]],
+                         [(put_off, "snoozed", "waiting_on_you"), (done, "done", "waiting_on_you")])
+        self.assertAlmostEqual(out["closedByYou"][0]["closedAt"], time.time(), delta=60)
+        self.assertEqual(out["later"], [put_off])
+        with self.store() as s:
+            s.db.execute("UPDATE item_log SET at = at - 3601")
+        out = self.get()[1]
+        self.assertEqual((out["closedByYou"], out["later"]), ([], [put_off]))
 
     def test_snooze_in_the_past_is_refused(self):
         item = self.add()
