@@ -1,6 +1,6 @@
 // The shell: the state and its live updates, the four views, the header and the line under it.
 
-import { h, post, prefs, clock, place, once } from "./dom.js";
+import { h, post, prefs, clock, once } from "./dom.js";
 import { createLists } from "../followups.js";
 import { createInbox, standing } from "./inbox.js";
 import { shield } from "./guard.js";
@@ -12,7 +12,7 @@ import { createSettings } from "./settings.js";
 const VIEWS = { inbox: "Inbox", office: "Office", work: "Work", settings: "Settings" };
 // links in old pushes and bookmarks keep working
 const OLD = { needs: "inbox", followups: "inbox", board: "work", today: "work" };
-export const viewOf = name => (VIEWS[name] ? name : OLD[name] || "");
+const viewOf = name => (VIEWS[name] ? name : OLD[name] || "");
 const STALE = 20 * 1000;        // the server sends the state every 5 seconds
 
 function usage(host) {
@@ -75,7 +75,7 @@ export function createApp(token, { loadRoom = url => import(url) } = {}) {
   }
 
   const ctx = {
-    h, post: send, prefs, lists, toast: say, customer, tick, open, hold, sessions, loadRoom,
+    post: send, prefs, lists, toast: say, customer, tick, open, hold, sessions, loadRoom,
     get: path => fetch(path, { headers: { "X-Office-Token": token } }),     // for what is not in the state: a screen, a ticket
     state: () => all,
     visits: () => visits,           // how often another customer was chosen

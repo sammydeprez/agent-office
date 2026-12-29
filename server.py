@@ -2559,7 +2559,7 @@ DEMO_TICKETS = [
     ("acme/webshop", "SHOP-142", "Faster checkout: one page instead of three",
      {"builder": "pass · 4c1d9e2", "reviewer": "pass · 4c1d9e2", "verifier": "pass · 4c1d9e2", "ui-expert": "pass · 4c1d9e2"}),
     ("acme/webshop", "SHOP-139", "Gift cards at checkout",
-     {"builder": "pass · 81aa03f", "reviewer": "fail: rounding error on partial refunds · 81aa03f", "codex-reviewer": "pass · 81aa03f"}),
+     {"builder": "pass · 81aa03f", "codex-reviewer": "pass · 81aa03f", "reviewer": "fail: rounding error on partial refunds · 81aa03f"}),
     ("acme/api", "API-77", "Rate limit per customer key",
      {"builder": "pass · e09b771", "cost-checker": "pass · e09b771", "infra-checker": "blocked: staging cluster is down"}),
     ("globex/portal", "PORT-12", "Dark mode for the dashboard", {"ux-expert": "pass · 77f0c1a", "qa-tester": "pass · 77f0c1a"}),
@@ -2658,12 +2658,18 @@ def demo_state():
     tmp = Path(tempfile.mkdtemp(prefix="agent-office-demo-"))
     root = tmp / "Work"
     CONFIG["notify"]["ntfy_url"] = ""
+    written = []                                       # in the order they were written: the last one decides its ticket
     for repo, ticket, title, reports in DEMO_TICKETS:
         folder = root / repo / ".agent-work" / "tickets" / ticket
         folder.mkdir(parents=True)
         (folder / "brief.md").write_text(f"# Brief · {title}\n")
+        written.append(folder / "brief.md")
         for stem, status in reports.items():
-            (folder / f"{stem}.md").write_text(f"## Round 1\n\nStatus: {status}\n")
+            written.append(folder / f"{stem}.md")
+            written[-1].write_text(f"## Round 1\n\nStatus: {status}\n")
+    for n, f in enumerate(written):                    # half a minute apart, so all of them are "just written" at the start
+        at = time.time() - 30 * (len(written) - n)
+        os.utime(f, (at, at))
     (root / "acme" / "api" / ".agent-work" / "board.md").write_text(
         "# Board\n\n## Blocked\n\n- API-77 waits for the user: approve the new staging cluster\n")
     state = State(root, data_dir=tmp / "data", state_dir=tmp / "state")
@@ -2711,8 +2717,6 @@ def demo_state():
         events.append(("demo-api", "SubagentStart", api, {"agent_id": "verifier", "agent_type": "verifier"}))
         for sid, name, cwd, more in events:
             state.hook({"session_id": sid, "hook_event_name": name, "cwd": cwd, **more})
-        for f in (root / "acme").glob("*/.agent-work/tickets/*/*.md"):      # keep these reports "just written"
-            os.utime(f)
         usage = json.loads(state.usage_file.read_text())
         usage["asOf"] = time.time()
         state.usage_file.write_text(json.dumps(usage))

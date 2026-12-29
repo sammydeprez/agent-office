@@ -9,7 +9,7 @@ import { guard } from "./guard.js";
 
 const UNDO_FOR = 3600 * 1000;
 
-export const INBOX_PARTS = [["waiting_on_you", "Waiting on you"], ["to_do", "To do"], ["waiting_on_them", "Waiting on others"], ["news", "News"]];
+const INBOX_PARTS = [["waiting_on_you", "Waiting on you"], ["to_do", "To do"], ["waiting_on_them", "Waiting on others"], ["news", "News"]];
 const many = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
 // The one number of the badge, the first filter and the customer select: agents that ask plus people not older than two weeks

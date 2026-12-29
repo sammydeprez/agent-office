@@ -276,6 +276,12 @@ test("history_has_spend_first_with_a_line_per_customer", async () => {
   assert.equal(first.querySelector("h3").textContent, "Spend");
   const rows = first.querySelectorAll(".kv").map(k => k.textContent);
   assert.deepEqual(rows.slice(0, 3), ["Acme$11.00 today · $50.00 in 7 days", "Globex$2.55 today · $11.20 in 7 days", "api$13.55 today · $61.20 in 7 days"]);
+  // the list of reports is built anew each minute: the line you stand on keeps the focus
+  const line = () => history.querySelectorAll("button.all")[1], stood = line();
+  stood.focus();
+  await page.next(d => ({ ...d, now: d.now + 60 }));
+  assert.ok(line() !== stood, "not built anew");
+  assert.ok(document.activeElement === line(), "the focus is gone");
 });
 
 test("the_details_of_an_agent_show_what_runs_first", async () => {

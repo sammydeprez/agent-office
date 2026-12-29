@@ -4,8 +4,6 @@
 import { clock, date, day, dayClock } from "./ui/dom.js";
 
 export const SOURCES = { boards: "Boards", jira: "Jira", gitlab: "GitLab", github: "GitHub", slack: "Slack" };
-export const PARTS = [["waiting_on_you", "Waiting on you"], ["waiting_on_them", "You're waiting on"], ["to_do", "Still to do"],
-               ["news", "New and changed"], ["closed", "Closed for you"]];
 export const GROUPS = [["in_progress", "In progress", true], ["sprint", "Current sprint", true],
                 ["assigned", "Other tickets", false], ["created", "Created by you, with someone else", false]];
 // what a source that refused the login leaves out
@@ -290,7 +288,6 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
     messages,
     failures: () => [...lost],
     dismissFailures() { lost = []; onChange(); },
-    missed,
     // the project manager at the front desk of a customer's room
     desk(id) {
       const l = find(id);

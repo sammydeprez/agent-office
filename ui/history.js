@@ -116,7 +116,7 @@ export function createReader(ctx, sender) {
       const whole = f => [h("h3", {}, f.file, when(f)), text(f)];
       body.replaceChildren(...(lead ? whole(lead) : []), ...form(ws, t, key), ...others.flatMap(whole),
         // the brief is last and folded, unless it is all there is
-        ...(!brief ? [] : lead || others.length ? [h("details", { class: "brief" }, h("summary", {}, brief.file, when(brief)), text(brief))] : whole(brief)),
+        ...(!brief ? [] : lead || others.length ? [h("details", {}, h("summary", {}, brief.file, when(brief)), text(brief))] : whole(brief)),
         ...(data.files.length ? [] : ["This ticket has no files yet."]));
     },
   };
@@ -226,11 +226,14 @@ export function createHistory(ctx, reader) {
   function draw() {
     if (!d || !el.open) return;
     const minute = Math.floor(d.now / 60), only = d.only && d.only.id;
+    const had = document.activeElement, stood = el.contains(had) && had.dataset.key;
     once(parts.today, [only, d.today, d.cost && d.cost.today], () => today(d));
     once(parts.night, [only, d.night && [d.night.over, d.night.from, Math.floor(d.night.to / 60), d.night.passed, d.night.failed, d.night.asked, d.night.spend], d.week], () => nightAndWeek(d).filter(Boolean));
     once(parts.spend, [only, d.cost, d.codex, d.workspaces.map(w => w.tickets.map(t => Math.round(t.cost * 100)))], () => spend(d));
     once(parts.log, [minute, d.questions.history], () => questionLog(d));
     once(parts.reports, [minute, d.workspaces.map(w => [w.path, w.tickets])], everyReport);
+    // a line of the reports that was built anew takes the focus back
+    if (stood && !had.isConnected) [...parts.reports.querySelectorAll("button.all")].find(b => b.dataset.key === stood)?.focus({ preventScroll: true });
   }
   el.addEventListener("toggle", draw);
   return { el, update(next) { d = next; draw(); } };

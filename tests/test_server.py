@@ -1070,6 +1070,14 @@ class DemoTest(unittest.TestCase):
         refresh()
         state.cache = None
         self.assertEqual([q["id"] for q in state.get()["questions"]["open"]], [asked[2]["id"]])
+        # fixed times, also after a refresh: one ticket is failed and one blocked, whatever order the files are listed in
+        newest = {tk["id"]: max(tk["reports"], key=lambda r: r["mtime"]) for ws in d["workspaces"] for tk in ws["tickets"]}
+        self.assertEqual((newest["SHOP-139"]["status"], newest["API-77"]["status"]), ("fail", "blocked"))
+        reports = sorted(state.root.glob("*/*/.agent-work/tickets/*/*.md"))
+        written = [f.stat().st_mtime for f in reports]
+        self.assertEqual(len(set(written)), len(written))
+        refresh()
+        self.assertEqual([f.stat().st_mtime for f in reports], written)
         self.assertEqual({w["key"] for w in d["usage"]["windows"]}, {"five", "week"})
         self.assertAlmostEqual(d["cost"]["today"], 15.85)
         states = {a["name"]: a["state"] for a in d["agents"]}
