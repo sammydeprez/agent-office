@@ -152,8 +152,36 @@ class ScreenTest(unittest.TestCase):
         self.assertEqual(server.tidy_reply([]), [])
 
 
+RULE = "\u2500" * 60
+
+
+def prompt(command, spinner="\u273b Waiting\u2026 (12s \u00b7 esc to interrupt)", above="\u23fa Bash(" , footer=" Esc to cancel", cursor=1):
+    """A made-up screen of Claude Code stopped on a permission prompt."""
+    mark = lambda n: "\u276f" if n == cursor else " "
+    choices = [f" {mark(n)} {n}. {label}" for n, label in enumerate(("Yes", "Yes, and don't ask again", "No"), 1)]
+    return "\n".join([above + command + ")", "  \u23bf  Running\u2026", "", spinner, RULE, " Bash command", "", "   " + command, "",
+                      " Do you want to proceed?", *choices, "", footer])
+
+
+def menu(*lines, rule=True):
+    """Any question with a menu; the last line given above the choices is what differs."""
+    return "\n".join([*([RULE] if rule else []), *lines, "\u276f 1. Yes", "  2. No"])
+
+
+ELSE = "This agent asks something else now. Look again."
+GONE = "This question is no longer open."
+UNREAD = "The terminal could not be read, so nothing was sent."
+
+
 class QuestionsTest(unittest.TestCase):
     def setUp(self):
+        self.terminals, self.screens, self.typed, self.broken = [], {}, [], None
+        for name, fake in (("herdr_terminals", lambda: (None if self.broken else self.terminals, self.broken)),
+                           ("read_screen", lambda address, reply=False, tool=None: self.screens.get(address, "screen of " + address)),
+                           ("hc", lambda *args, **more: (self.typed.append(args), (0, "", ""))[1])):
+            patch = mock.patch.object(server, name, fake)
+            patch.start()
+            self.addCleanup(patch.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.q = server.Questions(Path(self.tmp.name) / "q.jsonl")
@@ -163,7 +191,112 @@ class QuestionsTest(unittest.TestCase):
         return [{"address": "t1", "agent": "claude", "status": status, "turn": turn, "where": "shop", **more}]
 
     def sync(self, terminals, now=10.0):
+        self.terminals = terminals
         self.q.sync(terminals, now, lambda item, n: self.news.append(item["kind"]))
+
+    def shown(self):
+        """The one open question, as the page gets it."""
+        opened = self.q.listing()["open"]
+        self.assertEqual(len(opened), 1)
+        return opened[0]
+
+    def press(self, shown, key="1", now=12.0):
+        return self.q.answer(shown["id"], None, [key], now, shown["mark"])
+
+    def stop_on(self, screen):
+        """A new question of a terminal that is stopped on this screen."""
+        self.q.items, self.screens["t1"] = [], screen
+        self.sync(self.term("blocked"))
+        return self.shown()
+
+    def test_keys_reach_only_the_prompt_that_was_shown(self):
+        ask_user = lambda question: "\n".join([RULE, " \u2610 Auth", "", question, "", "\u276f 1. OAuth", "     Sign in there", "  2. Key",
+                                               RULE, "  3. Chat about this"])
+        edit = lambda line: menu(" Edit file", " app.py", "\u254c" * 40, line, "\u254c" * 40, " Do you want to make this edit?")
+        codex = lambda command, seconds: menu(f"\u2022 Working ({seconds}s \u2022 esc to interrupt)", "",
+                                              "  Would you like to run the following command?", "", "  $ " + command, "", rule=False)
+        long = lambda first: menu(" Bash command", "   " + first, *[f"   echo {n}" for n in range(30)], " Do you want to proceed?")
+        cases = [
+            ("another timer, blink and footer", prompt("rm -rf build"),
+             prompt("rm -rf build", spinner="\u2736 Waiting\u2026 (47s \u00b7 esc to interrupt)", above="  Bash(", footer=" Esc to cancel \u00b7 Tab to amend"), True),
+            ("another command, the same choices", prompt("rm -rf build"), prompt("rm -rf /"), False),
+            ("the cursor moved, so Enter means something else", prompt("ls"), prompt("ls", cursor=3), False),
+            ("a rule between the choices", ask_user("Which way in?"), ask_user("Which way out?"), False),
+            ("the same file, another edit", edit(" 10 -a"), edit(" 10 -b"), False),
+            ("Codex, only its clock ran", codex("git push", 3), codex("git push", 9), True),
+            ("Codex, another command", codex("git push", 3), codex("git push --force", 3), False),
+            ("a long command that starts differently", long("cd /tmp"), long("cd /"), False),
+            ("no menu, another question", "Overwrite a.txt? (y/N)", "Delete a.txt? (y/N)", False),
+        ]
+        for name, before, after, typed in cases:
+            with self.subTest(name):
+                shown = self.stop_on(before)
+                self.typed.clear()
+                self.screens["t1"] = after
+                self.assertEqual(self.press(shown), (True, "") if typed else (False, ELSE))
+                self.assertEqual(self.typed, [("keys", "t1", "1")] if typed else [])
+
+    def test_a_refused_answer_shows_the_new_prompt(self):
+        shown = self.stop_on(prompt("rm -rf build"))
+        self.screens["t1"] = prompt("drop database").replace("3. No", "3. Never")
+        self.assertEqual(self.press(shown), (False, ELSE))
+        now = self.shown()
+        self.assertEqual((now["id"], now["screen"], now["options"][2]["label"]), (shown["id"], self.screens["t1"], "Never"))
+        self.assertNotEqual(now["mark"], shown["mark"])
+        self.assertEqual(self.press(shown), (False, ELSE))             # the old buttons stay refused, also pressed twice
+        self.assertEqual(self.q.answer(shown["id"], None, ["1"], 12.0), (False, ELSE))     # and so does one that names none
+        self.assertEqual(self.typed, [])
+        self.assertEqual(self.press(now), (True, ""))
+
+    def test_nothing_is_typed_when_the_terminal_cannot_be_checked(self):
+        for name, change, refused in (
+                ("working again", lambda: self.terminals[0].update(status="working"), GONE),
+                ("a later turn", lambda: self.terminals[0].update(turn=2), GONE),
+                ("the terminal ended", lambda: self.terminals.clear(), GONE),
+                ("no screen", lambda: self.screens.update(t1=""), UNREAD),
+                ("Herdr does not answer", lambda: setattr(self, "broken", "hc ls failed"), UNREAD)):
+            with self.subTest(name):
+                self.broken = None
+                shown = self.stop_on(prompt("ls"))
+                change()
+                self.assertEqual(self.press(shown), (False, refused))
+                self.assertEqual(self.typed, [])
+
+    def test_a_next_prompt_in_the_same_turn_is_a_new_question(self):
+        self.sync(self.term("working"))
+        self.screens["t1"] = prompt("make test")
+        self.sync(self.term("blocked"))
+        first = self.shown()
+        self.assertEqual(self.press(first, now=12.0), (True, ""))
+        self.sync(self.term("blocked"), 13.0)                          # not redrawn yet
+        self.assertEqual((self.q.listing()["open"], len(self.news)), ([], 1))
+        self.screens["t1"] = prompt("make deploy")                     # no look saw the agent working in between
+        self.sync(self.term("blocked"), 15.0)
+        second = self.shown()
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual(len(self.news), 2)
+        self.screens["t1"] = prompt("make deploy", cursor=2)           # the cursor alone is no new question
+        self.sync(self.term("blocked"), 40.0)
+        self.assertEqual((self.shown()["id"], len(self.news)), (second["id"], 2))
+        self.screens["t1"] = prompt("make clean")                      # answered in the terminal, and the next one is there
+        self.sync(self.term("blocked"), 70.0)
+        third = self.shown()
+        self.assertNotEqual(third["id"], second["id"])
+        self.assertEqual(len(self.news), 3)
+        self.assertEqual(self.q.listing()["history"][0]["answer"], "(handled in Herdr, not from this page)")
+        self.assertEqual(self.press(second), (False, GONE))
+
+    def test_still_stopped_a_while_after_an_answer_it_shows_again(self):
+        self.screens["t1"] = prompt("make test")
+        self.sync(self.term("blocked"))
+        first = self.shown()
+        self.press(first, now=12.0)
+        self.screens["t1"] = "\u273b Testing\u2026 (40s \u00b7 esc to interrupt)"         # it works, the status is behind
+        self.sync(self.term("blocked"), 40.0)
+        self.assertEqual(self.q.listing()["open"], [])
+        self.screens["t1"] = prompt("make test")                        # the key did not take, or it asks the same again
+        self.sync(self.term("blocked"), 45.0)
+        self.assertNotEqual(self.shown()["id"], first["id"])
 
     def test_opens_once_and_closes_when_terminal_moves_on(self):
         self.sync(self.term("working"))
@@ -187,23 +320,24 @@ class QuestionsTest(unittest.TestCase):
 
     def test_answer_rules(self):
         self.sync(self.term("blocked"))
-        qid = self.q.listing()["open"][0]["id"]
+        qid, mark = self.shown()["id"], self.shown()["mark"]
         self.assertFalse(self.q.answer(qid, "some text", None, 11.0)[0])        # blocked takes keys
         self.assertFalse(self.q.answer(qid, None, ["rm"], 11.0)[0])             # not on the key list
-        self.assertTrue(self.q.answer(qid, None, ["1"], 11.0)[0])
-        self.assertFalse(self.q.answer(qid, None, ["1"], 12.0)[0])              # no longer open
+        self.assertTrue(self.q.answer(qid, None, ["1"], 11.0, mark)[0])
+        self.assertFalse(self.q.answer(qid, None, ["1"], 12.0, mark)[0])        # no longer open
         self.assertFalse(self.q.answer("nope", "hi", None, 12.0)[0])
 
     def test_push_answer_needs_that_questions_secret(self):
         self.sync(self.term("blocked"))
-        item = self.q.items[-1]
+        item, mark = self.q.items[-1], self.shown()["mark"]
         self.assertNotIn("pushSecret", self.q.listing()["open"][0])             # never sent to the page
         self.assertFalse(self.q.push_answer(item["id"], "wrong", ["1"], 11.0)[0])
         self.assertFalse(self.q.push_answer(item["id"], None, ["1"], 11.0)[0])
         self.assertFalse(self.q.push_answer(item["id"], item["pushSecret"], ["rm"], 11.0)[0])
         self.assertFalse(self.q.push_answer(item["id"], item["pushSecret"], None, 11.0)[0])
-        self.assertTrue(self.q.push_answer(item["id"], item["pushSecret"], ["1"], 11.0)[0])
-        self.assertFalse(self.q.push_answer(item["id"], item["pushSecret"], ["1"], 12.0)[0])   # used up
+        self.assertEqual(self.q.push_answer(item["id"], item["pushSecret"], ["1"], 11.0, "old"), (False, ELSE))
+        self.assertTrue(self.q.push_answer(item["id"], item["pushSecret"], ["1"], 11.0, mark)[0])
+        self.assertFalse(self.q.push_answer(item["id"], item["pushSecret"], ["1"], 12.0, mark)[0])   # used up
 
     def test_a_finished_subagent_reports_to_its_parent_not_to_you(self):
         lead = {"address": "t5", "agent": "claude-code", "status": "working", "turn": 3}
@@ -387,7 +521,8 @@ class NotifierTest(unittest.TestCase):
         self.assertIn("Allow Bash: ls?", p["message"])
         self.assertEqual([a["label"] for a in p["actions"]], ["Press 1", "Press Esc"])
         self.assertEqual(p["actions"][0]["url"], "https://box.example/api/push-answer")
-        self.assertEqual(json.loads(p["actions"][1]["body"]), {"id": "q1", "secret": "s3cret", "keys": ["esc"]})
+        body = json.loads(p["actions"][1]["body"])
+        self.assertEqual(body, {"id": "q1", "secret": "s3cret", "keys": ["esc"], "mark": server.prompt_mark(item["screen"])})
 
     def test_digest_once_a_day(self):
         server.CONFIG["notify"]["digest_at"] = "18:00"
@@ -418,8 +553,21 @@ class TimelineTest(unittest.TestCase):
             tl.watch(ws(rep(now - 5, "pass")), q, now + 120)
             self.assertEqual([(e["kind"], e.get("status"), e.get("waited")) for e in tl.events],
                              [("report", "pass", None), ("asked", None, None), ("answered", None, 120)])
-            today = server.Timeline(Path(tmp) / "t.jsonl").today(now + 121)      # read back from disk
-            self.assertEqual(today["waited"], {"count": 1, "total": 120, "longest": 120})
+            # dismissed, and taken back with Undo: it was one question, which waited once
+            q.items = []
+            q.sync(term("done"), now + 200)
+            tl.watch(ws(rep(now - 5, "pass")), q, now + 200)
+            qid, asked = q.listing()["open"][0]["id"], len(tl.events)
+            q.dismiss(qid, now + 210)
+            tl.watch(ws(rep(now - 5, "pass")), q, now + 210)
+            q.undismiss(qid, now + 220)
+            tl.watch(ws(rep(now - 5, "pass")), q, now + 220)
+            self.assertEqual(len(tl.events), asked)
+            q.sync(term("working"), now + 240)
+            tl.watch(ws(rep(now - 5, "pass")), q, now + 240)
+            self.assertEqual([(e["kind"], e.get("waited")) for e in tl.events[asked - 1:]], [("asked", None), ("answered", 40)])
+            today = server.Timeline(Path(tmp) / "t.jsonl").today(now + 241)      # read back from disk
+            self.assertEqual(today["waited"], {"count": 2, "total": 160, "longest": 120})
 
 
 class CodexTest(unittest.TestCase):
@@ -1562,6 +1710,16 @@ class HttpTest(OfficeOverHttp):
             self.assertEqual(self.call("POST", "/api/push-answer", body)[0], 403)          # unknown question
             self.assertEqual(self.call("POST", "/api/message", {"address": "t", "text": "x"})[0], 403)   # others still need the token
             self.assertEqual(self.call("POST", "/api/push-answer", body, host="evil.example")[0], 403)
+            # both ways in pass on which prompt the button was for
+            term = [{"address": "tp", "agent": "claude", "status": "blocked", "turn": 1}]
+            with mock.patch.object(server, "herdr_terminals", return_value=(term, None)):
+                self.state.questions.sync(term, 60.0)
+                item = self.state.questions.items[-1]
+                mark = server.prompt_mark(item["screen"])
+                press = {"id": item["id"], "secret": item["pushSecret"], "keys": ["1"]}
+                self.assertEqual(self.call("POST", "/api/push-answer", {**press, "mark": "old"})[0], 403)
+                page = lambda m: json.loads(self.call("POST", "/api/answer", {**press, "mark": m}, token=self.state.token)[1])["ok"]
+                self.assertEqual((page("old"), page(mark)), (False, True))
         finally:
             server.CONFIG["notify"]["actions"] = False
 

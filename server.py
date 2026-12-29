@@ -20,6 +20,7 @@ follow-up), plus data/questions.jsonl, the log of questions and answers.
 import argparse
 import calendar
 import contextlib
+import hashlib
 import itertools
 import json
 import os
@@ -815,12 +816,13 @@ class Notifier:
         can see what you answer."""
         n = CONFIG["notify"]
         link, topic = n["link"].rstrip("/"), n["ntfy_url"].rstrip("/").rsplit("/", 1)[1]
-        lines = [l.strip() for l in (item.get("screen") or "").splitlines() if l.strip()][-8:]
-        options = prompt_options(item.get("screen"))
+        screen = item.get("screen")      # read once: sync can put a newer one there while this runs
+        lines = [l.strip() for l in (screen or "").splitlines() if l.strip()][-8:]
+        options, mark = prompt_options(screen), prompt_mark(screen)
         button = lambda label, keys: {
             "action": "http", "label": label, "url": link + "/api/push-answer", "method": "POST", "clear": True,
             "headers": {"Content-Type": "application/json"},
-            "body": json.dumps({"id": item["id"], "secret": item["pushSecret"], "keys": keys})}
+            "body": json.dumps({"id": item["id"], "secret": item["pushSecret"], "keys": keys, "mark": mark})}
         return {"topic": topic, "title": f"{item['name']} stopped on a prompt", "message": "\n".join(lines)[-700:] or "(empty screen)",
                 "click": link + "/#inbox", "tags": ["bell"],
                 # a push takes three buttons at most: the prompt's own choices, else 1 and Esc
@@ -1078,6 +1080,44 @@ def asked_above_choices(lines):
             return at
 
 
+# a status line at the left edge that counts time or blinks: it says nothing about what is asked
+SPINNER_RE = re.compile(r"^[·✢✳✶✻✽*•⠁-⣿] .*(esc to interrupt|\(\d+[hms]\b| for \d+\s?[smh]\b)")
+# where a prompt's block starts: a solid rule or the top of a box, at the left edge. What the prompt draws itself
+# (a diff between dashed rules, a box around a plan or a table) is indented.
+EDGE_RE = re.compile(r"^(?:[─━]{10}|[╭┌][─━])")
+
+
+def asked(screen):
+    """What a stopped prompt asks, as (lines, whether a menu stands there). With a menu: from the border
+    above its first choice to its last one, or the 40 lines up to that when there is no border (Codex),
+    so that what runs above or below does not count. Without one: the last 40 lines. Blank lines, status
+    lines that count time and the blinking mark of a running tool are left out."""
+    lines = [re.sub(r"^[⏺●]", " ", l.rstrip()) for l in (screen or "").splitlines()]
+    lines = [l for l in lines if l.strip() and not SPINNER_RE.match(l)]
+    choices = [(n, m.group(1)) for n, m in enumerate(map(OPTION_RE.match, lines)) if m]
+    first = max((n for n, key in choices if key == "1"), default=None)
+    # a menu marks its chosen line, a numbered list in what the agent said does not
+    if first is None or not any(n >= first and lines[n].lstrip().startswith(MARKED) for n, _ in choices):
+        return lines[-40:], False
+    end = choices[-1][0]
+    while end + 1 < len(lines) and lines[end + 1].startswith("  "):      # a choice that was wrapped
+        end += 1
+    start = max((n for n in range(first) if EDGE_RE.match(lines[n])), default=max(0, end - 39))
+    return lines[start:end + 1], True
+
+
+def prompt_mark(screen):
+    """Short name for what a prompt asks. A button carries it, so that it reaches no other prompt."""
+    return hashlib.sha256("\n".join(asked(screen)[0]).encode()).hexdigest()[:20]
+
+
+def next_prompt(before, after):
+    """Whether another question or other choices stand on the screen now. Where its ❯ is does not count."""
+    (old, _), (new, menu) = asked(before), asked(after)
+    plain = lambda lines: [re.sub(r"^(\s*)[❯›>]", r"\1 ", l) for l in lines]
+    return menu and plain(old) != plain(new)
+
+
 def question_title(item) -> str:
     """One line for a question in a list: the last sentence on its screen that asks something. A
     wrapped one is put together from the lines of its paragraph. It is terminal text, so it is never
@@ -1152,8 +1192,19 @@ class Questions:
         tmp.write_text("".join(json.dumps(i) + "\n" for i in self.items))
         tmp.replace(self.path)
 
+    def ask(self, about, screen, now, on_new):
+        """Logs a new question and tells about it. `about` is what stays of it when the same terminal asks next."""
+        self.items.append({
+            **about, "id": secrets.token_hex(6), "askedAt": now, "status": "open", "screen": screen,
+            "answer": None, "answeredAt": None,
+            "pushSecret": secrets.token_urlsafe(18),   # lets a notification button answer this one question
+        })
+        if on_new and self.started:
+            on_new(self.items[-1], sum(1 for i in self.items if i["status"] == "open"))
+        self.screen_at[about["key"]] = now
+
     def sync(self, terminals, now, on_new=None):
-        changed, waiting = False, {}
+        changed, waiting, replaced = False, {}, []
         agents_here = {t["address"] for t in terminals if t.get("agent") not in SHELLS}
         for t in terminals:
             if t.get("agent") in SHELLS:
@@ -1173,22 +1224,23 @@ class Questions:
             waiting[t["address"]] = key
             if "msg" in t:
                 self.hooked.add(t["address"])
-            known = any(i["key"] == key for i in self.items)
-            is_open = any(i["key"] == key and i["status"] == "open" for i in self.items)
-            if not known or (entered and not is_open and kind == "blocked"):
-                self.items.append({
-                    "id": secrets.token_hex(6), "key": key, "address": t["address"],
-                    "name": t.get("name") or t.get("where") or t["address"], "where": t.get("where"),
-                    "cwd": t.get("cwd"), "kind": kind, "tool": t.get("agent"),
-                    "viewOnly": "msg" in t,     # known from a hook only: there is no terminal here to type into
-                    "askedAt": now, "status": "open",
-                    "screen": t["msg"] if "msg" in t else read_screen(t["address"], kind == "reply", t.get("agent")),
-                    "answer": None, "answeredAt": None,
-                    "pushSecret": secrets.token_urlsafe(18),   # lets a notification button answer this one question
-                })
-                if on_new and self.started:
-                    on_new(self.items[-1], sum(1 for i in self.items if i["status"] == "open"))
-                self.screen_at[key] = now
+            known = [i for i in self.items if i["key"] == key]      # the newest last
+            is_open = any(i["status"] == "open" for i in known)
+            new, screen = not known or (entered and not is_open and kind == "blocked"), None
+            if not new and kind == "blocked" and known[-1]["status"] == "answered" and "msg" not in t:
+                # Still stopped in the same turn: the next prompt, which no look saw the agent work towards. While
+                # the answered one is still on the screen nothing is new, until a while has passed. A screen
+                # without a menu that says it works is no prompt: then the status is only behind.
+                screen = read_screen(t["address"], False, t.get("agent"))
+                busy = not asked(screen)[1] and any(SPINNER_RE.match(l) and "esc to interrupt" in l for l in screen.splitlines())
+                new = bool(screen) and (next_prompt(known[-1]["screen"], screen) or now - known[-1]["answeredAt"] > 20 and not busy)
+            if new:
+                if screen is None:
+                    screen = t["msg"] if "msg" in t else read_screen(t["address"], kind == "reply", t.get("agent"))
+                self.ask({"key": key, "address": t["address"], "name": t.get("name") or t.get("where") or t["address"],
+                          "where": t.get("where"), "cwd": t.get("cwd"), "kind": kind, "tool": t.get("agent"),
+                          "viewOnly": "msg" in t},    # known from a hook only: there is no terminal here to type into
+                         screen, now, on_new)
                 changed = True
         for i in self.items:
             if i["status"] != "open":
@@ -1202,13 +1254,41 @@ class Questions:
                 self.screen_at[i["key"]] = now
                 screen = read_screen(i["address"], i["kind"] == "reply", i.get("tool"))
                 if screen and screen != i["screen"]:
-                    i["screen"], changed = screen, True
+                    if i["kind"] == "blocked" and asked(i["screen"])[1] and next_prompt(i["screen"], screen):
+                        # the one shown was answered in the terminal, and this is another question
+                        i.update(status="closed", answer="(handled in Herdr, not from this page)", answeredAt=now)
+                        replaced.append((i, screen))
+                    else:
+                        i["screen"] = screen
+                    changed = True
+        for old, screen in replaced:
+            self.ask({k: old[k] for k in ("key", "address", "name", "where", "cwd", "kind", "tool", "viewOnly")}, screen, now, on_new)
         self.started = True            # questions found at startup are not news
         self.waiting = waiting
         if changed:
             self.save()
 
-    def answer(self, qid, text, keys, now):
+    def still_asked(self, item, mark):
+        """Looks at the terminal once more, right before keys are typed into it: does it still stop on the
+        prompt that `mark` was made of? Returns why nothing may be typed, or ""."""
+        unread = "The terminal could not be read, so nothing was sent."
+        terminals, failed = herdr_terminals()
+        if failed:
+            return unread
+        t = next((t for t in terminals if t["address"] == item["address"]), None)
+        if not t or t.get("status") not in ("blocked", "error") or f"{t['address']}:{t.get('turn')}:blocked" != item["key"]:
+            return "This question is no longer open."
+        screen = read_screen(item["address"], False, item.get("tool"))
+        if not screen:
+            return unread
+        item["screen"] = screen                  # what is shown from now on, and what was answered
+        if mark != prompt_mark(screen):
+            self.save()
+            return "This agent asks something else now. Look again."
+        return ""
+
+    def answer(self, qid, text, keys, now, mark=None):
+        """Types an answer. `mark` is prompt_mark of the screen the keys were chosen on."""
         item = next((i for i in self.items if i["id"] == qid), None)
         if not item or item["status"] != "open":
             return False, "This question is no longer open."
@@ -1217,6 +1297,9 @@ class Questions:
         if keys:
             if item["kind"] != "blocked" or not all(k in ALLOWED_KEYS for k in keys) or len(keys) > 6:
                 return False, "Those keys are not allowed here."
+            why = "" if self.type_in else self.still_asked(item, mark)
+            if why:
+                return False, why
             code, _, err = (self.type_in or hc)("keys", item["address"], *keys)
             shown = "keys: " + " ".join(keys)
         else:
@@ -1264,17 +1347,18 @@ class Questions:
         done = [i for i in self.items if i["status"] != "open"][-40:]
         public = lambda i, drop: {k: v for k, v in i.items() if k not in drop}
         return {"open": [{**public(i, ("pushSecret",)), "ask": wants_answer(i), "title": question_title(i),
+                          "mark": prompt_mark(i["screen"]) if i["kind"] == "blocked" else "",
                           "options": prompt_options(i["screen"]) if i["kind"] == "blocked" and not i.get("viewOnly") else []}
                          for i in opened],
                 "history": [public(i, ("pushSecret", "screen")) for i in reversed(done)]}
 
-    def push_answer(self, qid, secret, keys, now):
+    def push_answer(self, qid, secret, keys, now, mark=None):
         """An answer from a notification button: allowed with that question's own secret, keys only."""
         item = next((i for i in self.items if i["id"] == qid), None)
         if not item or not item.get("pushSecret") or not isinstance(secret, str) or \
                 not secrets.compare_digest(secret, item["pushSecret"]) or not keys:
             return False, "forbidden"
-        return self.answer(qid, None, keys, now)
+        return self.answer(qid, None, keys, now, mark)
 
 
 def send_error(out, err, code):
@@ -1329,19 +1413,24 @@ class Timeline:
                             self.add(r["mtime"], kind="brief" if r["file"] == "brief.md" else "report", who=r["agent"],
                                      ticket=t["id"], repo=ws["repo"], status=r["status"], round=r["round"])
         open_now = {i["id"]: i for i in questions.items if i["status"] == "open"}
+        undone = False
         for qid, item in open_now.items():
             if qid not in self.asked:
                 self.asked[qid] = item["askedAt"]
-                if self.baseline:
+                closed = next((e for e in reversed(self.events) if e.get("id") == qid), None)
+                if closed and closed["kind"] == "answered":        # dismissed, then Undo: it was waiting all along
+                    self.events.remove(closed)
+                    undone = True
+                elif self.baseline:
                     self.add(item["askedAt"], kind="asked", who=item["name"], what=item["kind"])
         for qid in [q for q in self.asked if q not in open_now]:
             asked = self.asked.pop(qid)
             item = next((i for i in questions.items if i["id"] == qid), None)
             if item:
-                self.add(now, kind="answered", who=item["name"], waited=round(now - asked),
+                self.add(now, kind="answered", id=qid, who=item["name"], waited=round(now - asked),
                          how={"answered": "from the page", "dismissed": "closed without an answer"}.get(item["status"], "in its terminal"))
         self.baseline = True           # what was already there at start is not news
-        if len(self.events) != before:
+        if undone or len(self.events) != before:
             self.save()
 
     def today(self, now):
@@ -1619,9 +1708,9 @@ class State:
         code, out, err = hc("send", address, text)
         return (True, "") if code == 0 else (False, send_error(out, err, code))
 
-    def push_answer(self, qid, secret, keys):
+    def push_answer(self, qid, secret, keys, mark=None):
         with self.lock:
-            ok, msg = self.questions.push_answer(qid, secret, keys, time.time())
+            ok, msg = self.questions.push_answer(qid, secret, keys, time.time(), mark)
             self.cache = None
         self.touch()
         return ok, msg
@@ -1939,9 +2028,9 @@ class State:
         self.touch()
         return ok, msg
 
-    def answer(self, qid, text, keys):
+    def answer(self, qid, text, keys, mark=None):
         with self.lock:
-            ok, msg = self.questions.answer(qid, text, keys, time.time())
+            ok, msg = self.questions.answer(qid, text, keys, time.time(), mark)
             self.cache = None
         self.touch()
         return ok, msg
@@ -2174,7 +2263,7 @@ def make_handler(state: State, tailnet: Tailnet):
                 body = {}
             if from_push:
                 keys = body.get("keys") if isinstance(body.get("keys"), list) else None
-                ok, msg = state.push_answer(str(body.get("id", "")), body.get("secret"), keys)
+                ok, msg = state.push_answer(str(body.get("id", "")), body.get("secret"), keys, body.get("mark"))
                 return self._send(200 if ok else 403, json.dumps({"ok": ok, "error": "" if ok else msg}).encode(), "application/json")
             if path == "/api/hook":
                 if self.headers.get("X-Office-Tool") in OTHER_TOOLS:
@@ -2217,7 +2306,7 @@ def make_handler(state: State, tailnet: Tailnet):
                 ok, msg = state.notifier.send("Agent office", "Test: notifications work.", force=True)
             elif path == "/api/answer":
                 keys = body.get("keys") if isinstance(body.get("keys"), list) else None
-                ok, msg = state.answer(str(body.get("id", "")), body.get("text"), keys)
+                ok, msg = state.answer(str(body.get("id", "")), body.get("text"), keys, body.get("mark"))
             elif path == "/api/focus" and re.fullmatch(r"[a-z0-9]{1,12}", str(body.get("address", ""))):
                 try:
                     out = subprocess.run(["herdr-app", "do", "agent.focus", "--terminal", body["address"]],
