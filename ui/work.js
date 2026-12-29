@@ -84,7 +84,7 @@ export function createWork(ctx) {
   let all = null, d = null, filter = "", filterName = "";      // all: everyone's state; d: the chosen customer's
   const keyOf = ctx.sessions.of;
   const sender = createSender(ctx.post, () => (all && all.terminals) || [], undefined, { keyOf, held: () => dim() });
-  const reader = createReader(ctx, sender), history = createHistory(ctx, reader);
+  const reader = createReader(ctx, sender), history = createHistory();
   const visible = node => !!node.offsetParent;
 
   /* ---------- today in figures ---------- */
@@ -321,6 +321,21 @@ export function createWork(ctx) {
     return e.box;
   }
 
+  // a long group shows its first tickets; the rest is one click away
+  function moreOf(g, whole) {
+    const id = g.id + ":more", e = kept(heads, id, () => {
+      const toggle = h("button", { type: "button", class: "link", "data-key": id });
+      toggle.onclick = () => {
+        ctx.hold();                          // tickets come to lie under the pointer
+        if (!unfolded.delete(id)) unfolded.add(id);
+        drawTickets();
+      };
+      return { box: h("div", { class: "more" }, toggle), toggle };
+    });
+    set(e.toggle, whole ? "Show fewer" : `Show ${g.rows.length - SHOWN} more`);
+    return e.box;
+  }
+
   function drawTickets() {
     if (filter && !d.workspaces.some(ws => inFolder(ws.path, filter))) filter = "";
     const spaces = d.workspaces.filter(ws => ws.tickets.length);
@@ -334,9 +349,9 @@ export function createWork(ctx) {
       const open = !g.folded || unfolded.has(g.id);
       nodes.push(groupHead(g, open));
       if (!open) continue;
-      for (const r of g.rows.slice(0, SHOWN)) { used.add(r.key); nodes.push(ticketEl({ ...r, group: g.id })); }
-      if (g.rows.length > SHOWN) nodes.push(kept(heads, g.id + ":more", () => ({ box: h("p", { class: "mid more" }) })).box);
-      if (g.rows.length > SHOWN) set(nodes[nodes.length - 1], `${g.rows.length - SHOWN} more: History lists every report per ticket.`);
+      const whole = unfolded.has(g.id + ":more");
+      for (const r of whole ? g.rows : g.rows.slice(0, SHOWN)) { used.add(r.key); nodes.push(ticketEl({ ...r, group: g.id })); }
+      if (g.rows.length > SHOWN) nodes.push(moreOf(g, whole));
     }
     keepFocus(() => place(ticketList, nodes));
     for (const key of ticketEls.keys()) if (!used.has(key)) ticketEls.delete(key);

@@ -276,12 +276,22 @@ test("history_has_spend_first_with_a_line_per_customer", async () => {
   assert.equal(first.querySelector("h3").textContent, "Spend");
   const rows = first.querySelectorAll(".kv").map(k => k.textContent);
   assert.deepEqual(rows.slice(0, 3), ["Acme$11.00 today · $50.00 in 7 days", "Globex$2.55 today · $11.20 in 7 days", "api$13.55 today · $61.20 in 7 days"]);
-  // the list of reports is built anew each minute: the line you stand on keeps the focus
-  const line = () => history.querySelectorAll("button.all")[1], stood = line();
-  stood.focus();
-  await page.next(d => ({ ...d, now: d.now + 60 }));
-  assert.ok(line() !== stood, "not built anew");
-  assert.ok(document.activeElement === line(), "the focus is gone");
+  assert.deepEqual(history.querySelectorAll("h3").map(x => x.textContent).filter(x => /today|report|Timeline/i.test(x)), ["Waiting on you, today", "Timeline"]);
+});
+
+test("a_long_group_of_tickets_shows_the_rest_on_a_click", async () => {
+  const many = Array.from({ length: 34 }, (_, i) => ticket("F-" + i, [report("reviewer.md", 100 + i, "fail", "x")]));
+  const page = await open("work", { state: made(d => ({ ...d, workspaces: [{ ...d.workspaces[0], tickets: many }] })) }), view = page.view("work");
+  const shown = () => view.querySelectorAll(".ticket").length;
+  assert.equal(shown(), 30);
+  await press(page, view, "Show 4 more");
+  assert.equal(shown(), 34);
+  shut(page, "Show more");
+  later(page);
+  await page.next();
+  assert.equal(shown(), 34, "stays open at the next update");
+  await press(page, view, "Show fewer");
+  assert.equal(shown(), 30);
 });
 
 test("the_details_of_an_agent_show_what_runs_first", async () => {

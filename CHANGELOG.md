@@ -8,7 +8,10 @@
 - One inbox for what waits on you: agents that are stopped first, then people. What is older than
   two weeks is folded and not in the badge.
 - Work takes the place of Board and Today: figures of today, your sessions, the tickets of the
-  last 7 days by where they stand, a new session, and History.
+  last 7 days by where they stand, a new session, and History. A long group of tickets shows the
+  rest on a click.
+- The room no longer says who handed in a report, and History no longer repeats the figures of
+  today or lists every report per ticket.
 - A new look, light and dark: as your device, or as you choose in Settings.
 - Customers: a select in the header shows one customer's sessions, questions, tickets and spend,
   with that customer's project manager at the front desk. The number on it is what waits on you.

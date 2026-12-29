@@ -16,7 +16,7 @@
 .session, .ticket { display: grid; gap: 2px 12px; align-items: center; width: 100%; min-height: 44px; padding: 4px 4px; border-top: 1px solid var(--line); }
 .session { grid-template-columns: 8px 160px minmax(0, 1fr) auto; }
 .ticket { grid-template-columns: 8px 110px minmax(0, 1fr) minmax(0, 40%) 92px; }
-.session:hover, .ticket:hover, .history .all:hover { background: var(--up); }
+.session:hover, .ticket:hover { background: var(--up); }
 .session :is(strong, .says, small), .ticket :is(b, span.ttl, span.who) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .work strong { font-weight: 600; }
 .session small, .ticket small { font-size: 13px; color: var(--mid); white-space: nowrap; text-align: end; }
@@ -67,14 +67,6 @@
 .history th { color: var(--mid); font-weight: 600; border-top: 0; }
 .history .spendbar { width: 30%; }
 .history .spendbar i { display: block; height: 6px; min-width: 2px; border-radius: 3px; background: var(--mid); }
-.space { padding-top: 12px; }
-.history .all { display: grid; gap: 4px; width: 100%; padding: 8px 4px; border-top: 1px solid var(--line); }
-.history .all .head { display: flex; gap: 10px; align-items: baseline; }
-.history .all .head .mid { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.history .all .head b { white-space: nowrap; }
-.history .all small { color: var(--mid); white-space: nowrap; }
-.history .all .chips { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 14px; }
-.history .all .chips .bad { color: var(--red); font-weight: 600; }
 
 /* the ticket reader */
 .reader { width: min(860px, calc(100vw - 24px)); max-height: calc(100dvh - 40px); padding: 0; border: 1px solid var(--line); border-radius: 12px;

@@ -1,7 +1,7 @@
 // History, folded away under Work, and the reader of one ticket. Report and ticket texts come from files that
 // others write: they go in as text only.
 
-import { h, ago, age, clock, dayClock, once } from "./dom.js";
+import { h, ago, clock, dayClock, once } from "./dom.js";
 
 const HOUR = 3600;
 export const money = v => "$" + (v >= 100 ? Math.round(v) : v.toFixed(2));
@@ -140,18 +140,13 @@ function timelineLine(e) {
 }
 
 function today(d) {
-  const t = d.today || { events: [], waited: { count: 0, total: 0, longest: 0 } }, w = t.waited;
-  const reports = t.events.filter(e => e.kind === "report"), tickets = new Set(t.events.filter(e => e.ticket).map(e => e.ticket));
-  const out = [block("How today went",
-    d.only ? "Reports are complete for today. Waiting times, the last night and the last 7 days are counted for all customers together: choose All to see them."
-      : "Reports are complete for today. Questions and waiting times are only counted while the office runs.",
-    d.only ? null : kv("Agents waited on you", w.count ? `${w.count} times, ${span(w.total)} in total, longest ${span(w.longest)}` : "not yet"),
-    kv("Reports written", `${reports.length} on ${tickets.size} ticket${tickets.size === 1 ? "" : "s"}, ${reports.filter(e => e.status === "fail" || e.status === "blocked").length} failed or blocked`),
-    kv("Spend", d.cost && d.cost.today != null ? `${money(d.cost.today)} at API prices` : "no data"))];
-  const asked = t.events.filter(e => e.kind === "asked" || e.kind === "answered");
-  if (!d.only) out.push(block("Waiting on you, today", "Each question and how long it waited for an answer.", ...(asked.length ? asked.map(timelineLine) : [none("Nothing.")])));
-  const lines = foldEvents(t.events.filter(e => e.kind === "report" || e.kind === "brief"));
-  out.push(block("Timeline", "Newest first: briefs and reports as the agents write them.", ...(lines.length ? lines.map(timelineLine) : [none("Nothing.")])));
+  const events = d.today ? d.today.events : [], out = [];
+  const asked = events.filter(e => e.kind === "asked" || e.kind === "answered");
+  if (!d.only) out.push(block("Waiting on you, today", "Each question and how long it waited for an answer. Only counted while the office runs.",
+    ...(asked.length ? asked.map(timelineLine) : [none("Nothing.")])));
+  const lines = foldEvents(events.filter(e => e.kind === "report" || e.kind === "brief"));
+  out.push(block("Timeline", `Newest first: today's briefs and reports as the agents write them.${d.only
+    ? " Waiting times, the last night and the last 7 days are counted for all customers together: choose All to see them." : ""}`, ...(lines.length ? lines.map(timelineLine) : [none("Nothing.")])));
   return out;
 }
 
@@ -203,38 +198,19 @@ function questionLog(d) {
   return [block("Question log", "The last 40 questions and how each was answered. Green means answered from this page.", ...(rows.length ? rows : [none("Nothing.")]))];
 }
 
-export function createHistory(ctx, reader) {
-  const parts = { spend: h("div", {}), today: h("div", {}), night: h("div", {}), log: h("div", {}), reports: h("div", {}) };
+export function createHistory() {
+  const parts = { spend: h("div", {}), today: h("div", {}), night: h("div", {}), log: h("div", {}) };
   const el = h("details", { class: "history" }, h("summary", {}, h("h2", {}, "History")), ...Object.values(parts));
   let d = null;
-
-  function everyReport() {
-    const out = [block("Every report per ticket", "Grey means the report has no Status line yet. Open a ticket for its brief and reports.")];
-    for (const ws of d.workspaces.filter(w => w.tickets.length).sort((a, b) => b.tickets[0].mtime - a.tickets[0].mtime)) {
-      out.push(h("p", { class: "space" }, h("b", {}, where(ws)), h("span", { class: "mid" }, ` ${ws.tickets.length} ticket${ws.tickets.length > 1 ? "s" : ""}`)));
-      for (const t of ws.tickets) out.push(h("button", { type: "button", class: "all", "data-key": ws.path + "|" + t.id, onclick: () => reader.open(ws, t) },
-        h("span", { class: "head" }, h("b", {}, t.id), h("span", { class: "mid" }, titleOf(t)),
-          h("small", {}, [t.cost >= 0.5 ? "~$" + Math.round(t.cost) : "", age(t.mtime, d.now)].filter(Boolean).join(" · "))),
-        h("span", { class: "chips" }, ...t.reports.filter(r => r.file !== "brief.md").map(r =>
-          h("span", { class: r.status === "fail" || r.status === "blocked" ? "bad" : r.status ? "" : "mid", title: r.why || "no Status line in this report" },
-            `${r.agent}${r.round > 1 ? " r" + r.round : ""}${r.status ? ": " + r.status : ""}`)))));
-    }
-    if (out.length === 1) out.push(none("Nothing."));
-    return out;
-  }
 
   // built only while it is open, and anew only when something changed, so a selection in it stays
   function draw() {
     if (!d || !el.open) return;
     const minute = Math.floor(d.now / 60), only = d.only && d.only.id;
-    const had = document.activeElement, stood = el.contains(had) && had.dataset.key;
-    once(parts.today, [only, d.today, d.cost && d.cost.today], () => today(d));
+    once(parts.today, [only, d.today && d.today.events], () => today(d));
     once(parts.night, [only, d.night && [d.night.over, d.night.from, Math.floor(d.night.to / 60), d.night.passed, d.night.failed, d.night.asked, d.night.spend], d.week], () => nightAndWeek(d).filter(Boolean));
     once(parts.spend, [only, d.cost, d.codex, d.workspaces.map(w => w.tickets.map(t => Math.round(t.cost * 100)))], () => spend(d));
     once(parts.log, [minute, d.questions.history], () => questionLog(d));
-    once(parts.reports, [minute, d.workspaces.map(w => [w.path, w.tickets])], everyReport);
-    // a line of the reports that was built anew takes the focus back
-    if (stood && !had.isConnected) [...parts.reports.querySelectorAll("button.all")].find(b => b.dataset.key === stood)?.focus({ preventScroll: true });
   }
   el.addEventListener("toggle", draw);
   return { el, update(next) { d = next; draw(); } };

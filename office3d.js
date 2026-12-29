@@ -503,7 +503,6 @@ export function createOffice(container, { onSelect, colors = null } = {}) {
     const first = a.now[0];
     if (a.state === "blocked") return "I need you!";
     if (a.state === "working") return first ? `On ${first.ticket}` : "Working";
-    if (a.state === "recent") return first ? `Report in: ${first.ticket}${first.status ? " (" + first.status + ")" : ""}` : "Report in";
     if (a.state === "present") return "Standing by";
     return "";
   }

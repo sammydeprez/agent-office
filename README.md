@@ -58,7 +58,7 @@ Four views: in the header on a computer, at the bottom on a phone.
   each with its brief and reports and a message about it to a session; **Start a new
   session**, which runs your agent in a repo, with saved tasks as templates; and, folded
   under **History**, today's timeline, waiting times, the last night, the last 7 days, spend
-  per project and ticket, the question log and every report per ticket.
+  per project and ticket, and the question log.
 - **Settings**: light, dark or as your device, and the view the page opens on, kept in your
   browser; the Slack channels of each customer; the team; a test push; and under Advanced
   the last 300 hook events as the tools sent them (tool, event, session, folder, never a
