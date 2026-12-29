@@ -15,18 +15,19 @@ const bad = r => r.status === "fail" || r.status === "blocked";
 // a folder filter: a repo's own, or a session's working folder, which may hold several repos
 const inFolder = (path, folder) => !folder || path === folder || path.startsWith(folder + "/") || folder.startsWith(path + "/");
 
-/* The tickets by where they stand. A ticket is failed or blocked while any of its report files still says so.
-   Otherwise its newest report decides; without a Status line it is in progress only while the ticket still moves. */
+/* The tickets by where they stand: a ticket's newest report decides, as on the old board. Without a Status line it is
+   in progress only while the ticket still moves; with nothing but a brief it is briefed for that long. `earlier` are the
+   other reports that still say fail or blocked: they are noted on the line and do not move the ticket. */
 export function ticketGroups(d, repo) {
   const found = new Map(GROUPS.map(([id]) => [id, []]));
   for (const ws of d.workspaces.filter(w => inFolder(w.path, repo))) for (const t of ws.tickets) {
     const last = t.reports.length ? t.reports.reduce((a, b) => (b.mtime > a.mtime ? b : a)) : null;
-    const open = Object.values(Object.fromEntries(t.reports.map(r => [r.file, r]))).filter(bad).sort((a, b) => b.mtime - a.mtime);
-    const moving = d.now - t.mtime < DAY;
-    const id = open.length ? "failed" : !last ? (moving ? "briefed" : "quiet") : last.status === "pass" ? "passed" : moving ? "progress" : "quiet";
+    const earlier = Object.values(Object.fromEntries(t.reports.map(r => [r.file, r]))).filter(r => bad(r) && r.file !== last.file)
+      .sort((a, b) => b.mtime - a.mtime);
+    const moving = d.now - t.mtime < DAY, onlyBrief = t.reports.every(r => r.file === "brief.md");
+    const id = last && bad(last) ? "failed" : last && last.status === "pass" ? "passed" : !moving ? "quiet" : onlyBrief ? "briefed" : "progress";
     const rounds = Math.max(0, ...t.reports.map(r => r.round || 0));
-    found.get(id).push({ key: ws.path + "|" + t.id, ws, t, last, failed: open, rounds: rounds >= 4 && moving ? rounds : 0,
-                         workedSince: !!open.length && t.reports.some(r => r.mtime > open[0].mtime) });
+    found.get(id).push({ key: ws.path + "|" + t.id, ws, t, last, earlier, rounds: rounds >= 4 && moving ? rounds : 0 });
   }
   return GROUPS.map(([id, title, folded]) => ({ id, title, folded: !!folded, rows: found.get(id).sort((a, b) => b.t.mtime - a.t.mtime) }))
     .filter(g => g.rows.length);
@@ -201,18 +202,20 @@ export function createWork(ctx) {
       return Object.assign(h("button", { type: "button", class: "ticket", "data-key": r.key }, dot, id, title, who, when), { dot, id_: id, ttl: title, who, when });
     });
     e.onclick = () => reader.open(r.ws, r.t);
-    const failed = r.failed[0];
+    const failed = r.group === "failed";
     e.dot.className = failed ? "bad" : r.group === "progress" ? "go" : "";
     set(e.id_, r.t.id);
     set(e.ttl, titleOf(r.t));
-    const report = failed || r.last;
-    const says = report ? `${report.agent}${report.round > 1 ? " r" + report.round : ""}: ${report.status || "writing"}${failed && failed.why ? ": " + failed.why : ""}` : "no report yet";
-    const more = failed ? [ago(failed.mtime, d.now), r.failed.length > 1 ? `and ${r.failed.length - 1} more` : "", r.workedSince ? "worked on since" : "nothing since"].filter(Boolean).join(", ") : "";
-    once(e.who, [says, more, r.rounds, where(r.ws), !!failed], () => [
+    const report = r.last;
+    const says = report ? `${report.agent}${report.round > 1 ? " r" + report.round : ""}: ${report.status || "writing"}${failed && report.why ? ": " + report.why : ""}` : "no report yet";
+    const since = failed ? ago(report.mtime, d.now) : "";
+    const note = r.earlier.length ? r.earlier.map(x => `${x.agent} ${x.status === "fail" ? "failed" : "is blocked"}`).join(" and ") + " earlier" : "";
+    const rest = [note, since, where(r.ws)].filter(Boolean).join(" · ");
+    once(e.who, [says, rest, r.rounds, failed], () => [
       r.rounds ? h("strong", { class: "red" }, `round ${r.rounds} · `) : null,
-      h("span", { class: failed ? "red" : "" }, says), more ? ` · ${more}` : "", ` · ${where(r.ws)}`].filter(Boolean));
-    e.who.classList.toggle("loud", !!(failed || r.rounds));
-    e.title = [r.t.title, says, more, where(r.ws)].filter(Boolean).join(" · ");
+      h("span", { class: failed ? "says red" : "says" }, says), h("span", { class: "rest" }, ` · ${rest}`)].filter(Boolean));
+    e.who.classList.toggle("loud", !!(failed || note || r.rounds));
+    e.title = [titleOf(r.t), says, rest].filter(Boolean).join(" · ");
     set(e.when, [r.t.cost >= 0.5 ? "~$" + Math.round(r.t.cost) : "", age(r.t.mtime, d.now)].filter(Boolean).join(" · "));
     return e;
   }

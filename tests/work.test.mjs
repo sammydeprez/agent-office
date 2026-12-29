@@ -17,21 +17,24 @@ test("failed_comes_first_and_quiet_is_folded", () => {
   const d = state([space("api", [
     ticket("A-quiet", [report("builder.md", 3 * 86400)]),
     ticket("A-pass", [report("builder.md", 60, "pass")]),
-    ticket("A-new", []),
+    ticket("A-new", [report("brief.md", 10)]),
+    ticket("A-stale", [report("brief.md", 2 * 86400)]),
     ticket("A-busy", [report("brief.md", 500), report("builder.md", 90)]),
-    ticket("A-fail", [report("reviewer.md", 300, "fail"), report("verifier.md", 100, "pass")]),
-    ticket("A-fixed", [report("reviewer.md", 300, "fail"), report("reviewer.md", 100, "pass")]),
+    ticket("A-fail", [report("builder.md", 300, "pass"), report("reviewer.md", 100, "fail")]),
+    ticket("A-past", [report("reviewer.md", 300, "fail"), report("verifier.md", 200, "pass")]),
+    ticket("A-fixed", [report("reviewer.md", 300, "fail"), report("reviewer.md", 250, "pass")]),
   ])]);
-  d.workspaces[0].tickets.find(t => t.id === "A-new").mtime = NOW - 10;
   const got = ticketGroups(d, "");
   assert.deepEqual(shape(got), [
-    ["failed", false, ["A-fail"]],          // a report that still says fail counts, also after somebody else's pass
+    ["failed", false, ["A-fail"]],          // the newest report decides
     ["progress", false, ["A-busy"]],
-    ["briefed", false, ["A-new"]],
-    ["passed", true, ["A-pass", "A-fixed"]],
-    ["quiet", true, ["A-quiet"]],
+    ["briefed", false, ["A-new"]],          // nothing but a brief, and it still moves
+    ["passed", true, ["A-pass", "A-past", "A-fixed"]],
+    ["quiet", true, ["A-stale", "A-quiet"]],
   ]);
-  assert.equal(got[0].rows[0].workedSince, true);
+  const earlier = Object.fromEntries(got.flatMap(g => g.rows.map(r => [r.t.id, r.earlier.map(x => x.file)])));
+  assert.deepEqual([earlier["A-past"], earlier["A-fail"], earlier["A-fixed"]], [["reviewer.md"], [], []],
+    "another agent's fail that still stands is noted, without moving the ticket");
   const both = state([space("api", [ticket("A-1", [report("builder.md", 5)])]), space("web", [ticket("W-1", [report("builder.md", 5)])])]);
   assert.deepEqual(shape(ticketGroups(both, "/w/acme/web")), [["progress", false, ["W-1"]]], "one repo");
   assert.deepEqual(shape(ticketGroups(both, "/w/acme/web/src")), [["progress", false, ["W-1"]]], "a folder inside it");

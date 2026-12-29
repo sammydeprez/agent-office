@@ -20,7 +20,13 @@
 .work strong { font-weight: 600; }
 .session small, .ticket small { font-size: 13px; color: var(--mid); white-space: nowrap; text-align: end; }
 .ticket .who { font-size: 14px; color: var(--mid); }
-.work .ticket .who.loud { white-space: normal; }
+/* one line each: a long reason is cut before what follows it; the ticket reader has it whole */
+.ticket .who { display: flex; }
+.ticket .who > * { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.ticket .who .says { flex: 0 1 auto; }
+.ticket .who .says.red { min-width: 12ch; }
+.ticket .who .rest { flex: none; max-width: 70%; }
+.ticket .who strong { flex: none; }
 .panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 6px 4px 18px 24px; }
 .panel p:empty { display: none; }
 .work .screen { max-height: 280px; overflow: auto; }
@@ -96,7 +102,8 @@
   .ticket small { grid-column: 3; grid-row: 1; }
   .ticket .ttl { grid-column: 2 / 4; }
   .ticket .who { display: none; grid-column: 2 / 4; }
-  .ticket .who.loud { display: block; }
+  .ticket .who.loud { display: block; white-space: normal; }
+  .ticket .who.loud > * { white-space: normal; }
   .ticket u { grid-row: 1 / 3; align-self: start; margin-top: 8px; }
   .panel { padding-left: 4px; }
   .history .kv span { flex-basis: 100%; }
