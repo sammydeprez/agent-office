@@ -8,6 +8,7 @@ import math
 import re
 
 DAY = 86400
+OLD_AFTER = 14 * DAY
 FINISHED = ("done", "closed", "rejected", "merged")
 
 
@@ -15,6 +16,20 @@ def clip(text):
     """One line of at most 120 characters."""
     text = " ".join(text.split())
     return text if len(text) <= 120 else text[:117] + "..."
+
+
+def since(item, now) -> float:
+    """What the age of an item counts from: its newest message, the end of its snooze, or when it was
+    reopened, whichever is last. When the item has none of these, when it was made."""
+    until = item.get("until")
+    times = [item.get("ts"), item.get("reopened_at"), until if until is not None and until <= now else None]
+    times = [t for t in times if t is not None]
+    return max(times) if times else item["opened_at"]
+
+
+def is_old(item, now) -> bool:
+    """The one rule for "older than two weeks": the page and the morning push count by it."""
+    return now - since(item, now) > OLD_AFTER
 
 
 def _live(store):

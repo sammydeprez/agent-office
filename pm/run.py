@@ -35,7 +35,7 @@ def run(customer_id: str, base: Path = config.BASE, now: float = None, sources: 
     sources: name -> collect function, instead of the real ones. ask: see judge.judge."""
     now = time.time() if now is None else now
     result = {"error": "", "failed": [], "incomplete": [], "no_source": False, "new": 0, "judged": 0, "left": 0, "cost_usd": 0.0,
-              "judge_error": "", "waiting": 0, "news": 0}
+              "judge_error": "", "waiting": 0, "waiting_old": 0, "news": 0}
     try:
         customer = config.load(customer_id, base)
     except config.ConfigError as e:
@@ -117,8 +117,10 @@ def _run(customer, store, now, sources, ask, result):
     result.update(judged=judged["judged"], left=judged["left"], cost_usd=judged["cost_usd"], judge_error=judged["error"])
     rules.expire_news(store, now)
     store.purge(now)
-    listed = [i["part"] for i in store.items(now) if i["state"] != "closed"]
-    result.update(waiting=listed.count("waiting_on_you"), news=listed.count("news"))
+    listed = [i for i in store.items(now) if i["state"] != "closed"]
+    waiting = [rules.is_old(i, now) for i in listed if i["part"] == "waiting_on_you"]
+    result.update(waiting=waiting.count(False), waiting_old=waiting.count(True),
+                  news=sum(i["part"] == "news" for i in listed))
 
 
 def _names(customer, sources):

@@ -273,6 +273,17 @@ class Store:
                OR (i.closed_by = 'rule' AND i.closed_at >= ?)
             ORDER BY i.id""", (now, now - 7 * DAY))]
 
+    def has_item(self, item_id) -> bool:
+        return self.db.execute("SELECT 1 FROM items WHERE id = ?", (item_id,)).fetchone() is not None
+
+    def messages(self, item_id, limit=5) -> list:
+        """The newest records an item is about, oldest first. Those whose text was purged are left out."""
+        rows = self.db.execute(
+            "SELECT r.author, r.mine, r.ts, r.text, r.link FROM records r JOIN item_records l ON l.record_id = r.id "
+            "WHERE l.item_id = ? AND r.text != '' ORDER BY r.ts DESC, r.id DESC LIMIT ?", (item_id, limit)).fetchall()
+        return [{"author": r["author"], "mine": bool(r["mine"]), "at": r["ts"], "text": r["text"], "link": r["link"]}
+                for r in reversed(rows)]
+
     def act(self, item_id, action, until=None) -> bool:
         """What the user clicked. False when it is not possible."""
         fields = {"done": {"state": "done"}, "not_mine": {"state": "not_mine"}, "reopen": {"state": "open"},

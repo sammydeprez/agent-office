@@ -443,6 +443,23 @@ class StoreTest(CustomerTest):
         self.assertEqual(self.s.last_run(), {"at": 6.0, "error": "", "no_source": True, "left": 2})
         self.assertEqual(self.s.last_run(worked=True)["at"], 5.0)
 
+    def test_messages_of_an_item(self):
+        s = self.open()
+        records = [rec("m%d" % n, ts=100.0 + n, mine=n == 4) for n in range(7)]
+        other = rec("x1", "t2", ts=900.0)
+        for r in records + [other]:
+            s.put(r)
+        item = s.add_item("waiting_on_you", "Anna asks", "t1", records)
+        second = s.add_item("waiting_on_you", "Anna asks more", "t2", [other])
+        s.db.execute("UPDATE records SET text = '' WHERE key = 'm6'")       # as after a purge
+        said = s.messages(item)
+        self.assertEqual([m["text"] for m in said], ["can you check m%d" % n for n in (1, 2, 3, 4, 5)])
+        self.assertEqual(said[3], {"author": "Anna", "mine": True, "at": 104.0, "text": "can you check m4",
+                                   "link": "https://chat.example/m4"})
+        self.assertEqual([m["text"] for m in s.messages(second)], ["can you check x1"])
+        self.assertEqual(s.messages(999), [])
+        self.assertEqual([s.has_item(i) for i in (item, second, 999)], [True, True, False])
+
 
 def ticket(key="SHOP-142", ts=100.0, title="Fix the basket", **data):
     return rec(key, key, ts, source="jira", kind="ticket", text=title,
@@ -473,6 +490,16 @@ class RulesTest(CustomerTest):
 
     def state(self, item_id):
         return tuple(self.s.db.execute("SELECT state, closed_by FROM items WHERE id = ?", (item_id,)).fetchone())
+
+    def test_old_goes_by_the_newest_of_message_snooze_and_reopening(self):
+        now = 100 * DAY
+        item = {"ts": now - 80 * DAY, "until": None, "reopened_at": None, "opened_at": now - 90 * DAY}
+        for more, old in (({}, True), ({"until": now - DAY}, False), ({"until": now + DAY}, True),
+                          ({"reopened_at": now - 60}, False), ({"ts": now - 14 * DAY}, False),
+                          ({"ts": now - 14 * DAY - 1}, True), ({"ts": None}, True),
+                          ({"ts": None, "opened_at": now - DAY}, False)):
+            self.assertEqual(rules.is_old({**item, **more}, now), old, more)
+        self.assertEqual(rules.since({**item, "until": now - DAY}, now), now - DAY)
 
     def test_my_reply_takes_the_item_out_of_waiting_on_you(self):
         asked, snoozed = self.add(rec()), self.add(rec("m2", "t2"))
@@ -3026,6 +3053,16 @@ class RunTest(CustomerTest):
     def live(self):
         return [i for i in self.store().items(math.inf) if i["state"] != "closed"]
 
+    def test_run_counts_old_items_apart(self):
+        s = self.store()
+        records = [rec("m1", "t1", self.now - 15 * DAY), rec("m2", "t2", self.now - 60)]
+        for r in records:
+            s.put(r)
+            s.add_item("waiting_on_you", "Anna asks", r["thread"], [r])
+        s.mark_judged(records)
+        result = self.run_once()
+        self.assertEqual((result["error"], result["waiting"], result["waiting_old"]), ("", 1, 1))
+
     def test_collected_records_reach_the_list(self):
         self.found["jira"] = [ticket(ts=self.now), rec("SHOP-142/comment/1", "SHOP-142", self.now, source="jira")]
         self.found["gitlab"] = [mr(), rec("shop!7/note/1", "shop!7", source="gitlab", kind="reply", mine=True)]
@@ -3220,7 +3257,7 @@ class RunTest(CustomerTest):
             result = self.run_once(later)
             self.assertEqual((result["error"], result["failed"], result["no_source"], result["left"]),
                              ("", ["gitlab"], False, 0))
-        self.assertEqual(result["waiting"], 1)      # the judge went on
+        self.assertEqual((result["waiting"], result["waiting_old"]), (0, 1))      # the judge went on; its message is old
         sources = self.store().sources()
         self.assertEqual(sources["gitlab"], {"ok_at": None, "position": "", "failed_since": self.now,
                                              "error": "gitlab could not be saved (TypeError)"})

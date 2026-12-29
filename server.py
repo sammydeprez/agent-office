@@ -39,7 +39,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from pm import config as pm_config, run as pm_run
+from pm import config as pm_config, rules as pm_rules, run as pm_run
 from pm.store import Store
 
 HERE = Path(__file__).resolve().parent
@@ -775,7 +775,7 @@ def clock_minutes(text):
     return int(m.group(1)) * 60 + int(m.group(2)) if m and int(m.group(1)) < 24 and int(m.group(2)) < 60 else None
 
 
-PM_PUSH = "Follow-ups: "        # how a push about the follow-ups starts; only those open that tab
+PM_PUSH = "Follow-ups: "        # how a push about the follow-ups starts
 PM_NO_CHECK = PM_PUSH + "the morning check did not work"
 
 
@@ -793,13 +793,13 @@ class Notifier:
         url = CONFIG["notify"].get("ntfy_url") or ""
         return {"enabled": bool(url), "topic": url}
 
-    def send(self, title, body, tab="needs", force=False):
+    def send(self, title, body, force=False):
         url = CONFIG["notify"].get("ntfy_url")
         if not url:
             return False, "Notifications are off."
         headers = {"Title": title, "Tags": "bell"}
         if CONFIG["notify"].get("link"):
-            headers["Click"] = CONFIG["notify"]["link"].rstrip("/") + "/#" + tab
+            headers["Click"] = CONFIG["notify"]["link"].rstrip("/") + "/#inbox"
         try:
             req = urllib.request.Request(url, data=body.encode(), headers=headers, method="POST")
             urllib.request.urlopen(req, timeout=8).read()
@@ -807,8 +807,8 @@ class Notifier:
         except (OSError, ValueError) as e:
             return False, f"ntfy did not accept it: {e}"
 
-    def deliver(self, body, tab="needs"):
-        threading.Thread(target=self.send, args=("Agent office", body, tab), daemon=True).start()
+    def deliver(self, body):
+        threading.Thread(target=self.send, args=("Agent office", body), daemon=True).start()
 
     def prompt_payload(self, item):
         """A push for one stopped prompt, with buttons that press a key in that terminal.
@@ -823,7 +823,7 @@ class Notifier:
             "headers": {"Content-Type": "application/json"},
             "body": json.dumps({"id": item["id"], "secret": item["pushSecret"], "keys": keys})}
         return {"topic": topic, "title": f"{item['name']} stopped on a prompt", "message": "\n".join(lines)[-700:] or "(empty screen)",
-                "click": link + "/#needs", "tags": ["bell"],
+                "click": link + "/#inbox", "tags": ["bell"],
                 # a push takes three buttons at most: the prompt's own choices, else 1 and Esc
                 "actions": ([button(f"{o['key']}. {o['label']}"[:38], [o["key"]]) for o in options[:3]] if 2 <= len(options) <= 3
                             else [button("Press 1", ["1"]), button("Press Esc", ["esc"])])}
@@ -869,8 +869,7 @@ class Notifier:
             counts = {}
             for text in items:
                 counts[text] = counts.get(text, 0) + 1
-            self.deliver(" ".join(t if n == 1 else f"{t} (x{n})" for t, n in counts.items()),
-                         "followups" if all(t.startswith(PM_PUSH) for t in counts) else "needs")
+            self.deliver(" ".join(t if n == 1 else f"{t} (x{n})" for t, n in counts.items()))
         at = clock_minutes(CONFIG["notify"].get("digest_at"))
         t = time.localtime(now)
         day, minute = time.strftime("%Y-%m-%d", t), t.tm_hour * 60 + t.tm_min
@@ -1027,6 +1026,20 @@ def wants_answer(item):
     return item["kind"] == "blocked" or not (item.get("screen") or "").strip() or asks(item["screen"])
 
 
+PROMPT_MARKS = " ●⏺❯>│•*-"
+
+
+def question_title(item) -> str:
+    """One line for a question in a list: the last line of its screen that asks something, without
+    prompt marks. It is terminal text, so it is never put in a push."""
+    for line in reversed((item.get("screen") or "").splitlines()):
+        line = line.rstrip(" \t│")          # also the right side of a box around a prompt
+        if line.endswith("?"):
+            title = line.strip().lstrip(PROMPT_MARKS)
+            return title if len(title) <= 140 else title[:139] + "…"
+    return "Stopped on a prompt" if item["kind"] == "blocked" else "Waits for your reply"
+
+
 def tidy_reply(lines, tool=None):
     """For a session that finished its turn, keep what the agent said and drop the terminal's
     own furniture below it: the input box between two rules, the status lines under it and
@@ -1066,6 +1079,7 @@ class Questions:
 
     def __init__(self, path=QLOG):
         self.path, self.items, self.prev, self.screen_at = path, [], {}, {}
+        self.type_in = None            # what answer() types with instead of Herdr: only the demo sets it
         self.started, self.hooked = False, set()
         try:
             self.items = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
@@ -1143,7 +1157,7 @@ class Questions:
         if keys:
             if item["kind"] != "blocked" or not all(k in ALLOWED_KEYS for k in keys) or len(keys) > 6:
                 return False, "Those keys are not allowed here."
-            code, _, err = hc("keys", item["address"], *keys)
+            code, _, err = (self.type_in or hc)("keys", item["address"], *keys)
             shown = "keys: " + " ".join(keys)
         else:
             text = (text or "").strip()
@@ -1151,7 +1165,7 @@ class Questions:
                 return False, "The answer is empty or too long."
             if item["kind"] == "blocked":
                 return False, "A blocked terminal takes keys, not text."
-            code, _, err = hc("send", item["address"], text)
+            code, _, err = (self.type_in or hc)("send", item["address"], text)
             shown = text
         if code != 0:
             return False, f"Herdr refused it: {err or 'exit ' + str(code)}"
@@ -1173,7 +1187,7 @@ class Questions:
         opened = [i for i in self.items if i["status"] == "open"]
         done = [i for i in self.items if i["status"] != "open"][-40:]
         public = lambda i, drop: {k: v for k, v in i.items() if k not in drop}
-        return {"open": [{**public(i, ("pushSecret",)), "ask": wants_answer(i),
+        return {"open": [{**public(i, ("pushSecret",)), "ask": wants_answer(i), "title": question_title(i),
                           "options": prompt_options(i["screen"]) if i["kind"] == "blocked" and not i.get("viewOnly") else []}
                          for i in opened],
                 "history": [public(i, ("pushSecret", "screen")) for i in reversed(done)]}
@@ -1326,12 +1340,21 @@ def pm_planned(cfg, now):
     return next(at for at in days if at <= now and time.localtime(at).tm_wday < 5)
 
 
-def pm_item(item, level):
-    """An item as the page gets it. A link comes from a source, so only a plain https one is passed on."""
-    link = item["link"] or ""
+def https_only(link):
+    """A link comes from a source, so only a plain https one is passed on."""
+    return link if (link or "").startswith("https://") else None
+
+
+def pm_item(item, level, now):
+    """An item as the page gets it."""
     return {"id": item["id"], "part": item["part"], "summary": item["summary"], "draft": "" if level == "read" else item["draft"],
-            "link": link if link.startswith("https://") else None, "source": item["source"], "author": item["author"],
-            "at": item["ts"], "until": item["until"], "group": item["group"], "madeBy": item["made_by"]}
+            "link": https_only(item["link"]), "source": item["source"], "author": item["author"],
+            "at": item["ts"], "until": item["until"], "group": item["group"], "madeBy": item["made_by"],
+            "since": pm_rules.since(item, now), "old": pm_rules.is_old(item, now)}
+
+
+class UnknownItem(Exception):
+    pass
 
 
 def pm_channels(cfg, store):
@@ -1563,9 +1586,20 @@ class State:
                              "incomplete": n in incomplete}
                             for n, s in ((n, sources.get(n, {})) for n in names)],
                 "channels": channels,
-                "parts": {part: [pm_item(i, cfg["level"]) for i in listed if i["part"] == part]
+                "parts": {part: [pm_item(i, cfg["level"], now) for i in listed if i["part"] == part]
                           for part in ("waiting_on_you", "to_do", "waiting_on_them", "news")},
-                "closedForYou": [pm_item(i, cfg["level"]) for i in items if i["state"] == "closed"]}
+                "closedForYou": [pm_item(i, cfg["level"], now) for i in items if i["state"] == "closed"]}
+
+    def pm_messages(self, customer, item):
+        """The messages one item is about, for the page only: never part of the state. Raises ConfigError
+        or UnknownItem."""
+        cfg = pm_config.load(customer, self.pm_base)
+        with contextlib.closing(Store(cfg)) as store:
+            if item is None or not store.has_item(item):
+                raise UnknownItem
+            said = store.messages(item)
+        cut = lambda text: text if len(text) <= 4000 else text[:4000] + "…"
+        return {"messages": [{**m, "text": cut(m["text"]), "link": https_only(m["link"])} for m in said]}
 
     def pm_act(self, customer, item, action, until):
         """A click on an item: done, not_mine, snooze (until a time in seconds) or reopen."""
@@ -1696,7 +1730,8 @@ class State:
             error = result["error"] or ("no source could be reached" if result["no_source"] else "")
             if not error and push:
                 failed, incomplete = len(result["failed"]), len(result["incomplete"])
-                text = f"{PM_PUSH}{result['waiting']} waiting on you, {result['news']} new"
+                older = f" ({result['waiting_old']} older)" if result["waiting_old"] else ""
+                text = f"{PM_PUSH}{result['waiting']} waiting on you{older}, {result['news']} new"
                 if failed:
                     text += f", {failed} source{'s' if failed > 1 else ''} failed"
                 if incomplete:
@@ -1915,7 +1950,19 @@ class Tailnet:
                     and self.login and headers.get("Tailscale-User-Login") == self.login)
 
 
+PAGE_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".woff2": "font/woff2"}
+
+
+def page_files():
+    """{address: (file, content type)} of the page's parts. Only what is in these folders when the office
+    starts is served, so no address can reach another file."""
+    return {f"/{folder}/{f.name}": (f, PAGE_TYPES[f.suffix]) for folder in ("ui", "vendor/fonts")
+            for f in (HERE / folder).glob("*") if f.suffix in PAGE_TYPES and f.is_file()}
+
+
 def make_handler(state: State, tailnet: Tailnet):
+    files = page_files()
+
     class Handler(BaseHTTPRequestHandler):
         def allowed(self):
             port = self.server.server_address[1]
@@ -1939,6 +1986,8 @@ def make_handler(state: State, tailnet: Tailnet):
                 code, out = 200, answer()
             except pm_config.ConfigError:
                 code, out = 404, {"ok": False, "error": "That customer is not known, or its customer.json cannot be used."}
+            except UnknownItem:
+                code, out = 404, {"ok": False, "error": "That item is not known."}
             except Exception as e:
                 code, out = 500, {"ok": False, "error": f"That did not work ({type(e).__name__}). Try again."}
             self._send(code, json.dumps(out).encode(), "application/json")
@@ -1993,6 +2042,13 @@ def make_handler(state: State, tailnet: Tailnet):
                     return self._send(403, b'{"ok":false,"error":"forbidden"}', "application/json")
                 customer = (urllib.parse.parse_qs(self.path.partition("?")[2]).get("customer") or [""])[0]
                 self.followups(customer, lambda: state.pm_followups(customer))
+            elif path == "/api/followups/item":
+                if not secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token):
+                    return self._send(403, b'{"ok":false,"error":"forbidden"}', "application/json")
+                q = urllib.parse.parse_qs(self.path.partition("?")[2])
+                customer, item = (q.get("customer") or [""])[0], (q.get("item") or [""])[0]
+                item = int(item) if re.fullmatch(r"[0-9]{1,18}", item) else None       # 18: still fits in SQLite
+                self.followups(customer, lambda: state.pm_messages(customer, item))
             elif path in ("/", "/index.html"):
                 page = (HERE / "index.html").read_text().replace("__OFFICE_TOKEN__", state.token)
                 self._send(200, page.encode(), "text/html; charset=utf-8")
@@ -2006,6 +2062,8 @@ def make_handler(state: State, tailnet: Tailnet):
                 self._send(200, (HERE / path.lstrip("/")).read_bytes(), "image/png")
             elif path in ("/office3d.js", "/followups.js", "/vendor/three.module.min.js"):
                 self._send(200, (HERE / path.lstrip("/")).read_bytes(), "text/javascript; charset=utf-8")
+            elif path in files:
+                self._send(200, files[path][0].read_bytes(), files[path][1])
             else:
                 self._send(404, b"not found", "text/plain")
 
@@ -2346,6 +2404,19 @@ DEMO_FOLLOWUPS = [
     ("news", "", "rule", "jira", "SHOP-151", "Dana", 4, "SHOP-151 is new: Discount codes with an end date", ""),
     ("news", "", "rule", "boards", "API-77", "", 2, "API-77: Done in Jira, in progress on the board", ""),
     ("closed", "", "rule", "jira", "SHOP-131", "Ben", 9, "SHOP-131: Basket forgets the colour", ""),
+    ("waiting_on_you", "", "pm", "slack", "m4", "Dana", 24 * 20, "Dana asks who writes the returns page", ""),
+]
+
+# Items about more than one short message: (summary, draft, thread, [(author, mine, hours ago, text)])
+DEMO_THREADS = [
+    ("Chris asks whether the delivery day can also show in the order email",
+     "Hi Chris, yes. I add it to the email after the basket is done.", "m5",
+     [("Chris", False, 30, "Can the delivery day also show in the order email?"),
+      ("You", True, 29, "Do you mean the first email, or the one when it ships?"),
+      ("Chris", False, 6, "The first one. Customers ask us about it on the phone.")]),
+    ("Anna sent her notes on the checkout test", "", "m6",
+     [("Anna", False, 8, "My notes on the test of the new checkout:\n\n" + "".join(
+         "%d. The address step works, but the button moves when the error text appears.\n" % n for n in range(1, 66)))]),
 ]
 
 
@@ -2381,6 +2452,13 @@ def demo_customers(state):
                 item = store.add_item("to_do" if part == "closed" else part, summary, key, [record], draft=draft, by=by, group=group)
                 if part == "closed":
                     store.update_item(item, "rule", state="closed")
+            for summary, draft, thread, said in DEMO_THREADS:
+                records = [{"source": "slack", "key": f"{thread}/{n}", "thread": thread, "kind": "message", "author": author,
+                            "mine": mine, "ts": now - ago * 3600, "link": f"https://slack.example/{thread}/{n}", "text": text,
+                            "data": {}} for n, (author, mine, ago, text) in enumerate(said)]
+                for record in records:
+                    store.put(record)
+                store.add_item("waiting_on_you", summary, thread, records, draft=draft)
 
     def run(customer):
         time.sleep(6)
@@ -2442,7 +2520,14 @@ def demo_state():
         if "demo-api" not in state.hooks.sessions:
             events += [("demo-api", "UserPromptSubmit", api, {}),
                        ("demo-api", "Notification", api, {"notification_type": "permission_prompt",
-                        "message": "Claude needs your permission to use Bash: kubectl rollout restart deploy/api"})]
+                        "message": "Bash command\n  kubectl rollout restart deploy/api\n\nDo you want to proceed?\n"
+                                   "❯ 1. Yes\n  2. Yes, and don't ask again for kubectl\n  3. No, and say what to do instead"})]
+        # two sessions that finished their turn: one asks something, one only tells
+        for sid, repo, said in (("demo-portal", "globex/portal", "● Dark mode is ready and the tests pass.\n\nShall I put the dark mode live?"),
+                                ("demo-docs", "acme/docs", "● The setup guide now has the new screenshots.")):
+            if sid not in state.hooks.sessions:
+                events += [(sid, "UserPromptSubmit", str(root / repo), {}),
+                           (sid, "Stop", str(root / repo), {"last_assistant_message": said})]
         events.append(("demo-api", "SubagentStart", api, {"agent_id": "verifier", "agent_type": "verifier"}))
         for sid, name, cwd, more in events:
             state.hook({"session_id": sid, "hook_event_name": name, "cwd": cwd, **more})
@@ -2452,6 +2537,13 @@ def demo_state():
         usage["asOf"] = time.time()
         state.usage_file.write_text(json.dumps(usage))
     refresh()
+    # A session known from its hooks alone is view-only. The demo lets those that ask something be answered,
+    # to show the choices and the reply box; what you answer goes nowhere.
+    state.get()
+    state.questions.type_in = lambda *args: (0, "", "")
+    for q in state.questions.items:
+        q["viewOnly"] = not wants_answer(q)
+    state.cache = None
     return state, refresh
 
 

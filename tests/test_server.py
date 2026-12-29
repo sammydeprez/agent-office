@@ -239,13 +239,44 @@ class QuestionsTest(unittest.TestCase):
         self.assertEqual(again.listing()["open"][0]["screen"], "shall I push?")
 
 
+class TitleTest(unittest.TestCase):
+    def title(self, screen, kind="reply"):
+        return server.question_title({"screen": screen, "kind": kind})
+
+    def test_question_title(self):
+        self.assertEqual(self.title("● Done.\n\n❯ Shall I merge it?\n"), "Shall I merge it?")
+        self.assertEqual(self.title("│ Do you want to proceed?   │\n❯ 1. Yes\n  2. No", "blocked"), "Do you want to proceed?")
+        self.assertEqual(self.title("kubectl rollout restart", "blocked"), "Stopped on a prompt")
+        self.assertEqual(self.title("● Done."), "Waits for your reply")
+        self.assertEqual(self.title(""), "Waits for your reply")
+        self.assertEqual(self.title(None, "blocked"), "Stopped on a prompt")
+        self.assertEqual(self.title("x" * 200 + "?"), "x" * 139 + "…")
+        self.assertEqual(self.title("x" * 139 + "?"), "x" * 139 + "?")
+        self.assertEqual(self.title("Ship it?\nOr wait a day?\nBoth work."), "Or wait a day?")
+
+    def test_titles_are_never_in_a_push(self):
+        old = dict(server.CONFIG["notify"])
+        self.addCleanup(lambda: server.CONFIG["notify"].update(old))
+        server.CONFIG["notify"].update(ntfy_url="https://ntfy.invalid/x", detail=True, actions=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            q = server.Questions(Path(tmp) / "questions.jsonl")
+            q.started = True
+            notifier = server.Notifier()
+            for kind, status in (("reply", "done"), ("blocked", "blocked")):
+                q.sync([{"address": kind, "agent": "claude-code", "status": status, "turn": 1, "name": "bo",
+                         "msg": "Shall I drop the zebra table?"}], 50.0, notifier.question)
+            self.assertEqual([i["title"] for i in q.listing()["open"]], ["Shall I drop the zebra table?"])
+        self.assertEqual(len(notifier.pending), 2)
+        self.assertNotIn("zebra", " ".join(notifier.pending))
+
+
 class NotifierTest(unittest.TestCase):
     def setUp(self):
         self.old = dict(server.CONFIG["notify"])
         server.CONFIG["notify"].update(ntfy_url="https://ntfy.invalid/x", group_seconds=20, quiet=[], digest_at="", detail=False)
         self.n = server.Notifier()
         self.sent = []
-        self.n.deliver = lambda body, tab="needs": self.sent.append(body)
+        self.n.deliver = self.sent.append
         self.addCleanup(lambda: (server.CONFIG["notify"].clear(), server.CONFIG["notify"].update(self.old)))
 
     def at(self, hhmm):
@@ -812,7 +843,19 @@ class DemoTest(unittest.TestCase):
         d = state.get()
         self.assertFalse(d["mode"]["herdr"])
         self.assertEqual(sum(len(ws["tickets"]) for ws in d["workspaces"]), 4)
-        self.assertEqual([q["kind"] for q in d["questions"]["open"]], ["blocked"])
+        asked = d["questions"]["open"]
+        self.assertEqual([(q["kind"], q["ask"], q["viewOnly"]) for q in asked],
+                         [("blocked", True, False), ("reply", True, False), ("reply", False, True)])
+        self.assertEqual([o["key"] for o in asked[0]["options"]], ["1", "2", "3"])
+        self.assertEqual([q["title"] for q in asked], ["Do you want to proceed?", "Shall I put the dark mode live?",
+                                                       "Waits for your reply"])
+        # an answer in the demo types into no terminal
+        with mock.patch.object(server, "hc", side_effect=AssertionError):
+            self.assertEqual(state.answer(asked[0]["id"], None, ["1"]), (True, ""))
+            self.assertEqual(state.answer(asked[1]["id"], "Yes", None), (True, ""))
+        refresh()
+        state.cache = None
+        self.assertEqual([q["id"] for q in state.get()["questions"]["open"]], [asked[2]["id"]])
         self.assertEqual({w["key"] for w in d["usage"]["windows"]}, {"five", "week"})
         self.assertAlmostEqual(d["cost"]["today"], 15.85)
         states = {a["name"]: a["state"] for a in d["agents"]}
@@ -834,6 +877,11 @@ class DemoTest(unittest.TestCase):
         self.assertEqual([i["madeBy"] for i in acme["closedForYou"]], ["rule"])
         self.assertTrue(any("<img src=x onerror=alert(1)>" in i["summary"] for i in acme["parts"]["waiting_on_you"]))
         self.assertTrue(any(i["draft"] for i in acme["parts"]["waiting_on_you"]))
+        waiting = acme["parts"]["waiting_on_you"]
+        self.assertEqual(sum(i["old"] for i in waiting), 1)
+        said = [state.pm_messages("acme", i["id"])["messages"] for i in waiting]
+        self.assertTrue(any(m["text"].endswith("\u2026") and len(m["text"]) == 4001 for of in said for m in of))
+        self.assertIn([False, True, False], [[m["mine"] for m in of] for of in said])
         self.assertEqual({c["on"] for c in acme["channels"]}, {True, False})
         self.assertEqual((globex["parts"]["waiting_on_you"], globex["left"], [s["error"] for s in globex["sources"]]), ([], 0, ["", ""]))
         # the demo asks no source and makes no call to Claude, also not at 07:30
@@ -896,11 +944,11 @@ class CustomerRunTest(unittest.TestCase):
         self.addCleanup(quiet.__exit__, None, None, None)
         self.state = self.office()
         self.customer("acme")
-        self.started, self.result = [], {"error": "", "no_source": False, "waiting": 2, "news": 1, "left": 0, "failed": [], "incomplete": []}
+        self.started, self.result = [], {"error": "", "no_source": False, "waiting": 2, "waiting_old": 0, "news": 1, "left": 0, "failed": [], "incomplete": []}
 
     def office(self):
         state = server.State(self.tmp, data_dir=self.tmp / "data", state_dir=self.tmp / "state")
-        state.notifier.deliver = lambda body, tab="needs": self.fail("a push went out")
+        state.notifier.deliver = lambda body: self.fail("a push went out")
         state.pm_process = self.process
         return state
 
@@ -994,6 +1042,11 @@ class CustomerRunTest(unittest.TestCase):
             self.assertEqual(self.state.notifier.pending, [])
             self.tick(self.at(1, "07:30"))
             self.assertEqual(self.state.notifier.pending, ["Follow-ups: 2 waiting on you, 1 new"])
+
+    def test_push_names_the_older_ones_apart(self):
+        self.result = {**self.result, "waiting": 3, "waiting_old": 2}
+        self.tick(self.at(0, "07:30"))
+        self.assertEqual(self.state.notifier.pending, ["Follow-ups: 3 waiting on you (2 older), 1 new"])
 
     def test_push_says_what_was_not_judged(self):
         self.result = {**self.result, "waiting": 0, "news": 0, "left": 3}
@@ -1150,17 +1203,17 @@ class CustomerRunTest(unittest.TestCase):
         with mock.patch.object(server.pm_run, "going_on", return_value=True):       # it broke during the check
             self.assertEqual(ticks((4, "07:30")), [])
 
-    def test_push_opens_the_followups_tab(self):
+    def test_push_opens_the_inbox(self):
         server.CONFIG["notify"].update(link="https://office.example/", group_seconds=0, quiet=[], digest_at="", morning_at="")
         notifier, opened = server.Notifier(), []
-        notifier.deliver = lambda body, tab="needs": notifier.send("Agent office", body, tab)
+        notifier.deliver = lambda body: notifier.send("Agent office", body)
         with mock.patch.object(server.urllib.request, "urlopen", side_effect=lambda r, timeout: opened.append(r.get_header("Click")) or io.BytesIO()):
             for texts in (["Follow-ups: 2 waiting on you, 1 new", "Follow-ups: the morning check did not work"],
                           ["Follow-ups: 2 waiting on you, 1 new", "An agent is waiting for you."], ["An agent is waiting for you."]):
                 for text in texts:
                     notifier.queue(text, text)
                 notifier.tick(time.time(), dict)
-        self.assertEqual(opened, ["https://office.example/#" + tab for tab in ("followups", "needs", "needs")])
+        self.assertEqual(opened, ["https://office.example/#inbox"] * 3)
 
     def test_schedule_counts_local_dates(self):
         worked, broken = self.result, {"error": "the run failed (KeyError)"}
@@ -1510,6 +1563,34 @@ class HttpTest(OfficeOverHttp):
             server.CONFIG["roster"] = None
             server.load_config(Path("/nonexistent/config.json"))
 
+    def test_ui_files_are_a_fixed_list(self):
+        base = Path(self.tmp.name) / "page"
+        (base / "ui" / "sub").mkdir(parents=True)
+        (base / "vendor" / "fonts").mkdir(parents=True)
+        served = {"/ui/app.js": "text/javascript; charset=utf-8", "/ui/style.css": "text/css; charset=utf-8",
+                  "/vendor/fonts/a.woff2": "font/woff2"}
+        for name in (*served, "/ui/notes.json", "/ui/sub/deep.js", "/vendor/fonts/OFL.txt"):
+            (base / name[1:]).write_text(name)
+        with mock.patch.object(server, "HERE", base):
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(self.state, server.Tailnet(False)))
+        self.addCleanup(httpd.server_close)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+        (base / "ui" / "later.js").write_text("added after the start")
+
+        def get(path):
+            conn = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+            self.addCleanup(conn.close)
+            conn.request("GET", path)
+            res = conn.getresponse()
+            return res.status, res.getheader("Content-Type"), res.read()
+
+        for name, ctype in served.items():
+            self.assertEqual(get(name), (200, ctype, name.encode()))
+        for name in ("/ui/notes.json", "/ui/sub/deep.js", "/vendor/fonts/OFL.txt", "/vendor/fonts/x", "/ui/later.js",
+                     "/ui/", "/ui/../server.py", "/ui/%2e%2e/config.json"):
+            self.assertEqual(get(name)[0], 404, name)
+
     def test_unknown_file_is_not_served(self):
         self.assertEqual(self.call("GET", "/server.py")[0], 404)
         self.assertEqual(self.call("GET", "/../config.json")[0], 404)
@@ -1611,12 +1692,48 @@ class FollowupsTest(OfficeOverHttp):
         out = self.get()[1]
         self.assertEqual(out["parts"]["waiting_on_you"][0], {
             "id": first, "part": "waiting_on_you", "summary": "Anna asks " + self.MARK, "draft": "Draft " + self.MARK,
-            "link": "https://chat.example/m1", "source": "slack", "author": "Anna", "at": 100.0, "until": None, "group": "", "madeBy": "pm"})
+            "link": "https://chat.example/m1", "source": "slack", "author": "Anna", "at": 100.0, "until": None, "group": "", "madeBy": "pm",
+            "since": 100.0, "old": True})
         self.assertEqual([(i["id"], i["link"]) for i in out["parts"]["waiting_on_you"][1:]], [(second, None)])
         self.assertEqual([(i["id"], i["link"], i["group"], i["madeBy"]) for i in out["parts"]["to_do"]], [(ticket, None, "In progress", "rule")])
         self.assertEqual((out["parts"]["news"], [(i["id"], i["part"]) for i in out["closedForYou"]]), ([], [(closed, "news")]))
         self.customer("acme", level="read")
         self.assertNotIn("Draft", json.dumps(self.get()[1]))
+
+    def messages(self, item, cid="acme", **more):
+        query = urllib.parse.urlencode({"customer": cid, "item": item})
+        status, body = self.call("GET", "/api/followups/item?" + query, **{"token": self.state.token, **more})
+        return status, json.loads(body) if body.startswith(b"{") else body
+
+    def test_item_messages_need_the_token_and_the_right_customer(self):
+        first = self.add()
+        self.customer("globex")
+        self.add(key="g1", cid="globex")
+        other = self.add(key="g2", cid="globex")
+        self.assertNotEqual(first, other)
+        for more in ({"token": None}, {"token": "wrong"}, {"host": "evil.example"}):
+            status, out = self.messages(first, **more)
+            self.assertEqual(status, 403, more)
+            self.assertNotIn(self.MARK, str(out))
+        for item, cid in ((other, "acme"), ("x", "acme"), ("", "acme"), ("-1", "acme"), ("9" * 30, "acme"), (99999, "acme"),
+                          (first, "nobody"), (first, "../acme"), (first, "")):
+            status, out = self.messages(item, cid)
+            self.assertEqual((status, out["ok"]), (404, False), (item, cid))
+            self.assertNotIn(self.MARK, str(out))
+        self.assertEqual(self.messages(first), (200, {"messages": [
+            {"author": "Anna", "mine": False, "at": 100.0, "text": self.MARK, "link": "https://chat.example/m1"}]}))
+        with self.store() as s:
+            long = {"source": "slack", "key": "m2", "thread": "m2", "kind": "message", "author": "Anna", "mine": False,
+                    "ts": 200.0, "link": "javascript:alert(1)", "text": "y" * 5000, "data": {}}
+            s.put(long)
+            item = s.add_item("waiting_on_you", "Anna asks", "m2", [long])
+        said = self.messages(item)[1]["messages"]
+        self.assertEqual([(m["text"], m["link"]) for m in said], [("y" * 4000 + "\u2026", None)])
+        with self.store() as s:
+            s.db.execute("UPDATE records SET text = ''")        # as after a purge
+        self.assertEqual(self.messages(item), (200, {"messages": []}))
+        self.customer("acme", level="act")                     # settings that cannot be used
+        self.assertEqual(self.messages(item)[0], 404)
 
     def test_act_changes_the_item(self):
         item, other = self.add(), self.add(key="m2")
