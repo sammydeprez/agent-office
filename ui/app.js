@@ -3,6 +3,7 @@
 import { h, post, prefs, clock, place, once } from "./dom.js";
 import { createLists } from "../followups.js";
 import { createInbox, standing } from "./inbox.js";
+import { createWork } from "./work.js";
 
 const VIEWS = { inbox: "Inbox", office: "Office", work: "Work", settings: "Settings" };
 // links in old pushes and bookmarks keep working
@@ -10,7 +11,7 @@ const OLD = { needs: "inbox", followups: "inbox", board: "work", today: "work" }
 export const viewOf = name => (VIEWS[name] ? name : OLD[name] || "");
 const STALE = 20 * 1000;        // the server sends the state every 5 seconds
 
-// a view that is not built yet (office, work, settings)
+// a view that is not built yet (office, settings)
 const emptyView = name => () => ({ el: h("section", { class: "page", id: "view-" + name }, h("div", { class: "wrap" }, h("h1", {}, VIEWS[name]))), update() {}, show() {} });
 
 function usage(host) {
@@ -56,6 +57,7 @@ export function createApp(token) {
 
   const ctx = {
     h, post: send, prefs, lists, toast: say, customer, tick,
+    get: path => fetch(path, { headers: { "X-Office-Token": token } }),     // for what is not in the state: a screen, a ticket
     open: (view, target) => { go(view); if (target) views[view].select?.(target); },
     state: () => all,
     visits: () => visits,           // how often another customer was chosen
@@ -65,7 +67,7 @@ export function createApp(token) {
       draw();
     },
   };
-  const views = { inbox: createInbox(ctx), office: emptyView("office")(ctx), work: emptyView("work")(ctx), settings: emptyView("settings")(ctx) };
+  const views = { inbox: createInbox(ctx), office: emptyView("office")(ctx), work: createWork(ctx), settings: emptyView("settings")(ctx) };
   for (const v of Object.values(views)) { v.el.hidden = true; $("main").append(v.el); }
 
   /* ---------- the header ---------- */

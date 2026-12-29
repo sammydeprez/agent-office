@@ -58,6 +58,9 @@ class NodeTest(unittest.TestCase):
     def test_inbox(self):
         self.node("tests/inbox.test.mjs")
 
+    def test_work(self):
+        self.node("tests/work.test.mjs")
+
 
 if __name__ == "__main__":
     unittest.main()
