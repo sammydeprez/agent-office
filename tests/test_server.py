@@ -663,13 +663,13 @@ class TemplatesAndThemesTest(unittest.TestCase):
             saved = json.loads(path.read_text())
             self.assertEqual(saved["start"], {"argv": ["claude", "--agent", "coordinator"], "templates": [{"name": "Tonight", "task": "Plan tonight's run"}]})
 
-    def test_only_well_formed_themes_are_offered(self):
+    def test_only_well_formed_room_colours_are_offered(self):
+        # "base" and "page" are what an older config.json may still hold: the room colours of that entry keep working
         server.CONFIG["themes"] = [
             {"id": "night", "name": "Night shift", "base": "bricks", "room": {"wall": "#101830", "floor": "#000000", "desk": "red"},
-             "page": {"bg": "#05060f", "accent": "#7df", "evil": "url(x)"}},
-            {"id": "office"}, {"id": "Bad Id"}, "nope"]
-        self.assertEqual(server.custom_themes(), [{"id": "night", "name": "Night shift", "base": "bricks",
-                         "room": {"wall": "#101830"}, "page": {"bg": "#05060f"}}])
+             "page": {"bg": "#05060f"}},
+            {"id": "office"}, {"id": "bricks"}, {"id": "Bad Id"}, "nope"]
+        self.assertEqual(server.custom_themes(), [{"id": "night", "name": "Night shift", "room": {"wall": "#101830"}}])
 
 
 class SendErrorTest(unittest.TestCase):

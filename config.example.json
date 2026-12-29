@@ -32,7 +32,6 @@
     {
       "id": "night",
       "name": "Night shift",
-      "base": "office",
       "room": {
         "wall": "#27314f",
         "trim": "#f2b94b",
@@ -40,12 +39,6 @@
         "chair": "#f2b94b",
         "sofa": "#b8433e",
         "rug": "#1b2238"
-      },
-      "page": {
-        "bg": "#070a14",
-        "card": "#101627",
-        "line": "#222c48",
-        "accent": "#f2b94b"
       }
     }
   ],

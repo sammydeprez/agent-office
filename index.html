@@ -15,13 +15,15 @@
   (() => {
     let look = "";
     try { look = localStorage.getItem("office.look"); } catch (e) {}
-    if (look === "light" || look === "dark") document.documentElement.dataset.look = look;
+    if (look === "light" || look === "dark") document.documentElement.dataset.look = look;      // else the device decides, also later
     else look = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
     document.querySelector('meta[name="theme-color"]').content = look === "light" ? "#f7f7f7" : "#17171a";
   })();
 </script>
 <link rel="stylesheet" href="/ui/style.css">
 <link rel="stylesheet" href="/ui/work.css">
+<link rel="stylesheet" href="/ui/office.css">
+<link rel="stylesheet" href="/ui/settings.css">
 </head>
 <body>
 <header>

@@ -77,7 +77,7 @@ CONFIG = {"root": "~/Work", "port": 4477, "tailscale": False,
                      "night_from": "19:00", "morning_at": ""},
           # what "Start a new session" runs (the task is added as the last argument), and saved tasks for it
           "start": {"argv": ["claude"], "templates": []},
-          "themes": [],                       # your own themes: see the README
+          "themes": [],                       # your own room colours: see the README
           "roster": None}
 
 
@@ -141,22 +141,21 @@ def save_templates(entries, path=None):
 
 
 HEX_RE = re.compile(r"#[0-9a-fA-F]{6}")
-THEME_BASES = ("office", "bricks", "adventure")
 THEME_PARTS = ("wall", "trim", "desk", "deskLegs", "chair", "sofa", "sofaBack", "rug", "shelf")
-THEME_PAGE = ("bg", "card", "line", "ink", "muted", "accent")
+# the rooms there once were: a browser may still have one of these chosen, so no set of your own takes the name
+THEME_GONE = ("office", "bricks", "adventure")
 
 
 def custom_themes():
-    """The "themes" of config.json that are well-formed: colours only, on top of a built-in theme."""
+    """The "themes" of config.json that are well-formed: your own colours for the room. Older
+    entries may also hold "base" and "page", which are no longer used."""
     out = []
     for t in CONFIG.get("themes") or []:
-        if not isinstance(t, dict) or not re.fullmatch(r"[a-z0-9-]{1,24}", str(t.get("id") or "")) or t["id"] in THEME_BASES:
+        if not isinstance(t, dict) or not re.fullmatch(r"[a-z0-9-]{1,24}", str(t.get("id") or "")) or t["id"] in THEME_GONE:
             continue
-        pick = lambda src, keys: {k: v for k, v in (src if isinstance(src, dict) else {}).items()
-                                  if k in keys and isinstance(v, str) and HEX_RE.fullmatch(v)}
+        room = t.get("room") if isinstance(t.get("room"), dict) else {}
         out.append({"id": t["id"], "name": str(t.get("name") or t["id"])[:30],
-                    "base": t.get("base") if t.get("base") in THEME_BASES else "office",
-                    "room": pick(t.get("room"), THEME_PARTS), "page": pick(t.get("page"), THEME_PAGE)})
+                    "room": {k: v for k, v in room.items() if k in THEME_PARTS and isinstance(v, str) and HEX_RE.fullmatch(v)}})
     return out[:12]
 
 

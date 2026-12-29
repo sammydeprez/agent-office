@@ -56,22 +56,13 @@ but cannot type into a terminal.
 - **Today**: a timeline of the day. Briefs and reports as the agents write them, each
   question with how long it waited for your answer, the totals, what the last night
   delivered, the last 7 days, and the spend per project and per ticket.
-- **Settings**: the theme and the view the page opens on, kept in your browser; the team;
+- **Settings**: light or dark and the view the page opens on, kept in your browser; the team;
   and the last 300 hook events as the tools sent them (tool, event, session, folder, never a
   prompt or a reply), for when a session does not show up.
-
-Agents on a break who stand close to each other chat in made-up words. It means nothing,
-and Settings has a switch for it.
 
 ![The needs-you view: an open question, failed reports, spend and tickets](docs/needs.png)
 
 ![The Today view: totals, waiting times and a timeline of reports](docs/today.png)
-
-The room comes in three themes: the office, toy bricks and an adventure village.
-
-| Toy bricks | Adventure village |
-|---|---|
-| ![The office built from toy bricks](docs/theme-bricks.png) | ![The office as a village hall on the grass](docs/theme-adventure.png) |
 
 The page updates by itself: the server pushes the new state right after every agent event.
 
@@ -195,20 +186,16 @@ A subagent whose type is not on the roster visits as a guest.
 `start.templates` holds the saved tasks for **Start a new session**, as
 `[{ "name", "task" }]`. The page writes them for you with **Save as template**.
 
-`themes` adds looks of your own to the Settings page, without touching the code. A theme is
-colours on top of a built-in one:
+`themes` gives the room colours of your own, to pick on the Settings page:
 
 ```json
-{ "id": "night", "name": "Night shift", "base": "office",
-  "room": { "wall": "#27314f", "trim": "#f2b94b", "desk": "#3b4a78", "chair": "#f2b94b" },
-  "page": { "bg": "#070a14", "card": "#101627", "line": "#222c48", "accent": "#f2b94b" } }
+{ "id": "night", "name": "Night shift",
+  "room": { "wall": "#27314f", "trim": "#f2b94b", "desk": "#3b4a78", "chair": "#f2b94b" } }
 ```
 
-- `id`: lower-case letters, digits and dashes. `base`: `office`, `bricks` or `adventure`,
-  which gives the floor, the props and the characters.
+- `id`: lower-case letters, digits and dashes.
 - `room` colours: `wall`, `trim`, `desk`, `deskLegs`, `chair`, `sofa`, `sofaBack`, `rug`,
-  `shelf`. `page` colours: `bg`, `card`, `line`, `ink`, `muted`, `accent`.
-- Every colour is `#rrggbb`; anything else is ignored. Restart the office after a change.
+  `shelf`. Every colour is `#rrggbb`; anything else is ignored. Restart the office after a change.
 
 ## Customers and follow-ups
 
