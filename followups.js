@@ -11,7 +11,7 @@ export const GROUPS = [["in_progress", "In progress", true], ["sprint", "Current
 const MISSING = { boards: "Board lines", jira: "Tickets", gitlab: "Merge requests", github: "Pull requests", slack: "Messages" };
 export const ONLY_HERE = "Only takes it off this list: nothing changes in Jira.";
 const UNDO_FOR = 3600 * 1000;        // how long a line with Undo stays
-const OTHERS_AFTER = 60 * 1000;      // how old the list of a customer that is not chosen gets before it is read again
+const OTHERS_AFTER = 60 * 1000;      // how old the list gets of a customer that is not on the page, because another one is chosen
 const OTHERS_AT_ONCE = 3;            // a browser has six connections: a slow customer may not hold up the rest, or a click
 
 const midnight = (t, days = 0) => new Date(t.getFullYear(), t.getMonth(), t.getDate() + days);
@@ -65,6 +65,7 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
   function known(id) {
     if (!lists.has(id)) lists.set(id, { id, data: null, failed: "",       // the last list, and why there is no newer one
       readAt: 0, reading: false, again: false, saving: 0, changes: 0, starting: false,
+      due: false, timer: 0,            // under "All customers": to be read as soon as there is room
       gone: new Map() });              // what you just clicked away
     return lists.get(id);
   }
@@ -91,21 +92,26 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
   }
   const complete = l => !unchecked(l).length;
   const waiting = l => listOf(l, "waiting_on_you").filter(i => !i.old).length;
+  const olderThan = l => listOf(l, "waiting_on_you").filter(i => i.old).length;
   const amount = (n, sure, reading) => (sure ? String(n) : n ? n + "+" : reading ? "…" : "?");
+  // n: what waits and is new; older: what waits longer than two weeks, not in n
   function count(id) {
-    const mine = own(id), n = mine.reduce((sum, l) => sum + waiting(l), 0);
+    if (id && !customer(id)) return { n: 0, older: 0, sure: false, reading: false,     // never "nothing": its list cannot be read
+      words: (all.brokenCustomers || []).some(b => b.id === id) ? "this customer's settings cannot be used" : "not everything was checked" };
+    const mine = own(id), n = mine.reduce((sum, l) => sum + waiting(l), 0), older = mine.reduce((sum, l) => sum + olderThan(l), 0);
     const reading = mine.some(l => !l.data && !l.failed) && mine.every(l => l.data || !l.failed);
     const sure = mine.every(complete) && (!!id || !(all.brokenCustomers || []).length);
-    const words = [n && `${n} waiting on you`, !n && sure && "nothing waiting on you",
+    const words = [n && `${n} waiting on you`, !n && sure && (older ? `nothing new waiting on you, ${older} older` : "nothing waiting on you"),
+                   !n && !sure && older && `${older} older waiting on you`,
                    !sure && (reading ? "still reading the follow-ups" : "not everything was checked")].filter(Boolean).join(", ");
-    return { n, sure, reading, words };
+    return { n, older, sure, reading, words };
   }
 
   /* ---------- reading the list ---------- */
   async function load(l) {
     if (lists.get(l.id) !== l) return;                  // that customer is gone
     if (l.reading) { l.again = true; return; }
-    l.reading = true; l.again = false; if (l === shown) clearTimeout(timer);
+    l.reading = true; l.again = false; l.due = false; clearTimeout(l.timer); if (l === shown) clearTimeout(timer);
     const seen = l.changes;
     let got = null, why = "";
     try {
@@ -120,20 +126,24 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
     l.failed = why;
     if (got) {
       l.data = got;
+      for (const k of [...said.keys()]) if (k.startsWith(l.id + " ")) said.delete(k);        // a message may have been edited
       for (const i of PARTS.flatMap(([key]) => listOf(l, key))) l.gone.delete(i.id);       // it is back, for example with a new message
     }
     onChange();
     if (l === shown && l.again) load(l);
     else if (l === shown && l.data && l.data.running) timer = setTimeout(() => { if (!globalThis.document?.hidden && l === shown) load(l); }, 5000);
+    else if (!shown && l.data && l.data.running) l.timer = setTimeout(() => {
+      if (!globalThis.document?.hidden && !shown && lists.get(l.id) === l) { l.due = true; others(); } }, 5000);
     others();
   }
-  // the customers that are not chosen: only their numbers show, so a list of a minute old will do
+  /* The customers that are not chosen. Under "All customers" their items are all on the page and can be clicked, so they are read
+     as often as a chosen one; next to a chosen one only their numbers show, and a list of a minute old will do. */
   function others() {
-    const rest = all.customers.map(c => known(c.id)).filter(l => l !== shown);
+    const rest = all.customers.map(c => known(c.id)).filter(l => l !== shown).sort((a, b) => a.readAt - b.readAt);
     let room = OTHERS_AT_ONCE - rest.filter(l => l.reading).length;
     for (const l of rest) {
       const after = l.failed || (l.data && l.data.running) ? 5000 : OTHERS_AFTER;
-      if (room > 0 && !l.reading && !l.saving && now() - l.readAt >= after) { room--; load(l); }
+      if (room > 0 && !l.reading && !l.saving && (l.due || now() - l.readAt >= after)) { room--; load(l); }
     }
   }
 
@@ -253,6 +263,7 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
         shown = id ? known(id) : null; visits++;
         clearTimeout(timer);
       }
+      for (const c of all.customers) known(c.id).due = !shown;
       if (shown) load(shown);             // the state arrives right after every change, and every few seconds
       others();
     },
@@ -271,7 +282,7 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
       return [...l.gone.values()].map(g => ({ item: tagged(l, g.it), what: g.what, at: g.at / 1000 }));
     }),
     count,
-    unchecked: id => (find(id) ? unchecked(find(id)) : []),
+    unchecked: id => (find(id) ? unchecked(find(id)) : id ? ["its settings cannot be used"] : []),
     problems: id => (find(id) ? wrongWith(find(id)) : []),
     act,
     undo: item => act(item, "reopen"),
@@ -285,10 +296,10 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
     desk(id) {
       const l = find(id);
       if (!l) return null;
-      const data = l.data, n = waiting(l), sure = complete(l);
+      const data = l.data, n = waiting(l), older = olderThan(l), sure = complete(l);
       return { id: "pm:" + id, name: nameFor(id) + " PM", state: data && data.running ? "working" : "present",
         says: !data ? (l.failed ? "List not read" : "Reading the list") : n ? `${amount(n, sure)} wait${n === 1 && sure ? "s" : ""} on you`
-          : sure ? "Nothing waits on you" : data.checkedAt == null ? "Not checked yet" : "Not everything checked" };
+          : sure ? (older ? `Nothing new waits on you, ${older} older` : "Nothing waits on you") : data.checkedAt == null ? "Not checked yet" : "Not everything checked" };
     },
   };
 }

@@ -180,6 +180,29 @@ test("other_customers_are_read_three_at_a_time", async () => {
   assert.deepEqual(page.server.reads.map(r => r.id), ["a", "b", "c", "d"]);
 });
 
+test("under_all_customers_every_list_is_as_fresh_as_a_chosen_one", async () => {
+  const page = await open({ acme: listing([item(1)]), globex: listing([item(9)]) }, "");
+  page.server.lists.globex.parts.waiting_on_you = [item(9, { summary: "Production is down" })];
+  await page.update();                       // the next state, seconds later
+  assert.deepEqual(page.waiting(), ["Item 1", "Production is down"]);
+  await page.choose("acme");                 // with one chosen, the others stay a minute
+  page.server.lists.globex.parts.waiting_on_you = [item(9, { summary: "Fixed" })];
+  await page.update();
+  assert.deepEqual(page.waiting("globex"), ["Production is down"]);
+  page.later(61_000);
+  await page.update();
+  assert.deepEqual(page.waiting("globex"), ["Fixed"]);
+});
+
+test("a_customer_whose_settings_broke_is_never_surely_empty", async () => {
+  const page = await open({ acme: listing([item(1)]) });
+  page.state.customers = [];
+  page.state.brokenCustomers = [{ id: "acme", error: "customer.json: no name" }];
+  await page.update();
+  assert.deepEqual(page.followups.count("acme"), { n: 0, older: 0, sure: false, reading: false, words: "this customer's settings cannot be used" });
+  assert.deepEqual(page.followups.unchecked("acme"), ["its settings cannot be used"]);
+});
+
 test("what_was_not_checked_is_said_and_the_desk_agrees", async () => {
   const source = (name, error, more) => ({ name, error, okAt: error ? null : 2000, failedSince: null, incomplete: false, ...more });
   const page = await open({ acme: listing([item(1)], { sources: [source("jira", "Jira answered (401)"), source("slack", "")], left: 2,
@@ -203,24 +226,24 @@ test("a_channel_switch_that_fails_goes_back", async () => {
 
 test("one_unreadable_customer_leaves_the_others_and_the_count_unsure", async () => {
   const page = await open({ acme: listing([item(1)]), globex: listing([item(9)]) }, "");
-  assert.deepEqual(page.followups.count(""), { n: 2, sure: true, reading: false, words: "2 waiting on you" });
+  assert.deepEqual(page.followups.count(""), { n: 2, older: 0, sure: true, reading: false, words: "2 waiting on you" });
   delete page.server.lists.globex;
   page.later(61_000);
   await page.update();
   page.state.customers.push({ id: "globex2", name: "Globex 2" });      // and one whose list was never read
   await page.update();
   assert.deepEqual(page.followups.items("waiting_on_you", "").map(i => [i.customerName, i.summary]), [["Acme", "Item 1"], ["Globex", "Item 9"]]);
-  assert.deepEqual(page.followups.count(""), { n: 2, sure: false, reading: false, words: "2 waiting on you, not everything was checked" });
-  assert.deepEqual(page.followups.count("acme"), { n: 1, sure: true, reading: false, words: "1 waiting on you" });
+  assert.deepEqual(page.followups.count(""), { n: 2, older: 0, sure: false, reading: false, words: "2 waiting on you, not everything was checked" });
+  assert.deepEqual(page.followups.count("acme"), { n: 1, older: 0, sure: true, reading: false, words: "1 waiting on you" });
   assert.deepEqual(page.followups.unchecked("globex2"), ["the list could not be read"]);
 });
 
 test("old_items_are_not_counted", async () => {
   const page = await open({ acme: listing([item(1), item(2, { old: true })]), globex: listing([item(3, { old: true })]) }, "");
   assert.deepEqual(page.followups.items("waiting_on_you", "").map(i => i.id), [1, 2, 3]);
-  assert.deepEqual(page.followups.count(""), { n: 1, sure: true, reading: false, words: "1 waiting on you" });
-  assert.deepEqual(page.followups.count("globex"), { n: 0, sure: true, reading: false, words: "nothing waiting on you" });
-  assert.equal(page.followups.desk("globex").says, "Nothing waits on you");
+  assert.deepEqual(page.followups.count(""), { n: 1, older: 2, sure: true, reading: false, words: "1 waiting on you" });
+  assert.deepEqual(page.followups.count("globex"), { n: 0, older: 1, sure: true, reading: false, words: "nothing new waiting on you, 1 older" });
+  assert.equal(page.followups.desk("globex").says, "Nothing new waits on you, 1 older");
 });
 
 test("messages_are_read_once_until_the_item_changes", async () => {
@@ -234,4 +257,7 @@ test("messages_are_read_once_until_the_item_changes", async () => {
   assert.equal(reads(), 2);
   await page.followups.messages({ ...it, at: it.at + 1 });
   assert.equal(reads(), 3);
+  page.server.said["1"] = { messages: [{ author: "Ann", text: "Hello, edited" }] };
+  await page.update();                       // the list is read again: a message may have been edited
+  assert.deepEqual(await page.followups.messages({ ...it, at: it.at + 1 }), page.server.said["1"]);
 });
