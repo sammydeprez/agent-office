@@ -5,6 +5,7 @@
 import { h, age, ago, midnight, once, place } from "./dom.js";
 import { forCustomer } from "../followups.js";
 import { standing } from "./inbox.js";
+import { createSender, sessionKey } from "./send.js";
 import { createHistory, createReader, limitLine, money, titleOf, where } from "./history.js";
 
 const DAY = 86400, SHOWN = 30;           // of one group of tickets
@@ -33,6 +34,13 @@ export function ticketGroups(d, repo) {
     .filter(g => g.rows.length);
 }
 
+// tickets whose newest report is a pass that was written today
+export function passedToday(d) {
+  const start = midnight(new Date(d.now * 1000)) / 1000;
+  const done = ticketGroups(d, "").find(g => g.id === "passed");
+  return done ? done.rows.filter(r => r.last.mtime >= start).length : 0;
+}
+
 /* Your sessions, the ones that need you first. */
 export function sessionRows(d) {
   const open = new Map(d.questions.open.map(q => [q.address, q]));
@@ -42,9 +50,23 @@ export function sessionRows(d) {
     const q = open.get(t.address), need = q && q.ask;
     const state = t.status === "blocked" ? "need" : t.status === "working" ? "working" : need ? "need" : q ? "told" : "idle";
     const says = t.status === "blocked" ? "stopped on a prompt" : t.status === "working" ? "working" : need ? "waits for your reply" : q ? "finished, nothing asked" : (t.status || "idle");
-    return { address: t.address, label: t.name || t.where || t.address, parent: t.parent, agent: t.agent, cwd: t.cwd, customer: t.customer || "",
+    return { key: sessionKey(t), address: t.address, label: t.name || t.where || t.address, parent: t.parent, agent: t.agent, cwd: t.cwd, customer: t.customer || "",
              state, says, minutes: stuck.get(t.address) || 0, repos: t.cwd ? d.workspaces.filter(ws => inFolder(ws.path, t.cwd)) : [] };
   }).sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state));
+}
+
+/* The lines to draw. rows: the sessions now; known: key -> { row, open, text } of the lines there were; before: their order.
+   While a panel is open nothing moves: new sessions come at the end and ended ones stay in their place, so that a button
+   never slides under the pointer. A line with a half-typed text stays when its session ended. */
+export function sessionLines(rows, known, before, customer) {
+  const mine = s => !customer || s.row.customer === customer;
+  const frozen = [...known.values()].some(s => s.open && mine(s));
+  const present = new Set(rows.map(r => r.key));
+  const ended = [...known].filter(([key, s]) => !present.has(key) && mine(s) && (frozen || s.text)).map(([, s]) => ({ ...s.row, gone: true }));
+  const lines = [...rows, ...ended];
+  if (!frozen) return lines;
+  const at = r => { const i = before.indexOf(r.key); return i < 0 ? before.length : i; };
+  return lines.sort((a, b) => at(a) - at(b));
 }
 
 const set = (node, value) => { if (node.textContent !== value) node.textContent = value; };
@@ -60,7 +82,8 @@ const kept = (map, key, make) => { if (!map.has(key)) map.set(key, make()); retu
 
 export function createWork(ctx) {
   let all = null, d = null, filter = "", filterName = "";      // all: everyone's state; d: the chosen customer's
-  const reader = createReader(ctx), history = createHistory(ctx, reader);
+  const sender = createSender(ctx.post, () => (all && all.terminals) || []);
+  const reader = createReader(ctx, sender), history = createHistory(ctx, reader);
   const visible = node => !!node.offsetParent;
 
   /* ---------- today in figures ---------- */
@@ -70,9 +93,7 @@ export function createWork(ctx) {
     h("div", { title: "What today's sessions would cost at API prices. On a subscription you do not pay this." }, spent, h("span", { class: "mid" }, "spent today, API prices")));
 
   function drawFigures() {
-    const start = midnight(new Date(d.now * 1000)) / 1000;
-    const done = ticketGroups(d, "").find(g => g.id === "passed");
-    set(passed, String(done ? done.rows.filter(r => r.t.mtime >= start).length : 0));
+    set(passed, String(passedToday(d)));
     const s = standing(all, ctx.lists, ctx.customer());
     set(need, s.text); need.className = s.n ? "red" : "";
     needBox.title = s.words; needBox.setAttribute("aria-label", `Inbox: ${s.words}`);
@@ -83,14 +104,18 @@ export function createWork(ctx) {
   }
 
   /* ---------- your sessions ---------- */
-  const sessions = new Map();                  // address -> its line and panel, kept so that what you typed stays
+  const sessions = new Map();                  // sessionKey -> its line and panel, kept so that what you typed stays
+  let order = [];                              // the keys as the lines were last drawn
   const sessionCount = h("small", { class: "mid" }), sessionList = h("div", {}), noSessions = h("p", { class: "mid" });
 
-  function session(address) {
+  function session(key, address) {
     const dot = h("u", { "aria-hidden": "true" }), name = h("strong", {}), says = h("span", {}), long = h("span", { class: "red" }), meta = h("small", {});
     const line = h("button", { type: "button", class: "session", "aria-expanded": "false" }, dot, name, h("span", { class: "says" }, says, long), meta);
     const info = h("p", { class: "mid" }), area = h("textarea", {}), label = h("label", {}, h("span", {}), area);
-    const why = h("p", { class: "mid" }), answer = button("Answer in Inbox", "main", () => ctx.open("inbox"));
+    const why = h("p", { class: "mid" }), answer = button("Answer in Inbox", "main", () => {
+      const q = all.questions.open.find(x => x.address === address && x.kind === "blocked");
+      ctx.open("inbox", q ? q.id : "closed");
+    });
     const send = button("Send", "main"), look = button("Show output"), esc = button("Interrupt (Esc)"), end = button("End session"),
       mute = button("", "soft"), tickets = button("Show its tickets"), note = h("p", { role: "status" });
     const out = h("pre", { class: "screen", hidden: "" });
@@ -99,7 +124,7 @@ export function createWork(ctx) {
     mute.title = "No pushes for this session until you unmute it or it ends.";
     const panel = h("div", { class: "panel", hidden: "" }, info, why, label, h("div", { class: "do" }, send, answer, look, esc, end, mute, tickets), note, out);
     const s = { el: h("div", {}, line, panel), line, panel, dot, name, says, long, meta, info, area, label, why, answer, send, look, esc, end, mute, tickets, note, out,
-                open: false, sending: false, row: null };
+                open: false, sending: false, row: null, shape: "", get text() { return area.value; } };
     line.onclick = () => { s.open = !s.open; drawSessions(); };
     area.oninput = () => drawSession(s);
     // the answer to a click shows at the session; a failure also in the line under the header when the session is out of sight
@@ -109,10 +134,17 @@ export function createWork(ctx) {
       if (!r.ok && !visible(note)) ctx.failed(s.row.customer, `${what}: ${error}`);
     };
     const named = () => `${s.row.label} (${address})`;
+    // every click that sends goes through sender.send, which holds it back after another one
+    const click = async (path, body, good, what) => {
+      const r = await sender.send(path, body, key);
+      if (r) tell(r, good, what);
+      return r;
+    };
     send.onclick = async () => {
+      if (sender.quiet()) return;
       const text = area.value, what = `The message to ${named()} was not sent`;
       s.sending = true; note.textContent = ""; drawSession(s);
-      const r = await ctx.post("/api/message", { address, text });
+      const r = await sender.send("/api/message", { address, text }, key);
       s.sending = false;
       if (r.ok && area.value === text) area.value = "";
       tell(r, "Sent.", what); drawSession(s);
@@ -122,18 +154,17 @@ export function createWork(ctx) {
       try { const r = await ctx.get("/api/screen?address=" + encodeURIComponent(address)); text = r.ok ? (await r.json()).text : null; } catch (e) {}
       out.hidden = false; out.textContent = text == null ? "Could not read this terminal." : (text || "(screen is empty)"); out.scrollTop = out.scrollHeight;
     };
-    esc.onclick = async () => { const what = `Esc did not reach ${named()}`; tell(await ctx.post("/api/control", { address, action: "interrupt" }), "Done.", what); };
+    esc.onclick = () => click("/api/control", { address, action: "interrupt" }, "Done.", `Esc did not reach ${named()}`);
     end.onclick = async () => {
       const what = `${named()} was not ended`;
-      if (!confirm(`End the session ${named()}? What it has not saved or committed is lost.`)) return;
-      const r = await ctx.post("/api/control", { address, action: "end" });
-      tell(r, "Done.", what);
-      if (r.ok) { ctx.toast(`Ended ${s.row.label}`); ctx.tick(); }
+      if (sender.quiet() || !confirm(`End the session ${named()}? What it has not saved or committed is lost.`)) return;
+      const r = await click("/api/control", { address, action: "end" }, "Done.", what);
+      if (r && r.ok) { ctx.toast(`Ended ${s.row.label}`); ctx.tick(); }
     };
     mute.onclick = async () => {
       const on = mute.dataset.on === "1", what = `Mute was not saved for ${named()}`;
-      const r = await ctx.post("/api/mute", { address, on });
-      if (r.ok) { note.textContent = ""; ctx.tick(); } else tell(r, "", what);
+      const r = await sender.send("/api/mute", { address, on }, key);
+      if (r && r.ok) { note.textContent = ""; ctx.tick(); } else if (r) tell(r, "", what);
     };
     tickets.onclick = () => {
       filter = filter === s.row.cwd ? "" : s.row.cwd; filterName = s.row.label;
@@ -149,7 +180,7 @@ export function createWork(ctx) {
     const blocked = !!target && target.status === "blocked";
     s.dot.className = gone ? "" : row.state === "need" ? "bad" : row.state === "working" ? "go" : "";
     set(s.name, row.label);
-    set(s.says, gone ? "no longer listed" : row.says);
+    set(s.says, gone ? (all.herdrError ? "not reachable" : "ended") : row.says);
     s.says.className = row.state === "need" && !gone ? "red" : "";
     set(s.long, !gone && row.minutes ? `${row.says === "working" ? "" : " · "}working ${row.minutes} min on one turn` : "");
     s.says.hidden = !gone && !!row.minutes && row.says === "working";
@@ -157,11 +188,15 @@ export function createWork(ctx) {
     s.line.setAttribute("aria-expanded", String(s.open));
     s.panel.hidden = !s.open;
     set(s.info, [`terminal ${row.address}`, row.repos.length ? "in " + row.repos.map(where).join(", ") : ""].filter(Boolean).join(" · "));
-    const why = gone ? "This session is gone." + (s.area.value ? " What you typed is still here." : "")
+    const why = gone ? (all.herdrError ? "Herdr is not reachable just now." : "This session has ended.") + (s.area.value ? " What you typed is still here." : "")
       : blocked ? "It is stopped on a prompt: answer that first. A message typed into a prompt could choose something by accident."
         : !target ? (all.mode.herdr ? "This session cannot be reached from here." : "Without Herdr this page lists the session; it cannot type into it or end it.") : "";
     set(s.why, why); s.why.hidden = !why;
     const write = !!target && !blocked;
+    // an open panel that changes shape moves the buttons below it: hold them for a moment
+    const shape = s.open ? `${write} ${blocked} ${!!gone}` : "";
+    if (s.shape && shape && s.shape !== shape) sender.moved();
+    s.shape = shape;
     set(s.label.firstChild, `Message to ${row.label} (${row.address}). It is typed into this session and sent with Enter.`);
     s.area.setAttribute("aria-label", `Message to ${row.label}`);
     s.label.hidden = !(write || (gone && s.area.value));
@@ -174,15 +209,11 @@ export function createWork(ctx) {
   }
 
   function drawSessions() {
-    const rows = sessionRows(d), shown = new Set(rows.map(r => r.address));
-    // one that ended while you were on it stays, with what you typed
-    const everywhere = new Set((all.terminals || []).map(t => t.address));
-    for (const [address, s] of sessions) {
-      if (everywhere.has(address)) continue;
-      if (!s.open && !s.area.value) sessions.delete(address);
-      else if (!ctx.customer() || s.row.customer === ctx.customer()) { rows.push({ ...s.row, gone: true }); shown.add(address); }
-    }
-    const nodes = rows.map(row => { const s = kept(sessions, row.address, () => session(row.address)); s.row = row; return s; });
+    const rows = sessionLines(sessionRows(d), sessions, order, ctx.customer());
+    const drawnKeys = new Set(rows.map(r => r.key)), everywhere = new Set((all.terminals || []).map(sessionKey));
+    for (const key of sessions.keys()) if (!everywhere.has(key) && !drawnKeys.has(key) && !sessions.get(key).text) sessions.delete(key);
+    const nodes = rows.map(row => { const s = kept(sessions, row.key, () => session(row.key, row.address)); s.row = row; return s; });
+    order = rows.map(r => r.key);
     keepFocus(() => place(sessionList, nodes.map(s => s.el)));
     nodes.forEach(drawSession);
     set(sessionCount, String(rows.filter(r => !r.gone).length));
@@ -284,19 +315,23 @@ export function createWork(ctx) {
     } };
   }
   go.onclick = async () => {
+    if (sender.quiet()) return;
     const text = task.value, ws = d.workspaces.find(w => w.path === repo.value) || {};
     const c = click(ws.customer, `The new session in ${ws.repo} was not started`), mine = c.from;
     mine.starting = true; startButtons();
-    const r = await ctx.post("/api/start", { ws: repo.value, task: text });
-    mine.starting = false; startButtons(); c.answer(r, "Started. It appears in the office in a moment.");
+    const r = await sender.send("/api/start", { ws: repo.value, task: text });
+    mine.starting = false; startButtons();
+    if (!r) return;
+    c.answer(r, "Started. It appears in the office in a moment.");
     if (r.ok) { if (mine.task === text) mine.task = ""; if (mine === form && task.value === text) task.value = ""; }
   };
   repo.onchange = () => { said.textContent = ""; form.noRepo = false; startButtons(); };
   keep.onclick = async () => {
-    const name = task.value.trim() && prompt("A short name for this template:");
+    const name = !sender.quiet() && task.value.trim() && prompt("A short name for this template:");
     if (!name) return;
     const c = click("", `The template "${name}" was not saved`);
-    const r = await ctx.post("/api/templates", { templates: [...(all.templates || []).filter(t => t.name !== name), { name, task: task.value }] });
+    const r = await sender.send("/api/templates", { templates: [...(all.templates || []).filter(t => t.name !== name), { name, task: task.value }] });
+    if (!r) return;
     c.answer(r, "Template saved."); if (r.ok) ctx.tick();
   };
   function startButtons() {
@@ -315,8 +350,9 @@ export function createWork(ctx) {
     once(chips, d.templates || [], () => (d.templates || []).map(t => {
       const use = h("button", { type: "button", class: "b", title: t.task, onclick: () => { task.value = t.task; task.focus(); } }, t.name);
       const drop = h("button", { type: "button", class: "b soft", title: `Remove the template "${t.name}"`, "aria-label": `Remove the template ${t.name}`, onclick: async () => {
-        if (!confirm(`Remove the template "${t.name}"?`)) return;
-        const r = await ctx.post("/api/templates", { templates: (all.templates || []).filter(x => x.name !== t.name) });
+        if (sender.quiet() || !confirm(`Remove the template "${t.name}"?`)) return;
+        const r = await sender.send("/api/templates", { templates: (all.templates || []).filter(x => x.name !== t.name) });
+        if (!r) return;
         if (!r.ok) ctx.failed("", `The template "${t.name}" was not removed: ${r.error || "Failed"}`);
         ctx.tick();
       } }, "×");
@@ -345,7 +381,7 @@ export function createWork(ctx) {
       all = next;
       const customer = all.customers.find(c => c.id === ctx.customer());
       d = customer ? forCustomer(all, customer) : all;
-      drawFigures(); drawSessions(); drawTickets(); drawBoards(); drawStart(); history.update(d);
+      drawFigures(); drawSessions(); drawTickets(); drawBoards(); drawStart(); history.update(d); reader.update();
     },
     show() {},
   };

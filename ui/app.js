@@ -64,7 +64,7 @@ export function createApp(token) {
   const ctx = {
     h, post: send, prefs, lists, toast: say, customer, tick,
     get: path => fetch(path, { headers: { "X-Office-Token": token } }),     // for what is not in the state: a screen, a ticket
-    open: (view, target) => { go(view); if (target) views[view].select?.(target); },
+    open: (view, target) => { go(view); if (target) showQuestion(target); },
     state: () => all,
     visits: () => visits,           // how often another customer was chosen
     choose,
@@ -74,6 +74,14 @@ export function createApp(token) {
       draw();
     },
   };
+  // one question in the inbox, by its own filter, search and row: the inbox has no call for it
+  function showQuestion(id) {
+    const box = views.inbox.el.querySelector("input[type=search]");
+    if (box.value) { box.value = ""; box.oninput(); }
+    views.inbox.el.querySelector('[data-part="waiting_on_you"]').click();
+    const row = views.inbox.el.querySelector(`.row[data-key="q:${CSS.escape(id)}"]`);
+    if (row) row.click(); else say("That question is answered or closed already.");
+  }
   const views = { inbox: createInbox(ctx), office: emptyView("office")(ctx), work: createWork(ctx), settings: emptyView("settings")(ctx) };
   for (const v of Object.values(views)) { v.el.hidden = true; $("main").append(v.el); }
 

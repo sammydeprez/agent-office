@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ticketGroups, sessionRows } from "../ui/work.js";
+import { ticketGroups, sessionRows, sessionLines, passedToday } from "../ui/work.js";
+import { createSender, sessionKey } from "../ui/send.js";
 import { foldEvents } from "../ui/history.js";
 import { forCustomer } from "../followups.js";
 
@@ -81,4 +82,68 @@ test("sessions_that_need_you_come_first_and_long_work_is_marked", () => {
     ["1", "idle", "idle", 0],
   ]);
   assert.deepEqual(sessionRows(d)[0].repos.map(ws => ws.repo), ["api"]);
+});
+
+const terminal = (address, more) => ({ address, status: "working", agent: "claude", name: "s" + address, cwd: "/w/acme/api", customer: "acme", ...more });
+
+test("a_second_click_within_a_second_sends_nothing", async () => {
+  let clock = 0;
+  const posted = [], alpha = terminal("t1"), beta = terminal("t2");
+  const sender = createSender(async (path, body) => { posted.push(body.address); return { ok: true }; }, () => [alpha, beta], () => clock);
+  const click = (ms, to) => { clock = ms; return sender.send("/api/control", { address: to.address, action: "interrupt" }, sessionKey(to)); };
+  assert.deepEqual(await click(0, alpha), { ok: true });
+  for (const ms of [0, 150, 300, 600, 900]) assert.equal(await click(ms, beta), null, `${ms} ms`);
+  assert.deepEqual(posted, ["t1"]);
+  await click(1000, beta);
+  assert.deepEqual(posted, ["t1", "t2"]);
+});
+
+test("the_second_counts_from_the_answer_of_a_slow_click", async () => {
+  let clock = 0, answer;
+  const sender = createSender(() => new Promise(done => { answer = done; }), () => [], () => clock);
+  const first = sender.send("/api/start", { ws: "/w", task: "x" });
+  clock = 5000; answer({ ok: true }); await first;
+  clock = 5900;
+  assert.equal(await sender.send("/api/start", { ws: "/w", task: "x" }), null);
+});
+
+test("lines_keep_their_order_while_a_panel_is_open", () => {
+  const rows = terms => sessionRows(state([space("api", [])], { terminals: terms }));
+  const line = (row, open = false, text = "") => [row.key, { row, open, text }];
+  const before = rows([terminal("1"), terminal("2")]), order = before.map(r => r.key);
+  // alpha went idle, a new one came: by state beta and the new one would be first
+  const now = rows([terminal("1", { status: "idle" }), terminal("2"), terminal("3", { status: "blocked" })]);
+  const drawn = known => sessionLines(now, new Map(known), order, "").map(r => r.address);
+  assert.deepEqual(drawn([line(before[0], true), line(before[1])]), ["1", "2", "3"]);
+  assert.deepEqual(drawn([line(before[0]), line(before[1])]), ["3", "2", "1"], "nothing open: sorted as always");
+  const only = rows([terminal("2")]);
+  const left = open => sessionLines(only, new Map([line(before[0], open), line(before[1], true)]), order, "").map(r => [r.address, !!r.gone]);
+  assert.deepEqual(left(false), [["1", true], ["2", false]], "an ended one stays in its place");
+  assert.deepEqual(sessionLines(only, new Map([line(before[0]), line(before[1])]), order, "").map(r => r.address), ["2"]);
+});
+
+test("an_address_that_another_session_has_gets_neither_the_text_nor_the_message", async () => {
+  const mine = terminal("t1"), renamed = terminal("t1", { name: "other title" });
+  for (const other of [terminal("t1", { agent: "codex" }), terminal("t1", { cwd: "/w/globex/portal", customer: "globex" })]) {
+    const posted = [];
+    const sender = createSender(async (path, body) => { posted.push(body); return { ok: true }; }, () => [other]);
+    const got = await sender.send("/api/message", { address: "t1", text: "drop the test table" }, sessionKey(mine));
+    assert.equal(got.ok, false);
+    assert.deepEqual(posted, []);
+    const was = sessionRows(state([], { terminals: [mine] }))[0], is = sessionRows(state([], { terminals: [other] }));
+    const lines = sessionLines(is, new Map([[was.key, { row: was, open: false, text: "drop the test table" }]]), [was.key], "");
+    assert.deepEqual(lines.map(r => [r.key === was.key, !!r.gone]), [[false, false], [true, true]], "the text stays with the ended line");
+  }
+  assert.equal(sessionKey(mine), sessionKey(renamed), "a new title is the same session");
+});
+
+test("passed_today_counts_the_report_that_passed_today", () => {
+  const noon = new Date(2026, 0, 15, 12).getTime() / 1000, at = (file, hours, status) => ({ file, agent: file, mtime: noon - hours * 3600, status, round: 1 });
+  const t = (id, reports, mtime) => ({ id, title: id, cost: 0, reports, mtime: mtime ?? Math.max(...reports.map(r => r.mtime)) });
+  const d = state([space("api", [
+    t("today", [at("reviewer.md", 1, "pass")]),
+    t("yesterday", [at("reviewer.md", 20, "pass")], noon),      // a file of nobody on the roster was written today
+    t("failed", [at("reviewer.md", 1, "fail")]),
+  ])], { now: noon });
+  assert.equal(passedToday(d), 1);
 });

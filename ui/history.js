@@ -2,6 +2,7 @@
 // others write: they go in as text only.
 
 import { h, ago, age, clock, dayClock, once } from "./dom.js";
+import { sessionKey } from "./send.js";
 
 const HOUR = 3600;
 export const money = v => "$" + (v >= 100 ? Math.round(v) : v.toFixed(2));
@@ -28,45 +29,66 @@ export function foldEvents(events) {
 }
 
 /* ---------- a ticket's brief and reports, to read ---------- */
-export function createReader(ctx) {
+export function createReader(ctx, sender) {
   const dlg = h("dialog", { class: "reader" });
   const typed = new Map();                     // ticket -> the message you half typed, and to which session
+  let refresh = null;                          // of the open message form
   dlg.onclick = e => { if (e.target === dlg) dlg.close(); };
+  // Back leaves the view under it: an open dialog would keep the page it cannot be seen on from being used
+  for (const left of ["popstate", "hashchange"]) addEventListener(left, () => dlg.close());
 
   function form(ws, t, key) {
     // the sessions in this repo come first
-    const here = x => (x.cwd || "").startsWith(ws.path);
-    const mine = (ctx.state().targets || []).filter(x => x.status !== "blocked" && (!ctx.customer() || x.customer === ctx.customer()))
-      .sort((a, b) => (here(b) - here(a)) || (a.child - b.child));
-    if (!mine.length) return [];
-    const failed = t.reports.filter(r => r.status === "fail" || r.status === "blocked").pop();
+    const here = x => x.cwd === ws.path || (x.cwd || "").startsWith(ws.path + "/");
+    const sessions = () => {
+      const all = ctx.state(), terminals = new Map((all.terminals || []).map(x => [x.address, x]));
+      return (all.targets || []).filter(x => x.status !== "blocked" && (!ctx.customer() || x.customer === ctx.customer()))
+        .sort((a, b) => (here(b) - here(a)) || (a.child - b.child))
+        .map(x => ({ address: x.address, who: sessionKey(terminals.get(x.address)), text: `${x.label} (${x.address})${here(x) ? ", in this repo" : ""}` }));
+    };
+    if (!sessions().length) return [];
+    const newest = t.reports.reduce((a, b) => (!a || b.mtime > a.mtime ? b : a), null);
+    const failed = newest && (newest.status === "fail" || newest.status === "blocked") ? newest : null;
     const usual = failed ? `Please pick up ${t.id} again: ${failed.agent} reported ${failed.status}${failed.why ? " (" + failed.why + ")" : ""}.`
       : `Please give me a short status on ${t.id}.`;
     const kept = typed.get(key);
-    const to = h("select", { "aria-label": "Session" }, ...mine.map(x => h("option", { value: x.address }, `${x.label} (${x.address})${here(x) ? ", in this repo" : ""}`)));
-    const words = h("textarea", { "aria-label": "Message about this ticket" });
-    words.value = kept ? kept.text : usual;
+    const to = h("select", { "aria-label": "Session" }), words = h("textarea", { "aria-label": "Message about this ticket" });
     const sent = h("p", { class: "mid", role: "status" }), tell = h("button", { type: "button", class: "b main" }, "Send to this session");
-    if (kept) {
-      to.value = kept.to;
-      if (to.value !== kept.to) { to.selectedIndex = -1; sent.textContent = "The session you chose is gone. Pick another one."; tell.disabled = true; }
-    }
-    words.oninput = () => typed.set(key, { text: words.value, to: to.value });
-    to.onchange = () => { tell.disabled = false; sent.textContent = ""; if (typed.has(key)) typed.get(key).to = to.value; };
-    tell.onclick = async () => {
-      tell.disabled = true;
-      const r = await ctx.post("/api/message", { address: to.value, text: words.value });
-      tell.disabled = false;
-      sent.className = r.ok ? "good" : "err"; sent.textContent = r.ok ? "Sent." : (r.error || "Failed");
-      if (r.ok) typed.delete(key);
-      else if (!(dlg.open && sent.isConnected)) ctx.failed(ws.customer, `The message about ${t.id} was not sent: ${sent.textContent}`);
+    let chosen = kept ? kept.to : sessions()[0].who, sending = false, lost = false;
+    words.value = kept ? kept.text : usual;
+    // the list follows the sessions: the name beside the box is the one the message goes to
+    refresh = () => {
+      const now = sessions();
+      once(to, now.map(x => [x.who, x.text]), () => now.map(x => h("option", { value: x.who }, x.text)));
+      const there = now.some(x => x.who === chosen);
+      if (there) to.value = chosen; else to.selectedIndex = -1;
+      if (!there) { sent.className = "err"; sent.textContent = "The session you chose has ended or is stopped on a prompt. Pick another one."; }
+      else if (lost) sent.textContent = "";
+      lost = !there;
+      tell.disabled = !there || sending;
     };
+    words.oninput = () => typed.set(key, { text: words.value, to: chosen });
+    to.onchange = () => { chosen = to.value; if (typed.has(key)) typed.get(key).to = chosen; sent.textContent = ""; lost = false; refresh(); };
+    tell.onclick = async () => {
+      const target = sessions().find(x => x.who === chosen), text = words.value;
+      if (!target || sender.quiet()) return;
+      sending = true; tell.disabled = true;
+      const r = await sender.send("/api/message", { address: target.address, text }, chosen);
+      sending = false; tell.disabled = false;
+      if (!r) return;
+      sent.className = r.ok ? "good" : "err"; sent.textContent = r.ok ? "Sent." : (r.error || "Failed");
+      if (r.ok && typed.get(key)?.text === text) typed.delete(key);
+      else if (!r.ok && !(dlg.open && sent.isConnected)) ctx.failed(ws.customer, `The message about ${t.id} was not sent: ${sent.textContent}`);
+    };
+    refresh();
     return [h("h3", {}, "Tell a session about this ticket"), h("div", { class: "form" }, to, words, h("div", { class: "do" }, tell, sent))];
   }
 
   return {
     el: dlg,
+    update() { if (dlg.open && refresh) refresh(); },
     async open(ws, t) {
+      refresh = null;
       const key = ws.path + "|" + t.id;
       const body = h("div", { class: "body" }, "Loading…");
       dlg.replaceChildren(h("div", { class: "bar" }, h("b", {}, `${t.id} · ${titleOf(t)}`),
@@ -186,7 +208,7 @@ export function createHistory(ctx, reader) {
     if (!d || !el.open) return;
     const minute = Math.floor(d.now / 60), only = d.only && d.only.id;
     once(parts.today, [only, d.today, d.cost && d.cost.today], () => today(d));
-    once(parts.night, [only, d.night && [d.night.over, d.night.passed, d.night.failed, d.night.asked, d.night.spend], d.week], () => nightAndWeek(d).filter(Boolean));
+    once(parts.night, [only, d.night && [d.night.over, d.night.from, Math.floor(d.night.to / 60), d.night.passed, d.night.failed, d.night.asked, d.night.spend], d.week], () => nightAndWeek(d).filter(Boolean));
     once(parts.spend, [only, d.cost, d.codex, d.workspaces.map(w => w.tickets.map(t => Math.round(t.cost * 100)))], () => spend(d));
     once(parts.log, [minute, d.questions.history], () => questionLog(d));
     once(parts.reports, [minute, d.workspaces.map(w => [w.path, w.tickets])], everyReport);
