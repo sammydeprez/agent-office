@@ -35,9 +35,11 @@ button, input, textarea, select { font: inherit; color: inherit; }
 button { cursor: pointer; background: none; border: 0; padding: 0; text-align: start; }
 button:disabled { opacity: .5; cursor: default; }
 :focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; border-radius: 8px; }
+.link:focus-visible, summary:focus-visible { outline-offset: 2px; }
+::placeholder { color: var(--mid); opacity: 1; }
 [hidden] { display: none !important; }
 h1, h2, p { margin: 0; }
-h1, header b, .read h2, .none b { font-family: var(--head); font-weight: 700; }
+h1, header > b, .read h2, .none b { font-family: var(--head); font-weight: 700; }
 p, h2, b, strong, span, summary { overflow-wrap: anywhere; }
 .mid { color: var(--mid); }
 .red, .err { color: var(--red); font-weight: 600; }
@@ -48,8 +50,10 @@ p, h2, b, strong, span, summary { overflow-wrap: anywhere; }
 /* header and views */
 header { flex: none; display: flex; align-items: center; gap: 18px; height: calc(56px + env(safe-area-inset-top));
   padding: env(safe-area-inset-top) 20px 0; border-bottom: 1px solid var(--line); }
-header b { font-size: 17px; white-space: nowrap; }
-header b::after { content: "."; color: var(--dot); }
+header > b { font-size: 17px; white-space: nowrap; }
+header > b::after { content: "."; color: var(--dot); }
+header > b, nav, .end { flex: none; }
+header select { max-width: 220px; }
 nav { display: flex; gap: 2px; align-self: stretch; }
 nav a { display: flex; align-items: center; gap: 7px; padding: 0 14px; color: var(--mid); font-weight: 600; text-decoration: none;
   border-block: 2px solid transparent; }
@@ -87,6 +91,9 @@ main > .inbox { overflow: hidden; }
 .problems summary { cursor: pointer; }
 .problems p { padding-top: 8px; }
 .problems b { display: block; font-weight: 600; }
+.other { margin: 6px 12px 0; }
+.other button { width: 100%; padding: 8px 12px; border-radius: 9px; border: 1px solid var(--line); color: var(--blue); font-weight: 600; font-size: 14px; }
+.groups > .row:first-child { margin-top: 8px; }
 .gh { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 20px 2px; color: var(--mid); }
 .gh h2 { font-size: 14px; font-weight: 600; font-family: var(--body); }
 .gh div { display: flex; gap: 16px; flex: none; font-size: 14px; }
@@ -104,11 +111,12 @@ main > .inbox { overflow: hidden; }
 .row[aria-current]:focus-visible { outline-color: var(--selink); }
 .checked { padding: 16px 20px 0; font-size: 14px; color: var(--mid); }
 .checked div { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 32px; }
+.checked .link { flex: none; }
 .none { padding: 48px 24px; text-align: center; color: var(--mid); }
 .none b { display: block; color: var(--ink); font-size: 18px; }
 
 /* inbox: the reading pane */
-.read { overflow: hidden auto; scroll-padding-bottom: 130px; padding: 24px clamp(20px, 3.5vw, 48px) 40px; background: var(--bg); }
+.read { overflow: hidden auto; scroll-padding-bottom: 170px; padding: 24px clamp(20px, 3.5vw, 48px) 40px; background: var(--bg); }
 .read article { max-width: 660px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
 .read .meta { color: var(--mid); }
 .read h2 { font-size: 24px; line-height: 1.25; letter-spacing: -.01em; text-wrap: balance; }
@@ -128,7 +136,9 @@ label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; font-siz
 textarea { width: 100%; min-height: 104px; resize: vertical; background: var(--up); border: 1px solid var(--line); border-radius: 10px; padding: 12px;
   font-size: 16px; font-weight: 400; color: var(--ink); }
 .do, .until { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.do .err { width: 100%; }
+.do .err, .do .why, .do .wait { width: 100%; }
+.why { font-size: 14px; }
+.wait:empty { display: none; }
 .read .do { position: sticky; bottom: -40px; z-index: 1; background: var(--bg); padding: 10px 0; margin-block: -10px; }
 .b { min-height: 44px; padding: 0 16px; border-radius: 10px; font-weight: 600; background: var(--hi); }
 .b.main { background: var(--acc); color: var(--on); }
@@ -146,7 +156,7 @@ textarea { width: 100%; min-height: 104px; resize: vertical; background: var(--u
 @media (max-width: 820px) {
   body { padding-bottom: calc(60px + env(safe-area-inset-bottom)); }
   header { height: calc(52px + env(safe-area-inset-top)); padding-inline: 16px; gap: 10px; }
-  header b { font-size: 19px; margin-right: auto; }
+  header > b { font-size: 19px; margin-right: auto; }
   .end { display: none; }
   select { height: 44px; }
   nav { position: fixed; left: 0; right: 0; bottom: 0; z-index: 7; height: calc(60px + env(safe-area-inset-bottom));
@@ -169,7 +179,10 @@ textarea { width: 100%; min-height: 104px; resize: vertical; background: var(--u
   .row small { grid-column: 3; grid-row: 1; }
   .read { display: none; position: absolute; inset: 0; z-index: 3; padding: 8px 16px 24px; }
   .inbox.open .read { display: block; }
-  .back { display: inline-flex; justify-self: start; align-items: center; min-height: 44px; color: var(--blue); font-weight: 600; }
+  .back { display: inline-flex; position: sticky; top: -8px; z-index: 2; background: var(--bg); align-items: center; min-height: 44px; color: var(--blue); font-weight: 600; }
+  .other button, .problems summary, #warn summary, #toast button { min-height: 44px; align-content: center; }
+  .problems { padding-block: 0; }
+  .problems[open] { padding-bottom: 8px; }
   .read h2 { font-size: 21px; }
   .read .do { bottom: -24px; }
   #toast { bottom: calc(76px + env(safe-area-inset-bottom)); width: calc(100vw - 32px); justify-content: space-between; }

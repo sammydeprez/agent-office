@@ -1,7 +1,8 @@
 // What the inbox lists and counts. Run by tests/test_page.py.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { rows, standing } from "../ui/inbox.js";
+import { rows, standing, elsewhere, guard } from "../ui/inbox.js";
+import { createDrafts } from "../ui/drafts.js";
 
 const question = (id, askedAt, more) => ({ id, name: "Bo" + id, address: "t" + id, kind: "blocked", ask: true, title: "Question " + id, askedAt, customer: "acme", ...more });
 const item = (id, since, more) => ({ id, part: "waiting_on_you", summary: "Item " + id, author: "Ann", source: "slack", group: "", since, old: false, customer: "acme", customerName: "Acme", ...more });
@@ -66,4 +67,50 @@ test("board_lines_are_not_in_the_inbox", () => {
   const d = state([], { workspaces: [{ repo: "api", needs: [{ text: "API-77 waits for the user", section: "Blocked" }], tickets: [] }] });
   for (const part of ["waiting_on_you", "to_do", "waiting_on_them", "news"])
     assert.deepEqual(rows(d, fakeLists(), part, "", "").groups, []);
+});
+
+test("agents_of_another_customer_are_named", () => {
+  const d = state([question(1, 1), question(2, 2, { ask: false }), question(3, 3, { customer: "globex" })]);
+  assert.equal(elsewhere(d, ""), "", "all customers hides nobody");
+  assert.equal(elsewhere(d, "globex"), "1 agent stopped at Acme.");
+  assert.equal(elsewhere(state([question(1, 1), question(2, 2)]), "globex"), "2 agents stopped at Acme.");
+  assert.equal(elsewhere(state([question(1, 1), question(2, 2, { customer: "" })]), "globex"), "2 agents stopped elsewhere.");
+  assert.equal(elsewhere(state([question(3, 3, { customer: "globex" })]), "globex"), "");
+});
+
+test("nothing_can_be_pressed_for_a_second_after_the_page_moved_on", () => {
+  let clock = 5000;
+  const g = guard(() => clock);
+  assert.equal(g.quiet(), false);
+  g.moved();
+  for (const later of [0, 120, 300, 600, 900]) { clock = 5000 + later; assert.equal(g.quiet(), true, `${later} ms`); }
+  clock = 6000;
+  assert.equal(g.quiet(), false);
+});
+
+test("a_changed_draft_goes_an_hour_after_closing_or_after_30_days", () => {
+  const kept = new Map([["office.customer", "acme"]]);
+  const storage = { getItem: k => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: k => kept.delete(k),
+    get length() { return kept.size; }, key: i => [...kept.keys()][i] };
+  let clock = 0;
+  const drafts = createDrafts(() => storage, () => clock);
+  const [one, two, three] = [1, 2, 3].map(id => item(id, 0, { draft: "Theirs" }));
+  for (const it of [one, two, three]) drafts.keep(it, "Mine " + it.id);
+  drafts.keep(three, "Theirs");                       // unchanged again: nothing to keep
+  assert.equal(drafts.changed(three), null);
+  const open = new Set([1, 2]);
+  const sweep = () => drafts.sweep((customer, id) => open.has(id));
+  const left = () => [one, two].map(it => drafts.changed(it));
+  open.delete(1); sweep();                            // closed here or elsewhere
+  clock = 3600 * 1000; sweep();
+  assert.deepEqual(left(), ["Mine 1", "Mine 2"], "Undo still has it");
+  open.add(1); sweep(); open.delete(1); sweep();      // undone and closed again: a new hour
+  clock += 3600 * 1000 + 1;
+  drafts.sweep(() => null);                           // a list that cannot tell removes nothing
+  assert.deepEqual(left(), ["Mine 1", "Mine 2"]);
+  sweep();
+  assert.deepEqual(left(), [null, "Mine 2"]);
+  clock = 30 * 86400 * 1000 + 1; sweep();
+  assert.deepEqual(left(), [null, null]);
+  assert.deepEqual([...kept.keys()], ["office.customer"]);
 });

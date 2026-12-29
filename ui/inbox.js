@@ -4,6 +4,7 @@
 import { h, age, dayClock, place, once } from "./dom.js";
 import { SOURCES, GROUPS } from "../followups.js";
 import { createReading } from "./reading.js";
+import { createDrafts } from "./drafts.js";
 
 export const INBOX_PARTS = [["waiting_on_you", "Waiting on you"], ["to_do", "To do"], ["waiting_on_them", "Waiting on others"], ["news", "News"]];
 const many = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
@@ -16,6 +17,21 @@ export function standing(d, lists, customer) {
                  !n && sure && (older ? `nothing new waiting on you, ${older} older` : "nothing waiting on you"),
                  !sure && (reading ? "still reading the follow-ups" : "not everything was checked")].filter(Boolean).join(", ");
   return { n, older, sure, reading, words, questions, text: sure ? String(n) : n ? n + "+" : reading ? "…" : "?" };
+}
+
+// the line above the list while another customer is chosen than the one whose agents wait
+export function elsewhere(d, customer) {
+  const waiting = d.questions.open.filter(q => q.ask && customer && q.customer !== customer);
+  if (!waiting.length) return "";
+  const names = new Set(waiting.map(q => (d.customers.find(c => c.id === q.customer) || {}).name || ""));
+  const where = names.size === 1 && !names.has("") ? `at ${[...names][0]}` : "elsewhere";
+  return `${many(waiting.length, "agent")} stopped ${where}.`;
+}
+
+// After an action has moved the page on, a second click would act on what nobody has read yet
+export function guard(now = () => Date.now()) {
+  let until = 0;
+  return { moved: () => { until = now() + 1000; }, quiet: () => now() < until };
 }
 
 /* The groups of one part, in order. `count` is what the filter shows: not the older, finished or closed ones.
@@ -59,21 +75,28 @@ export function createInbox(ctx) {
   let d = null, part = "waiting_on_you", search = "", selected = null;       // selected: { key, kind }
   const unfolded = new Set(), rowEls = new Map(), heads = new Map(), checks = new Map();
   const pending = new Set();                     // keys with a click on its way
+  const held = guard(), drafts = createDrafts();
 
   /* ---------- the list column ---------- */
   const filters = h("div", { class: "parts", role: "group", "aria-label": "Part of the inbox" },
     INBOX_PARTS.map(([id, name]) => h("button", { type: "button", "data-part": id, onclick: () => choosePart(id) }, name, h("span", {}))));
   const box = h("input", { type: "search", placeholder: "Search", "aria-label": "Search", oninput: () => { search = box.value; render(); } });
   const problems = h("details", { class: "problems" }), groups = h("div", { class: "groups" }), checked = h("div", { class: "checked" });
-  const list = h("div", { class: "list" }, filters, h("label", { class: "find" }, box), problems, groups, checked);
+  const showAll = h("button", { type: "button", onclick: () => { if (!held.quiet()) ctx.choose(""); } });
+  const other = h("p", { class: "other" }, showAll);
+  const list = h("div", { class: "list" }, filters, h("label", { class: "find" }, box), other, problems, groups, checked);
 
   const reading = createReading(ctx, {
     back: () => closePane(),
     pending: key => pending.has(key),
     act: (row, action, more) => act(row, action, more),
     send: (row, path, body, label, done) => send(row, path, body, label, done),
+    dismiss: row => send(row, "/api/dismiss", { id: row.q.id }, "It was not closed", "Closed. Nothing was sent.",
+      () => (held.quiet() ? false : void undismiss(row))),
     say: (message, undo) => ctx.toast(message, undo),
-    dismissed: () => { selected = null; closePane(); render(); },
+    dismissed: () => { held.moved(); selected = null; closePane(); render(); },
+    quiet: () => held.quiet(),
+    drafts,
     redraw: () => render(),
   });
   const el = h("section", { class: "inbox", id: "view-inbox" }, h("h1", { class: "sr" }, "Inbox"), list, reading.el);
@@ -99,7 +122,8 @@ export function createInbox(ctx) {
   if (history.state && history.state.office) history.replaceState(null, "");      // after a reload no item is open
   function openPane() {
     if (!phone.matches || el.classList.contains("open")) return;
-    history.pushState({ office: "item" }, "");
+    // after Back from another view the entry of the item before is still there: a second one would need two Backs
+    if (!(history.state && history.state.office === "item")) history.pushState({ office: "item" }, "");
     el.classList.add("open"); list.inert = true;
     reading.focus();
   }
@@ -131,23 +155,45 @@ export function createInbox(ctx) {
     const now = flat(view()).filter(r => r.kind !== "mine" && r.kind !== "closed"), at = order.indexOf(key);
     const next = [...order.slice(at + 1), ...order.slice(0, at).reverse()].map(k => now.find(r => r.key === k)).find(Boolean);
     selected = null;
-    if (phone.matches) return closePane();
-    if (next) select(next, false);
+    held.moved();
+    const free = isFree();
+    if (phone.matches) closePane();
+    else if (next) select(next, false);
+    if (free && next) focusRow(next.key);
+  }
+  // the focus is ours to move: it is in the inbox, or nowhere after a button went off
+  const isFree = () => document.activeElement === document.body || el.contains(document.activeElement);
+  function focusRow(key) {
+    const row = rowEls.get(key);
+    if (!row) return;
+    row.focus({ preventScroll: true });
+    row.scrollIntoView({ block: "nearest" });
+  }
+  // after a failure the button you pressed has the focus again
+  const refocus = pressed => { if (pressed && pressed.isConnected && document.activeElement === document.body) pressed.focus({ preventScroll: true }); };
+  // what you just took back is what you look at
+  function showAgain(row, inPart, kind) {
+    held.moved();
+    part = inPart;
+    selected = { key: row.key, kind, customer: row.customer };
+    render();
+    if (!phone.matches && isFree()) focusRow(row.key);
   }
   const order = () => flat(view()).map(r => r.key);
   // one click on an item. A failure always shows: at the item while it is open, else in the line under the header.
   async function act(row, action, more = {}) {
-    if (pending.has(row.key)) return;
-    const before = order(), visit = ctx.visits();
+    if (held.quiet() || pending.has(row.key)) return;
+    const before = order(), visit = ctx.visits(), pressed = document.activeElement;
     pending.add(row.key); reading.failed(row.key, ""); render();
     const r = await (action === "reopen" ? lists.undo(row.item) : lists.act(row.item, action, more));
     pending.delete(row.key);
     if (r.ok) {
-      if (action === "done" || action === "not_mine") reading.forgetDraft(row.item);
-      if (action === "reopen") { if (selected && selected.key === row.key) selected.kind = "item"; }
-      else {
+      if (action === "reopen") {
+        ctx.toast("Back on the list");
+        showAgain(row, row.item.part, "item");
+      } else {
         ctx.toast(more.toast || (action === "not_mine" ? "Marked as not yours" : row.item.source === "jira" ? "Done here, not changed in Jira" : "Done"),
-          () => act({ ...row, kind: "mine" }, "reopen"));
+          () => (held.quiet() ? false : void act({ ...row, kind: "mine" }, "reopen")));
         advance(row.key, before);
       }
     } else if (visit === ctx.visits()) {      // else the lists have told it already
@@ -155,11 +201,13 @@ export function createInbox(ctx) {
       else ctx.failed(row.customer, `"${more.name || { done: "Done", not_mine: "Not mine", reopen: "Undo" }[action]}" was not saved for "${row.text}": ${r.error}`);
     }
     render();
+    if (!r.ok) refocus(pressed);
   }
   // a click on a question. `done` is what to say when it worked and the question goes
-  async function send(row, path, body, label, done) {
-    if (pending.has(row.key)) return false;
-    const before = order();
+  async function send(row, path, body, label, done, undo) {
+    // an answer goes only to the question whose button was on the screen
+    if (held.quiet() || pending.has(row.key) || (path === "/api/answer" && body.id !== row.q.id)) return false;
+    const before = order(), pressed = document.activeElement;
     pending.add(row.key); reading.failed(row.key, ""); render();
     const r = await ctx.post(path, body);
     if (r.ok) await ctx.tick();
@@ -168,16 +216,30 @@ export function createInbox(ctx) {
       const why = r.error || "Failed";
       if (paneShows(row.key)) reading.failed(row.key, why);
       else ctx.failed(row.customer, `${label} for ${row.who}: ${why}`);
-    } else if (done) { reading.forgetAnswer(row.q.id); ctx.toast(done); advance(row.key, before); }
+    } else if (done) { reading.forgetAnswer(row.q.id); ctx.toast(done, undo); advance(row.key, before); }
     render();
+    if (!r.ok) refocus(pressed);
     return !!r.ok;
   }
   async function closeAll(list) {
+    if (held.quiet()) return;
+    let closed = 0;
     for (const r of list) {
       const got = await ctx.post("/api/dismiss", { id: r.q.id });
       if (!got.ok) ctx.failed(r.customer, `"Close all" did not close ${r.who}: ${got.error || "Failed"}`);
+      else closed++;
     }
+    if (selected && list.some(r => r.key === selected.key)) { selected = null; held.moved(); }      // closed by you, not elsewhere
     await ctx.tick();
+    if (closed) ctx.toast(`${closed} closed. Nothing was sent.`);
+    render();
+  }
+  async function undismiss(row) {
+    const r = await ctx.post("/api/undismiss", { id: row.q.id });
+    if (!r.ok) return ctx.failed(row.customer, `Undo did not work for ${row.who}: ${r.error || "Failed"}`);
+    await ctx.tick();
+    ctx.toast("Back on the list");
+    showAgain(row, "waiting_on_you", row.kind);
   }
 
   /* ---------- drawing ---------- */
@@ -206,7 +268,11 @@ export function createInbox(ctx) {
       e = Object.assign(button, { dot, who, textEl: text, when });
       rowEls.set(r.key, e);
     }
-    e.onclick = () => select(r, true);
+    e.onclick = event => {
+      if (held.quiet()) return;
+      select(r, true);
+      if (event.detail === 0) reading.focusTitle();      // opened with the keyboard
+    };
     const set = (node, value) => { if (node.textContent !== value) node.textContent = value; };
     set(e.who, r.who); set(e.textEl, r.text); set(e.when, age(r.ts, d.now));
     e.dot.className = r.kind === "agent" ? "" : "no";
@@ -214,14 +280,12 @@ export function createInbox(ctx) {
     return e;
   }
   function empty(got) {
-    const customer = ctx.customer(), here = standing(d, lists, customer);
-    const elsewhere = customer && part === "waiting_on_you" ? standing(d, lists, "").questions - here.questions : 0;
+    const here = standing(d, lists, ctx.customer());
     let title = "All clear", more = "Nothing here needs you.";
     if (search.trim()) { if (got.groups.length) return null; title = "Nothing found"; more = "Try another word."; }
     else if (got.count) return null;
     else if (here.sure && here.older && part === "waiting_on_you") { title = "Nothing new"; more = `${here.older} older below.`; }
     else if (!here.sure) { title = here.reading ? "Still reading" : "Nothing found"; more = here.reading ? "The follow-ups are on their way." : "But not everything was checked."; }
-    if (elsewhere) more += ` ${many(elsewhere, "question")} elsewhere: choose All customers.`;
     return h("div", { class: "none" }, h("b", {}, title), more);
   }
   function drawProblems() {
@@ -269,12 +333,23 @@ export function createInbox(ctx) {
       if (b.lastChild.textContent !== n) b.lastChild.textContent = n;
       b.setAttribute("aria-pressed", String(id === part));
       if (waiting) b.title = here.words; else b.removeAttribute("title");
+      const unsure = waiting && !here.sure ? `, ${here.reading ? "still reading" : "not everything was checked"}` : "";
+      b.setAttribute("aria-label", `${INBOX_PARTS.find(p => p[0] === id)[1]}, ${waiting ? here.n : n}${unsure}`);
     }
+    const away = elsewhere(d, customer);
+    other.hidden = !away;
+    if (away && showAll.textContent !== `${away} Show all customers`) showAll.textContent = `${away} Show all customers`;
+    // a changed draft goes an hour after its item was closed, wherever that happened
+    drafts.sweep((id, item) => {
+      const l = lists.list(id);
+      if (!l || !l.data || l.failed) return null;
+      return (l.data.later || []).includes(item) || INBOX_PARTS.some(([p]) => lists.items(p, id).some(i => i.id === item));
+    });
 
     // what is chosen: not another customer's; on a computer something is, as soon as there is a list
-    let row = selected && !pending.has(selected.key) ? find(selected.key) : null;
-    if (selected && customer && selected.customer && selected.customer !== customer) selected = null;
-    if (!selected && !phone.matches && flat(got).length) { const first = flat(got)[0]; selected = { key: first.key, kind: first.kind }; row = first; }
+    let row = selected ? find(selected.key) : null;
+    if (selected && customer && selected.customer !== customer) selected = null;       // not shown any more, which is not "gone"
+    if (!selected && !phone.matches && flat(got).length) { row = flat(got)[0]; selected = { key: row.key, kind: row.kind, customer: row.customer }; }
     if (row) selected.customer = row.customer;
 
     const nodes = [], used = new Set();
@@ -299,13 +374,21 @@ export function createInbox(ctx) {
       const gone = !row || ((selected.kind === "item" && (row.kind === "closed" || row.kind === "mine")));
       if (gone) reading.gone(selected.key);
       else { selected.kind = row.kind; reading.show(row, d); }
-    } else reading.busy(true);
+    } else {      // on its way: still the pane of the row that is marked
+      if (row && !reading.shows(selected.key)) reading.show(row, d);
+      reading.busy(true);
+    }
   }
 
   /* ---------- keyboard ---------- */
   document.addEventListener("keydown", e => {
     if (el.hidden || !d || e.metaKey || e.ctrlKey || e.altKey) return;
     const t = e.target;
+    if (e.key === "Escape" && !e.defaultPrevented && selected && reading.el.contains(t)) {
+      e.preventDefault();
+      if (phone.matches) closePane(); else focusRow(selected.key);
+      return;
+    }
     if (t.closest && t.closest("input, textarea, select, [contenteditable], dialog")) return;
     if (e.key === "/") { e.preventDefault(); box.focus(); return; }
     const shown = flat(view()), at = shown.findIndex(r => selected && r.key === selected.key);
@@ -316,10 +399,9 @@ export function createInbox(ctx) {
       select(next, false);
       rowEls.get(next.key).focus({ preventScroll: true });
       rowEls.get(next.key).scrollIntoView({ block: "nearest" });
-    } else if (e.key === "Enter" && t === document.body && selected) { const r = find(selected.key); if (r) select(r, true); }
-    else if (e.key.toLowerCase() === "e" && !e.repeat && selected) {
+    } else if (e.key === "Enter" && t === document.body && selected && !held.quiet()) {
       const r = find(selected.key);
-      if (r && r.kind === "item" && selected.kind === "item") { e.preventDefault(); act(r, "done"); }
+      if (r) { e.preventDefault(); select(r, true); reading.focusTitle(); }
     }
   });
 

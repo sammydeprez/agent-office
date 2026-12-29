@@ -45,7 +45,14 @@ class LookTest(unittest.TestCase):
                 self.assertEqual(found, [])
 
 
-@unittest.skipUnless(shutil.which("node"), "node is not installed")
+def node_version():
+    """The major version of node, or 0 without it."""
+    if not shutil.which("node"):
+        return 0
+    return int(subprocess.run(["node", "--version"], capture_output=True, text=True, timeout=30).stdout.lstrip("v").split(".")[0])
+
+
+@unittest.skipUnless(node_version() >= 18, "node 18 or newer is not installed")
 class NodeTest(unittest.TestCase):
     def node(self, file):
         # the file runs its own tests: that works on every node that has node:test

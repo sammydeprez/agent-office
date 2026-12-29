@@ -45,14 +45,20 @@ export function createApp(token) {
   const lists = createLists({ post: send, token, fetch: (url, opts) => fetch(url, opts), onChange: () => draw() });
   const customer = () => (all && all.customers.some(c => c.id === choice) ? choice : "");
 
-  const toast = $("toast"), toastText = h("span", { role: "status" }), undo = h("button", { type: "button" }, "Undo");
+  const toast = $("toast"), toastText = h("span", {}), undo = h("button", { type: "button" }, "Undo");
   toast.append(toastText, undo);
-  function say(message, back) {
+  const spoken = h("p", { class: "sr", role: "status" });      // always on the page: a box that was hidden may not be read out
+  document.body.append(spoken);
+  // ten seconds, and never while you are on it
+  const hideLater = () => {
     clearTimeout(toastTimer);
-    toastText.textContent = message; toast.hidden = false;
+    toastTimer = setTimeout(() => { if (toast.matches(":hover") || toast.contains(document.activeElement)) hideLater(); else toast.hidden = true; }, 10000);
+  };
+  function say(message, back) {
+    toastText.textContent = spoken.textContent = message; toast.hidden = false;
     undo.hidden = !back;
-    undo.onclick = () => { toast.hidden = true; back(); };
-    toastTimer = setTimeout(() => { toast.hidden = true; }, 6000);
+    undo.onclick = () => { if (back() !== false) toast.hidden = true; };     // false: too soon, the offer stays
+    hideLater();
   }
 
   const ctx = {
@@ -61,6 +67,7 @@ export function createApp(token) {
     open: (view, target) => { go(view); if (target) views[view].select?.(target); },
     state: () => all,
     visits: () => visits,           // how often another customer was chosen
+    choose,
     failed(id, text) {
       const c = all && all.customers.find(x => x.id === id);
       lost.push({ text: c ? `${c.name}: ${text}` : text });
@@ -72,7 +79,8 @@ export function createApp(token) {
 
   /* ---------- the header ---------- */
   const select = $("customer"), drawUsage = usage($("usage"));
-  select.onchange = () => { choice = select.value; prefs.set("customer", choice); visits++; if (all) lists.setState(all, choice); draw(); };
+  function choose(id) { choice = id; prefs.set("customer", choice); visits++; if (all) lists.setState(all, choice); draw(); }
+  select.onchange = () => choose(select.value);
   function drawCustomers() {
     select.hidden = !all.customers.length;
     const options = [["", "All customers"], ...all.customers.map(c => [c.id, c.name])];

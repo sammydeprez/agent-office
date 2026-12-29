@@ -53,6 +53,9 @@ export function once(host, facts, make) {      // redraws only when something ch
   if (drawn.get(host) !== sig) { drawn.set(host, sig); host.replaceChildren(...make()); }
 }
 export function place(host, nodes) {           // a node that is already in the right place is not touched
+  const focused = document.activeElement;
   for (const old of [...host.children]) if (!nodes.includes(old)) old.remove();
   nodes.forEach((n, i) => { if (host.children[i] !== n) host.insertBefore(n, host.children[i] || null); });
+  // moving a node takes the focus from it
+  if (focused && focused !== document.activeElement && focused.isConnected && host.contains(focused)) focused.focus({ preventScroll: true });
 }
