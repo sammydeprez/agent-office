@@ -1027,16 +1027,53 @@ def wants_answer(item):
 
 
 PROMPT_MARKS = " ●⏺❯>│•*-"
+MARKED = ("❯", "›", ">")       # how a line of the user, or the chosen line of a menu, starts
+OUTPUT = ("●", "⏺", "•")       # how a line of the agent starts
+BLOCK_RE = re.compile(r"^([●⏺•⎿✻]|[-*]\s|\d[.)]\s)")       # a line that starts a paragraph of its own
+BORDER_RE = re.compile(r"^([╭╮╰╯┌┐└┘├]|[─━═╌-]{10,})")
+
+
+def agent_lines(item):
+    """The lines of a question's screen without what the user typed: all up to and with his last sent
+    prompt, and an unsent text in the input box. A box's side borders are taken off."""
+    lines = [re.sub(r"^\s*[│┃] ?", "", l).rstrip(" \t│┃") for l in (item.get("screen") or "").splitlines()]
+    if item.get("viewOnly"):                 # the agent's message as a hook gave it: there is no prompt in it
+        return lines
+    sent = [i for i, l in enumerate(lines) if PROMPT_RE.match(l) and l.startswith(MARKED) and not OPTION_RE.match(l)]
+    if sent:
+        last = sent[-1]
+        boxed = last and BORDER_RE.match(lines[last - 1].lstrip())
+        # Codex's input box has no border: it is the one that the agent said nothing after
+        composer = item["kind"] == "reply" and lines[last].startswith("›") and \
+            not any(l.startswith(OUTPUT) for l in lines[last + 1:])
+        if boxed or composer:
+            lines, sent = lines[:last], sent[:-1]
+    if not sent:
+        return lines
+    start = sent[-1] + 1
+    while start < len(lines) and lines[start][:1].isspace() and lines[start].strip() \
+            and not BLOCK_RE.match(lines[start].strip()):       # his prompt goes on
+        start += 1
+    return lines[start:]
 
 
 def question_title(item) -> str:
-    """One line for a question in a list: the last line of its screen that asks something, without
-    prompt marks. It is terminal text, so it is never put in a push."""
-    for line in reversed((item.get("screen") or "").splitlines()):
-        line = line.rstrip(" \t│")          # also the right side of a box around a prompt
-        if line.endswith("?"):
-            title = line.strip().lstrip(PROMPT_MARKS)
-            return title if len(title) <= 140 else title[:139] + "…"
+    """One line for a question in a list: the last sentence on its screen that asks something. A
+    wrapped one is put together from the lines of its paragraph. It is terminal text, so it is never
+    put in a push."""
+    paragraphs = [[]]
+    for line in agent_lines(item):
+        line = line.strip()
+        apart = not line or line.startswith(MARKED) or BORDER_RE.match(line) or TIMER_RE.match(line)
+        if apart or BLOCK_RE.match(line):
+            paragraphs.append([])
+        if not apart:
+            paragraphs[-1].append(line)
+    for paragraph in reversed(paragraphs):
+        for sentence in reversed(re.split(r"(?<=[.!?])\s+", " ".join(paragraph))):
+            if re.search(r"\w.*\?[\"')*_`]*$", sentence):
+                title = sentence[:sentence.rindex("?") + 1].lstrip(PROMPT_MARKS)
+                return title if len(title) <= 140 else title[:139] + "…"
     return "Stopped on a prompt" if item["kind"] == "blocked" else "Waits for your reply"
 
 
@@ -1957,7 +1994,7 @@ def page_files():
     """{address: (file, content type)} of the page's parts. Only what is in these folders when the office
     starts is served, so no address can reach another file."""
     return {f"/{folder}/{f.name}": (f, PAGE_TYPES[f.suffix]) for folder in ("ui", "vendor/fonts")
-            for f in (HERE / folder).glob("*") if f.suffix in PAGE_TYPES and f.is_file()}
+            for f in (HERE / folder).glob("*") if f.suffix in PAGE_TYPES and f.is_file() and not f.is_symlink()}
 
 
 def make_handler(state: State, tailnet: Tailnet):

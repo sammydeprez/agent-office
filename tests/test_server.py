@@ -240,11 +240,11 @@ class QuestionsTest(unittest.TestCase):
 
 
 class TitleTest(unittest.TestCase):
-    def title(self, screen, kind="reply"):
-        return server.question_title({"screen": screen, "kind": kind})
+    def title(self, screen, kind="reply", **more):
+        return server.question_title({"screen": screen, "kind": kind, **more})
 
     def test_question_title(self):
-        self.assertEqual(self.title("● Done.\n\n❯ Shall I merge it?\n"), "Shall I merge it?")
+        self.assertEqual(self.title("❯ Can it be shorter?\n\n● Done.\n\n  Shall I merge it?\n"), "Shall I merge it?")
         self.assertEqual(self.title("│ Do you want to proceed?   │\n❯ 1. Yes\n  2. No", "blocked"), "Do you want to proceed?")
         self.assertEqual(self.title("kubectl rollout restart", "blocked"), "Stopped on a prompt")
         self.assertEqual(self.title("● Done."), "Waits for your reply")
@@ -253,6 +253,43 @@ class TitleTest(unittest.TestCase):
         self.assertEqual(self.title("x" * 200 + "?"), "x" * 139 + "…")
         self.assertEqual(self.title("x" * 139 + "?"), "x" * 139 + "?")
         self.assertEqual(self.title("Ship it?\nOr wait a day?\nBoth work."), "Or wait a day?")
+
+    def test_his_own_text_is_never_a_title(self):
+        rule = "─" * 40
+        answered = "❯ Can you make the report shorter, or is\n  that hard?\n\n● Done, two pages now. Let me know if not.\n"
+        for screen in (answered, "> Why does it fail?\n● A missing import. Fixed.", "  > Shall I quote this?\n● Sent."):
+            self.assertEqual(self.title(screen), "Waits for your reply", screen)
+        self.assertEqual(self.title("❯ Can you clean the build folder?\nDelete 14 files? [y/N]", "blocked"), "Delete 14 files?")
+        # his unsent text at the bottom does not hide what the agent asked above it
+        for typed in ("❯\xa0", "❯ and what about the\n  tests, are they green?"):
+            screen = f"❯ Tidy up.\n\n● Shall I merge it?\n\n✻ Worked for 54s\n{rule}\n{typed}\n{rule}\n  ? for shortcuts"
+            self.assertEqual(self.title(screen), "Shall I merge it?", typed)
+        boxed = f"● Shall I merge it?\n╭{rule}╮\n│ > is it safe?   │\n╰{rule}╯"
+        self.assertEqual(self.title(boxed), "Shall I merge it?")
+        permission = (f"❯ Clean up?\n\n● Bash(rm -rf build)\n{rule}\n Bash command\n\n   rm -rf build\n\n"
+                      " Do you want to proceed?\n ❯ 1. Yes\n   2. No, and say what to do (esc)")
+        self.assertEqual(self.title(permission, "blocked"), "Do you want to proceed?")
+        codex = "› Why does the build fail?\n\n• A missing import. Shall I add it?\n"
+        composer = "\n› Or is it the cache?\n\n  ⏎ send   ctrl+j newline"
+        self.assertEqual(self.title(codex, tool="codex"), "Shall I add it?")
+        self.assertEqual(self.title(codex + composer, tool="codex"), "Shall I add it?")
+        self.assertEqual(self.title("› Why?\n\n• Fixed.\n" + composer, tool="codex"), "Waits for your reply")
+        approval = ("› run the tests?\n\n  Would you like to run this command?\n\n  $ npm test\n\n"
+                    "› 1. Yes, proceed (y)\n  2. No (esc)")
+        self.assertEqual(self.title(approval, "blocked", tool="codex"), "Would you like to run this command?")
+        # a hook gives the agent's message alone: a quote in it is no prompt of his
+        self.assertEqual(self.title("Shall I send this?\n\n> Hi Anna, it is live.", viewOnly=True), "Shall I send this?")
+
+    def test_a_wrapped_question_is_put_together(self):
+        wrapped = ("● Done.\n\n  Do you want me to merge this into main now, or wait until the release branch has been\n"
+                   "  cut?\n")
+        self.assertEqual(self.title(wrapped), "Do you want me to merge this into main now, or wait until the release branch has been cut?")
+        self.assertEqual(self.title("│ Do you want to allow Claude to fetch │\n│ docs.example.com? │", "blocked"),
+                         "Do you want to allow Claude to fetch docs.example.com?")
+        self.assertEqual(self.title("All tests pass. " * 12 + "Shall I merge it? (yes/no)"), "Shall I merge it?")
+        self.assertEqual(self.title("● **Shall I merge it?**"), "Shall I merge it?")
+        for above in ("A heading\n\n", "- a point\n● ", "─" * 20 + "\n"):
+            self.assertEqual(self.title(above + "Shall I merge it?"), "Shall I merge it?", above)
 
     def test_titles_are_never_in_a_push(self):
         old = dict(server.CONFIG["notify"])
@@ -1571,6 +1608,8 @@ class HttpTest(OfficeOverHttp):
                   "/vendor/fonts/a.woff2": "font/woff2"}
         for name in (*served, "/ui/notes.json", "/ui/sub/deep.js", "/vendor/fonts/OFL.txt"):
             (base / name[1:]).write_text(name)
+        (base / "secret.json").write_text("not part of the page")
+        (base / "ui" / "link.js").symlink_to("../secret.json")
         with mock.patch.object(server, "HERE", base):
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(self.state, server.Tailnet(False)))
         self.addCleanup(httpd.server_close)
@@ -1588,7 +1627,7 @@ class HttpTest(OfficeOverHttp):
         for name, ctype in served.items():
             self.assertEqual(get(name), (200, ctype, name.encode()))
         for name in ("/ui/notes.json", "/ui/sub/deep.js", "/vendor/fonts/OFL.txt", "/vendor/fonts/x", "/ui/later.js",
-                     "/ui/", "/ui/../server.py", "/ui/%2e%2e/config.json"):
+                     "/ui/link.js", "/ui/", "/ui/../server.py", "/ui/%2e%2e/config.json"):
             self.assertEqual(get(name)[0], 404, name)
 
     def test_unknown_file_is_not_served(self):
