@@ -129,8 +129,8 @@ def _names(customer, sources):
     return [n for n in sources if n == "boards"] + [n for n in customer["sources"] if n != "boards"]
 
 
-def _failed(store, now, name, wrong, result):
-    store.source_failed(name, wrong, now)
+def _failed(store, now, name, wrong, result, position=None):
+    store.source_failed(name, wrong, now, position)
     result["failed"].append(name)
 
 
@@ -159,6 +159,7 @@ def _collect(customer, store, now, sources, names, result):
     """{name: (records, position, meta)} of the sources that worked."""
     before, collected = store.sources(), {}
     for name in names:
+        learned = None
         known = [i["thread"] for i in store.items(math.inf) if i["source"] == name]
         if name == "jira" and "boards" in collected:
             known += _board_tickets(store, collected["boards"][0])
@@ -169,10 +170,10 @@ def _collect(customer, store, now, sources, names, result):
             collected[name] = sources[name](customer, position, now, tuple(dict.fromkeys(known)))
             continue
         except SourceError as e:
-            wrong = str(e)
+            wrong, learned = str(e), e.position
         except Exception as e:              # only its type: the text could quote a message
             wrong = "%s failed (%s)" % (name, type(e).__name__)
-        _failed(store, now, name, wrong, result)
+        _failed(store, now, name, wrong, result, learned)
     return collected
 
 

@@ -31,11 +31,12 @@ _numbers = itertools.count(1)
 
 
 class SourceError(Exception):
-    """Its text is safe to show on the page. status is the HTTP status, when there was one."""
+    """Its text is safe to show on the page. status is the HTTP status, when there was one. position: what the
+    source learned although it returns nothing; the next run gets it."""
 
-    def __init__(self, text, status=None):
+    def __init__(self, text, status=None, position=None):
         super().__init__(text)
-        self.status = status
+        self.status, self.position = status, position
 
 
 class NoAnswer(SourceError):

@@ -4,7 +4,8 @@ Reading each conversation on its own takes over an hour a day because of Slack's
 returns the whole workspace, so the query leaves out busy channels that are not mine.
 
 When the time is up, the days that are complete are returned and the next run goes on after them. Meta
-"incomplete" then says so, and also how many messages could not be read.
+"incomplete" then says so, and also how many messages could not be read. When not even one day is complete,
+nothing is returned, but the channels to leave out are kept, so that the next run gets further.
 """
 import json
 import re
@@ -24,6 +25,7 @@ TRIES, WAIT = 3, 35         # when Slack limits the requests
 PAGE = 16                   # messages; Composio cuts off the answer to a much bigger page
 PAGES = 100                 # Slack's search gives no page after this one
 LEFT_OUT = 30               # channels in one query
+STARTS = 5                  # times a day that the pages can hold starts over because channels can be left out
 SHIFTS = 2                  # times a day starts over because a message was deleted meanwhile
 MENTIONS = 20               # different people in one message; with more of them nobody is looked up for it
 RESERVE = 180               # seconds to finish a day in: enough for one call that is slow or limited
@@ -46,29 +48,32 @@ def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tup
             slack.leave_out(cid, name)
         # Slack ends a day at another hour than this computer, so late messages are filed under tomorrow
         day, last = date.fromtimestamp(since), date.fromtimestamp(now) + timedelta(days=1)
-        records, done, unread = [], None, []
+        records, done, unread, hidden = [], None, [], 0
         try:
             while day <= last:          # everything a day needs is asked for before the next one starts
                 slack.read_day(day)
                 slack.read_older_threads()
-                records, done, unread = slack.records(), day, list(slack.unread.values())
+                records, done, unread, hidden = slack.records(), day, list(slack.unread.values()), slack.hidden
                 slack.first_day = False
                 day += timedelta(days=1)
-        except _TimeUp:
+        except _TimeUp as e:
             if done is None:
+                slack.prefer_busy(slack.others)
+                e.position = slack.position(since)
                 raise
         # the next run reads the last day again: Slack can find a message some time after it was sent
         following, missing = now - DAY, []
         if done < last:
             following = min(following, datetime.combine(done + timedelta(days=1), datetime.min.time()).timestamp())
             missing.append("Slack is read up to %d %s, the rest follows at the next check" % (done.day, done.strftime("%B")))
+        if hidden:
+            missing.append("Slack counts %d message%s that it does not show" % (hidden, "" if hidden == 1 else "s"))
         count = sum(n for n, _ in unread)
         if count:
             missing.append("%s%d Slack message%s could not be read" % (
                 "" if all(exact for _, exact in unread) else "At least ", count, "" if count == 1 else "s"))
         meta = {"slack_channels": channels, **({"incomplete": ". ".join(missing)} if missing else {})}
-        busy = {cid: slack.busy.get(cid, 0) for cid in slack.left_out}
-        return records, json.dumps({"from": following, "left_out": slack.left_out, "busy": busy}), meta
+        return records, slack.position(following), meta
 
 
 def _position(position, now):
@@ -114,8 +119,10 @@ class _Slack:
         self.deadline = monotonic() + LIMIT
         self.mine, self.my_names = set(), {}        # ids, name -> the ids that have it
         self.left_out, self.busy = {}, {}           # id -> name, id -> the most messages seen in a day
+        self.others = Counter()     # (channel, name) -> messages that are not mine, in the reading that goes on
         self.found = {}         # (channel, ts) -> message, of my conversations that are switched on
         self.unread = {}        # day or older thread -> (how many messages could not be read, whether that is all)
+        self.hidden = 0         # messages that Slack counts and does not show
         self.fetched = set()    # older threads
         self.users = {}         # id -> (name, whether it is a bot); no name when Slack does not know him
         self.renamed = set()    # channels that got another name in left_out on the day that is read
@@ -146,7 +153,7 @@ class _Slack:
 
     def check_time(self, more):
         if more >= self.time_left():
-            raise _TimeUp("took longer than %d minutes, so nothing was saved" % (LIMIT // 60))
+            raise _TimeUp("took longer than %d minutes, so no message was saved" % (LIMIT // 60))
 
     def pages(self, tool, arguments, name):
         """All pages of a list, one by one. AnswerTooBig when even one row is too much."""
@@ -228,7 +235,7 @@ class _Slack:
     def prefer_busy(self, others):
         """When all places are taken, the busiest channels get them. True when that changed something."""
         changed = False
-        for (cid, name), count in others.most_common():
+        for (cid, name), count in others.most_common() if len(self.left_out) >= LEFT_OUT else ():
             if self.can_leave_out(cid, name):
                 least = min(self.left_out, key=lambda c: self.busy.get(c, 0))
                 if count <= self.busy.get(least, 0):
@@ -237,24 +244,36 @@ class _Slack:
                 self.left_out[cid], changed = name, True
         return changed
 
+    def position(self, since):
+        busy = {cid: self.busy.get(cid, 0) for cid in self.left_out}
+        return json.dumps({"from": since, "left_out": self.left_out, "busy": busy})
+
     # --- messages
 
     def read_day(self, day):
         """Remember all messages of a day, and count what could not be read: the last pages of a very busy day,
-        a message that is too big, a page that came up short. It starts over only when there is time for that."""
-        shifts, better, self.renamed = 0, False, set()
+        a message that is too big. It starts over only when there is time for that, and for channels to leave out
+        only when that saves at least half of what is left to read, or gets a day that is too long within the pages."""
+        starts, shifts, better, self.renamed = 0, 0, False, set()
+        reach = 2 * PAGE * PAGES            # messages that the pages hold, from both ends
         while True:
-            seen, others, total, skipped, moved, again = set(), Counter(), None, 0, 0, False
-            before = self.time_left()
+            seen, total, skipped, moved, hidden, far, near, again = set(), None, 0, 0, 0, 0, 0, False
+            others = self.others = Counter()
+            out, before = dict(self.left_out), self.time_left()
 
             def enough():               # for all pages, at the speed of this reading
-                pages = min(total, 2 * PAGE * PAGES) / max(1, len(seen))
+                pages = min(total, reach) / max(1, len(seen))
                 return self.time_left() > 1.2 * pages * (before - self.time_left()) + RESERVE
+
+            def shorter():              # as far as what was seen says something about the rest
+                gone = sum(n for (cid, name), n in others.items() if self.left_out.get(cid) == name != out.get(cid))
+                rest = total * (1 - gone / max(1, len(seen)))
+                return gone and (2 * rest < total - len(seen) or rest <= reach < total)
             # one query for the whole reading, also when a channel is left out meanwhile: its pages would shift
-            query = " ".join(["on:%s" % day] + ["-in:#" + name for name in self.left_out.values()])
+            query = " ".join(["on:%s" % day] + ["-in:#" + name for name in out.values()])
             for order in ("asc", "desc"):           # from the other end as well when the pages run out
                 start, size = 0, PAGE               # start is always a whole number of pages
-                while not again and start // size < PAGES and (total is None or start < total and len(seen) < total):
+                while not again and start // size < PAGES and (total is None or start < total - near and len(seen) < total):
                     try:
                         got = self.call("SLACK_SEARCH_MESSAGES", {"query": query, "count": size, "page": start // size + 1,
                                                                   "sort": "timestamp", "sort_dir": order})["messages"]
@@ -262,33 +281,43 @@ class _Slack:
                         if size > 1 and start // (size // 2) < PAGES:
                             size //= 2
                             continue
-                        skipped += size         # one message, or a few that no smaller page can reach
+                        skipped += size         # one message, or a few that no smaller page can reach from this end
+                        far = far or (start if size > 1 else 0)
                     else:
                         if type(got["total"]) is not int:
                             raise ValueError("not a number")
                         fewer = 0 if total is None else max(0, total - got["total"])
                         moved, total = moved + fewer, got["total"]
-                        first = order == "asc" and start < PAGE     # starting over costs hardly more than going on
-                        again = self.keep(got["matches"], seen, others) and (first or enough())
+                        hidden += max(0, min(size, total - start) - len(got["matches"]))
+                        self.keep(got["matches"], seen, others)
                         if fewer and shifts < SHIFTS and enough():      # one was deleted, and the rest moved up
                             shifts, again = shifts + 1, True
                     start += size
+                    # a day that is too long may start over more often: each time takes a channel that was not left out yet
+                    if start % PAGE == 0 and total is not None and (starts < STARTS or total > reach) and shorter():
+                        # after the first page it costs hardly more than going on
+                        if order == "asc" and start == PAGE or enough():
+                            starts, again = starts + 1, True
                     while size < PAGE and start % (size * 2) == 0:
                         size *= 2
-                if again or total is None or start >= total:
+                if again or total is None or start >= total and not (far and enough()):
                     break
+                near = far                      # what comes before those few is read
             if again:
                 continue
             unread = skipped if total is None else max(0, total - len(seen)) + moved
-            # once more, when there were too many messages and busier channels can be left out
-            if self.prefer_busy(others) and unread and start // size >= PAGES and not better and enough():
+            # once more, when some were out of reach and other or busier channels can be left out
+            changed = self.prefer_busy(others) or self.left_out != out
+            if changed and unread and (far or start // size >= PAGES) and not better and enough():
                 better = True
                 continue
-            self.unread[day] = unread, total is not None
+            hidden = min(hidden, max(0, unread - skipped - moved))
+            self.hidden += hidden
+            self.unread[day] = unread - hidden, total is not None
             return
 
     def keep(self, matches, seen, others):
-        """Remember the messages that are mine to read. True when another query would be better from now on.
+        """Remember the messages that are mine to read, and leave out the other channels from the next query on.
         seen: what this query gave; others: messages per channel."""
         page = Counter()
         for match in matches:
@@ -312,7 +341,8 @@ class _Slack:
             if cid not in self.renamed and self.left_out.get(cid, name) != name:
                 self.renamed.add(cid)
                 del self.left_out[cid]          # leave_out decides about the new name
-        return any([self.leave_out(cid, name) for (cid, name), _ in page.most_common()])
+        for (cid, name), _ in page.most_common():
+            self.leave_out(cid, name)
 
     def add(self, cid, chat, message):
         ts, thread = _checked(TS, message["ts"]), message.get("thread_ts")

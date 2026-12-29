@@ -417,11 +417,12 @@ class Store:
     def source_ok(self, name, position, now) -> None:
         self.db.execute("INSERT OR REPLACE INTO sources (name, ok_at, position) VALUES (?, ?, ?)", (name, now, position))
 
-    def source_failed(self, name, error, now) -> None:
+    def source_failed(self, name, error, now, position=None) -> None:
+        """position: only when the source learned something for the next run."""
         with self.transaction():
             self.db.execute("INSERT OR IGNORE INTO sources (name) VALUES (?)", (name,))
-            self.db.execute("UPDATE sources SET error = ?, failed_since = COALESCE(failed_since, ?) WHERE name = ?",
-                            (error, now, name))
+            self.db.execute("UPDATE sources SET error = ?, failed_since = COALESCE(failed_since, ?), "
+                            "position = COALESCE(?, position) WHERE name = ?", (error, now, position, name))
 
     def sources(self) -> dict:
         return {r["name"]: {k: r[k] for k in ("ok_at", "position", "error", "failed_since")}
