@@ -1211,6 +1211,8 @@ const mine = { id: "d1", name: "iPhone", added: NOW, lastSent: null, lastError: 
 const SUB = { endpoint: "https://web.push.apple.com/old", key: KEY_BYTES };
 const pushBox = page => page.view("settings").querySelector(".push");
 const pushSays = page => pushBox(page).querySelector("p").textContent;
+// the line that a screen reader reads out: it has to be there before the text comes
+const told = (page, n = 0) => pushBox(page).querySelectorAll("p").filter(p => p.getAttribute("role") === "status" && p.offsetParent)[n].textContent;
 const shownButtons = page => pushBox(page).querySelector(".do").querySelectorAll("button").filter(b => b.offsetParent).map(b => b.textContent);
 
 test("settings_says_in_one_sentence_how_notifications_stand", async () => {
@@ -1219,14 +1221,15 @@ test("settings_says_in_one_sentence_how_notifications_stand", async () => {
   for (const [what, options, words, buttons] of [
     ["off", { ...iphone, device: fakeDevice(), push: stands() }, /^Off\. Turn it on/, ["Turn on"]],
     ["on", { ...iphone, device: there(), push: stands(on) }, /^On\. This device tells you/, ["Send a test", "Turn off"]],
-    ["failed", { ...iphone, device: there(), push: stands({ this: { ...mine, lastError: "The push service refused it (403)." } }) },
-      /did not arrive: The push service refused it \(403\)/, ["Send a test", "Turn off"]],
-    ["in Safari", { device: { ...fakeDevice(), PushManager: undefined }, push: stands() }, /only from the Home Screen\. In Safari, tap Share/, []],
-    ["blocked", { ...iphone, device: fakeDevice({ permission: "denied" }), push: stands() }, /iPhone's Settings, under Notifications, Office/, []],
-    ["blocked on a computer", { device: fakeDevice({ permission: "denied", ua: MAC }), push: stands() }, /in the browser's settings/, []],
-    ["package missing", { ...iphone, device: fakeDevice(), push: stands({ key: "", missing: true }) }, /package is missing/, []],
+    ["failed", { ...iphone, device: there(), push: stands({ this: { ...mine, lastError: "The push service refused it (error 403)." } }) },
+      /did not arrive\. The push service refused it \(error 403\)\. Send a test to try again\.$/, ["Send a test", "Turn off"]],
+    ["in Safari", { device: { ...fakeDevice(), PushManager: undefined }, push: stands() }, /only from the Home Screen\. In Safari, tap Share \(it can be behind the … button\)/, []],
+    ["blocked", { ...iphone, device: fakeDevice({ permission: "denied" }), push: stands() }, /iPhone's Settings, under Notifications, Office/, ["Check again"]],
+    ["blocked on a computer", { device: fakeDevice({ permission: "denied", ua: MAC }), push: stands() }, /in the browser's settings/, ["Check again"]],
+    ["package missing", { ...iphone, device: fakeDevice(), push: stands({ key: "", missing: true }) }, /package is missing/, ["Check again"]],
     ["another browser", { push: stands() }, /cannot receive notifications/, []],
-    ["file unreadable", { ...iphone, device: fakeDevice(), push: stands({ key: "", error: "data/push.json cannot be read (PermissionError)." }) }, /cannot be read/, []]]) {
+    ["file unreadable", { ...iphone, device: fakeDevice(), push: stands({ key: "", error: "data/push.json cannot be read." }) }, /cannot be read/, ["Check again"]],
+    ["no answer", { ...iphone, device: fakeDevice(), push: () => ({ ok: false, error: "Server not reachable" }) }, /did not say how it stands/, ["Check again"]]]) {
     const page = await open("settings", options);
     assert.match(pushSays(page), words, what);
     assert.deepEqual(shownButtons(page), buttons, what);
@@ -1247,18 +1250,65 @@ test("permission_is_asked_on_the_tap_and_turning_off_takes_it_all_back", async (
   assert.deepEqual(device.log, ["asked", "register /sw.js", "subscribe"]);
   assert.deepEqual(page.posted, [["/api/push/subscribe", { endpoint: known, keys: { p256dh: "p", auth: "a" }, name: "iPhone", was: "" }]]);
   assert.match(pushSays(page), /^On\./);
-  await press(page, pushBox(page), "Send a test");
+  const focus = () => document.activeElement.textContent;
+  assert.deepEqual([focus(), told(page)], ["Send a test", "Turned on."]);
+  const sending = press(page, pushBox(page), "Send a test");
+  assert.deepEqual([told(page), document.activeElement.disabled], ["Sending…", false], "a button that goes off would drop the focus");
+  await sending;
   assert.deepEqual(page.posted.at(-1), ["/api/push/test", { id: "d1" }]);
+  assert.deepEqual([focus(), told(page)], ["Send a test", "Sent. It should show within a few seconds."]);
   await press(page, pushBox(page), "Turn off");
   assert.deepEqual(device.log.slice(3), ["unsubscribe", "unregister"]);
   assert.deepEqual(page.posted.at(-1), ["/api/push/remove", { id: "d1" }]);
   assert.match(pushSays(page), /^Off\./);
+  assert.deepEqual([focus(), told(page)], ["Turn on", "Turned off."]);
   assert.equal(localStorage.getItem("office.push"), "");
 
   const refused = fakeDevice({ answer: "denied" }), other = await open("settings", { installed: "iphone", device: refused, push: stands() });
+  const waits = pushBox(other).querySelectorAll("p").filter(p => p.getAttribute("role") === "status");
+  assert.deepEqual(waits.map(p => [p.textContent, p.offsetParent !== null, p.className]), Array(3).fill(["", true, ""]), "there, and empty: .err:empty is not shown");
   await press(other, pushBox(other), "Turn on");
   assert.deepEqual([refused.log, other.posted], [["asked"], []]);
   assert.match(pushSays(other), /^Blocked/);
+  assert.deepEqual([focus(), told(other)], ["Check again", "Not turned on: notifications are blocked."]);
+});
+
+test("what_was_put_right_elsewhere_shows_at_once_and_turns_nothing_on", async () => {
+  const back = async page => { page.fire("visibilitychange"); await page.settle(); };
+  const device = fakeDevice({ permission: "denied" });
+  let answer = stands();
+  const page = await open("settings", { installed: "iphone", device, push: () => answer() });
+  assert.match(pushSays(page), /^Blocked/);
+  device.Notification.permission = "default";
+  await back(page);
+  assert.match(pushSays(page), /^Off\./);
+  answer = stands({ key: "", missing: true });
+  await back(page);
+  assert.match(pushSays(page), /package is missing/);
+  await press(page, pushBox(page), "Check again");
+  assert.match(told(page), /^Checked at \d\d:\d\d: nothing changed\.$/);
+  assert.equal(document.activeElement.textContent, "Check again");
+  answer = stands();
+  await press(page, pushBox(page), "Check again");
+  assert.match(pushSays(page), /^Off\./);
+  assert.deepEqual([document.activeElement.textContent, told(page)], ["Turn on", "That is solved. You can turn them on here."]);
+  answer = stands({ note: "The office uses version 1 of the package." });
+  await back(page);
+  assert.match(pushBox(page).textContent, /The office uses version 1 of the package\./);
+  assert.deepEqual([device.log, page.posted], [[], []]);
+});
+
+test("a_test_that_fails_gives_its_reason_once", async () => {
+  const why = "The push service refused it (error 403).";
+  let last = "";
+  const page = await open("settings", { installed: "iphone", device: fakeDevice({ permission: "granted", sub: SUB }), push: () => stands({ this: { ...mine, lastError: last } })() });
+  page.answer = { ok: false, error: why }; last = why;
+  await press(page, pushBox(page), "Send a test");
+  assert.equal(pushBox(page).textContent.split(why).length, 2);
+  assert.equal(told(page), "The test did not arrive.");
+  page.answer = { ok: false, error: "Server not reachable" };
+  await press(page, pushBox(page), "Send a test");
+  assert.equal(told(page), "Server not reachable", "another reason is said");
 });
 
 test("a_device_that_was_on_is_registered_again_without_a_word_and_no_other", async () => {
@@ -1283,18 +1333,55 @@ test("a_device_that_was_on_is_registered_again_without_a_word_and_no_other", asy
 });
 
 test("other_devices_have_a_remove_and_the_switch_says_when_it_was_not_saved", async () => {
-  const others = [{ id: "d2", name: "Mac", added: NOW, lastSent: NOW - 7200, lastError: "The push service refused it (500)." }];
-  const page = await open("settings", { installed: "iphone", device: fakeDevice(), push: stands({ others }) });
-  assert.match(pushBox(page).textContent, /Other devicesMaclast sent 2 h agoThe push service refused it \(500\)\.Remove/);
+  const phone = (id, more) => ({ id, name: "iPhone", added: NOW - 25 * 86400, lastSent: null, lastError: "", ...more }), added = NOW => new Date(NOW * 1000).toLocaleDateString([], { day: "numeric", month: "short" });
+  let others = [phone("d2", { lastSent: NOW - 7200, lastError: "The push service refused it (error 500)." }), phone("d3", { added: NOW })];
+  const page = await open("settings", { installed: "iphone", device: fakeDevice(), push: () => stands({ others })() });
+  const first = `added ${added(NOW - 25 * 86400)}, last sent 2 h ago`;
+  assert.ok(pushBox(page).textContent.includes(`Other devicesiPhone${first}The push service refused it (error 500).Remove`), pushBox(page).textContent);
+  assert.deepEqual(page.buttons(pushBox(page), "Remove").map(b => b.getAttribute("aria-label")), [`Remove iPhone, ${first}`, `Remove iPhone, added ${added(NOW)}, nothing sent yet`]);
+  page.answer = { ok: false, error: "no" };
   await press(page, pushBox(page), "Remove");
-  assert.deepEqual(page.posted, [["/api/push/remove", { id: "d2" }]]);
-  const box = pushBox(page).querySelector("input");
+  assert.deepEqual([told(page, 1), document.activeElement.getAttribute("aria-label")], ["iPhone was not removed: no", `Remove iPhone, ${first}`]);
+  later(page);
+  page.answer = { ok: true };
+  const rest = others.slice(1);
+  let button = page.buttons(pushBox(page), "Remove")[0];
+  others = rest;
+  page.click(button); await page.settle();
+  assert.deepEqual(page.posted.at(-1), ["/api/push/remove", { id: "d2" }]);
+  assert.equal(told(page, 1), "iPhone removed. It gets no notifications until you turn them on there again.");
+  assert.match(document.activeElement.getAttribute("aria-label"), /nothing sent yet/, "to the next one");
+  later(page);
+  [button] = page.buttons(pushBox(page), "Remove");
+  others = [];
+  page.click(button); await page.settle();
+  assert.equal(document.activeElement.textContent, "This device");
+  assert.match(told(page, 1), /^iPhone removed/, "also after the last one");
+
+  // one switch for all devices
+  const box = pushBox(page).querySelector("input"), words = () => pushBox(page).textContent.split("All devices")[1];
   assert.equal(box.checked, true);
+  assert.match(words(), /^Show the question in the notificationAlso on the lock screen, where others can read it\./);
   page.answer = { ok: false, error: "no" };
   box.checked = false; await box.onchange(); await page.settle();
   assert.deepEqual(page.posted.at(-1), ["/api/push/detail", { on: false }]);
   assert.equal(box.checked, true);
-  assert.match(pushBox(page).textContent, /Not saved: no/);
+  assert.equal(told(page, 2), "Not saved: no");
+  page.answer = { ok: true };
+  box.checked = false; await box.onchange(); await page.settle();
+  assert.deepEqual([box.checked, told(page, 2)], [false, "Saved."]);
+  assert.match(words(), /It only says that an agent is waiting for you\./);
+});
+
+test("notifications_stand_after_the_look_and_say_when_each_comes_twice", async () => {
+  const twice = "With both on, you get each question twice.";
+  for (const [enabled, more, expected] of [[true, { this: mine }, true], [true, { others: [mine] }, true], [true, {}, false], [false, { this: mine }, false]]) {
+    const page = await open("settings", { state: made(d => ({ ...d, notify: { enabled, topic: "x" } })), installed: "iphone",
+      device: fakeDevice({ permission: "granted", sub: SUB }), push: stands(more) });
+    const settings = page.view("settings"), line = settings.querySelectorAll("p").find(p => p.textContent === twice);
+    assert.equal(!!line?.offsetParent, expected);
+    assert.deepEqual(settings.querySelectorAll("h2").slice(0, 2).map(x => x.textContent), ["Look", "Notifications"]);
+  }
 });
 
 test("a_tap_on_a_notification_opens_the_question_and_keeps_what_is_half_typed", async () => {
@@ -1338,11 +1425,17 @@ test("the_icon_has_the_number_that_the_page_shows", async () => {
   assert.deepEqual([set.at(-1), page.ids.badge.textContent], [1, "1"]);
   await page.next(d => ({ ...d, questions: { open: [], history: [] } }));
   assert.deepEqual([set.at(-1), page.ids.badge.textContent], [0, ""]);
+  // of all customers, whatever is chosen, and also when one list is not complete
+  const failed = id => ({ ...emptyList(id), sources: [{ name: "slack", okAt: null, error: "refused" }] });
+  const chosen = await open("office", { device, customer: "globex", list: failed });
+  assert.deepEqual([set.at(-1), chosen.ids.badge.textContent], [1, "?"]);
+  await chosen.next(d => ({ ...d, questions: { open: [], history: [] } }));
+  assert.equal(set.at(-1), 0);
   // while the lists are still being read there is no number to set
   const none = [], slow = fakeDevice();
   Object.assign(slow.navigator, { setAppBadge: async n => { none.push(n); }, clearAppBadge: async () => { none.push(0); } });
-  await open("office", { device: slow, list: () => null });
-  assert.ok(!none.includes(0), "a number that is not sure never clears the icon");
+  await open("office", { device: slow, list: () => new Promise(() => {}) });
+  assert.deepEqual(none, [], "a number that is still being counted never clears the icon");
 });
 
 // sw.js as a browser runs it. pages: the windows of the office that are open.
@@ -1378,6 +1471,7 @@ test("a_tap_goes_to_the_open_app_and_else_opens_it", async () => {
   assert.deepEqual(got, [[front.url, "#inbox/a1"], [front.url, "focus"]]);
   assert.deepEqual(await worker({ pages: [away] }).tap(at), [["close"], ["open", at]]);
   assert.deepEqual(await worker().tap("https://evil.example/"), [["close"]]);
+  assert.deepEqual(await worker().tap("http://[x"), [["close"], ["open", "https://office.example/#inbox"]], "one that cannot be read");
   const stuck = page("https://office.example/", { focus: async () => { throw new Error("no"); } });
   assert.deepEqual(await worker({ pages: [stuck] }).tap(at), [["close"]], "also when the browser does not bring it to the front");
 });

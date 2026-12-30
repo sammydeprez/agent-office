@@ -337,15 +337,24 @@ class QuestionsTest(unittest.TestCase):
                 self.assertEqual(self.typed, [("keys", "t1", key)] if typed else [])
 
     def test_trust_in_a_folder_is_only_given_in_the_terminal(self):
-        for menu in (["\u276f No, exit", "  Yes, I trust this repository"], ["\u276f 1. Yes, I trust this folder", "  2. No, exit"]):
-            shown = self.stop_on("\n".join([RULE, " Trust this repository?", "", " /w/shop", "", *menu, "", " Enter to confirm \u00b7 Esc to cancel"]))
+        whole = lambda *menu: "\n".join([RULE, " Trust this repository?", "", " /w/shop", "", *menu, "", " Enter to confirm \u00b7 Esc to cancel"])
+        two = lambda asks, yes, no: "\n".join([" " + asks, "", " \u203a 1. " + yes, "   2. " + no, "", "  Press enter to continue"])
+        boxed = two("Do you trust the files in this folder?", "Yes, proceed", "No, exit").split("\n")
+        for screen in (whole("\u276f No, exit", "  Yes, I trust this repository"), whole("\u276f 1. Yes, I trust this folder", "  2. No, exit"),
+                       whole("\u276f 1. Yes, I trust this folder", "  2. No, exit", *[f"status {n}" for n in range(16)]),
+                       whole("\u276f 1. Yes, I trust", "     this folder", "  2. No, exit"),          # a narrow terminal
+                       two("Do you trust the contents of this directory? Working with", "Yes, continue", "No, quit"),
+                       "\n".join(["\u256d" + "\u2500" * 50 + "\u256e", *["\u2502" + l.ljust(50) + "\u2502" for l in boxed], "\u2570" + "\u2500" * 50 + "\u256f"])):
+            shown = self.stop_on(screen)
             self.assertEqual((shown["trust"], shown["options"], shown["title"]), (True, [], "Do you trust this folder?"))
             for key in ("enter", "1", "esc"):
                 self.assertFalse(self.press(shown, key)[0])
             with mock.patch.dict(server.CONFIG["notify"], ntfy_url="https://ntfy.example/x", link="https://o.example"):
                 self.assertEqual(server.Notifier().prompt_payload(self.q.items[-1])["actions"], [])
         self.assertEqual(self.typed, [])
-        self.assertFalse(self.stop_on("Do you want to proceed?\n\u276f 1. Yes, and trust this folder\n  2. No")["trust"])
+        for other in ("Do you want to proceed?\n\u276f 1. Yes, and trust this folder\n  2. No", prompt("grep 'Yes, I trust this folder' 'No, exit'"),
+                      two("Do you want to go on?", "Yes, continue", "No, quit")):
+            self.assertFalse(self.stop_on(other)["trust"], other)
 
     def test_a_refused_answer_shows_the_new_prompt(self):
         shown = self.stop_on(prompt("rm -rf build"))

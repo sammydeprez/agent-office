@@ -6,6 +6,7 @@ Most need the package `cryptography`, and are skipped without it. To run them, p
     PYTHONPATH=/tmp/push-lib python3 -m unittest tests.test_push
 """
 import contextlib
+import datetime
 import hashlib
 import hmac
 import http.client
@@ -13,6 +14,8 @@ import io
 import json
 import os
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -71,7 +74,7 @@ class Phone:
 
 
 class Service(BaseHTTPRequestHandler):
-    """The push service. server.says: path -> (status, body), a list of those, or an Event to wait for."""
+    """The push service. server.says: path -> (status, body), a list of those, an Event to wait for, or "drips"."""
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
@@ -82,11 +85,18 @@ class Service(BaseHTTPRequestHandler):
         if isinstance(says, threading.Event):
             says.wait(20)
             says = (201, b"")
+        if says == "drips":                       # a byte now and then, without an end
+            with contextlib.suppress(OSError):
+                for _ in range(100):
+                    self.wfile.write(b"H")
+                    time.sleep(0.05)
+            return
         self.send_response(says[0])
         self.send_header("Location", "/elsewhere")
         self.send_header("Content-Length", str(len(says[1])))
-        self.end_headers()
-        self.wfile.write(says[1])
+        with contextlib.suppress(OSError):        # the office may have hung up by now
+            self.end_headers()
+            self.wfile.write(says[1])
 
     def log_message(self, *args):
         pass
@@ -110,7 +120,7 @@ class WithService(unittest.TestCase):
         self.addCleanup(self.service.server_close)
         self.addCleanup(self.service.shutdown)
 
-        def connect(host):
+        def connect(host, end):
             self.hosts.append(host)
             return http.client.HTTPConnection("127.0.0.1", self.service.server_port, timeout=10)
         for name, value in (("connect", connect), ("RETRY", 0.05)):
@@ -176,6 +186,48 @@ class CryptoTest(unittest.TestCase):
             encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big")), f"{head}.{claims}".encode(), ec.ECDSA(SHA256()))
 
 
+@needs_package
+class ConnectTest(unittest.TestCase):
+    def test_only_to_the_host_that_the_certificate_names_and_past_an_address_that_is_dead(self):
+        ec, _, _ = push.crypto()
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        key, name = ec.generate_private_key(ec.SECP256R1()), x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "web.push.apple.com")])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        made = x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(5) \
+            .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=1)) \
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("web.push.apple.com")]), False).sign(key, hashes.SHA256())
+        with tempfile.TemporaryDirectory() as tmp:
+            file, private = Path(tmp) / "cert.pem", Path(tmp) / "key.pem"
+            file.write_bytes(made.public_bytes(serialization.Encoding.PEM))
+            private.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(file, private)
+            service = ThreadingHTTPServer(("127.0.0.1", 0), Service)
+            service.got, service.says, service.handle_error = [], {}, lambda *a: None
+            service.socket = context.wrap_socket(service.socket, server_side=True)
+            threading.Thread(target=service.serve_forever, daemon=True).start()
+            self.addCleanup(service.server_close)
+            self.addCleanup(service.shutdown)
+            closed = socket.socket()
+            closed.bind(("127.0.0.1", 0))                       # nothing listens there: a Mac lets such a call wait
+            self.addCleanup(closed.close)
+            where = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", at) for at in (closed.getsockname(), service.server_address)]
+            trusts = lambda real=ssl.create_default_context: real(cafile=str(file))
+            log = io.StringIO()
+            with mock.patch.object(push.socket, "getaddrinfo", return_value=where), contextlib.redirect_stderr(log), \
+                    mock.patch.object(push, "TIMEOUT", 1.5):
+                self.assertEqual(push.post(APPLE + "a", b"x", {}), "The push service could not be reached.")          # nobody vouches for it
+                with mock.patch.object(push.ssl, "create_default_context", trusts):
+                    self.assertEqual(push.post("https://other.push.apple.com/a", b"x", {}), "The push service could not be reached.")
+                    self.assertEqual(service.got, [])
+                    self.assertEqual(push.post(APPLE + "a", b"x", {}), "")
+                    with mock.patch.object(push, "TIMEOUT", 0):
+                        self.assertEqual(push.post(APPLE + "a", b"x", {}), "The push service did not answer in time.")
+            self.assertEqual([(path, headers["Host"]) for path, headers, _ in service.got], [("/a", "web.push.apple.com")])
+            self.assertEqual(log.getvalue().count("SSLCertVerificationError"), 2)
+
+
 class MessageTest(unittest.TestCase):
     def test_the_longest_message_fits_in_one_record(self):
         for text in ("😀" * 5000, '"\\' * 5000, "\ud83d" * 5000, "\n\x00\t" * 5000):
@@ -212,29 +264,55 @@ class DevicesTest(WithService):
         count = lambda name: sum(1 for path, _, _ in self.service.got if path == "/" + name)
         until(self, lambda: count("refuses") == count("moved") == count("recovers") == 2 and by()[phones["recovers"].id]["lastSent"])
         until(self, lambda: len(office.devices) == 4)
-        self.assertEqual(by()[phones["refuses"].id]["lastError"], "The push service refused it (403, BadJwtToken).")
-        self.assertEqual(by()[phones["moved"].id]["lastError"], "The push service refused it (307).")
+        self.assertEqual(by()[phones["refuses"].id]["lastError"], "The push service refused it (error 403).")
+        self.assertEqual(by()[phones["moved"].id]["lastError"], "The push service refused it (error 307).")
         self.assertEqual((by()[phones["recovers"].id]["lastError"], by()[phones["fine"].id]["lastError"]), ("", ""))
         time.sleep(0.2)
         self.assertEqual([count(n) for n in ("gone", "never", "refuses", "recovers", "moved", "fine")], [1, 1, 2, 2, 2, 1])
         self.assertNotIn("/elsewhere", [path for path, _, _ in self.service.got])           # no redirect is followed
         self.assertEqual({d["id"] for d in push.Push(self.tmp).devices}, set(by()))
 
-    def test_a_slow_or_broken_device_holds_up_nobody(self):
+    def test_a_slow_or_broken_device_holds_up_nobody_for_long(self):
         office, slow = push.Push(self.tmp), threading.Event()
         self.addCleanup(slow.set)
         self.add(office, "slow")
-        fine = self.add(office, "fine")
-        office.devices[0] = {**office.devices[0]}
+        self.add(office, "drips")
         broken = self.add(office, "broken")
         next(d for d in office.devices if d["id"] == broken.id)["p256dh"] = push.b64(b"\x04" + b"\x01" * 64)       # no point on the curve
-        self.service.says = {"/slow": slow}
-        started = time.time()
-        office.tell("t", "b", badge=lambda: time.sleep(0.2))
-        self.assertLess(time.time() - started, 0.15)                       # nor does the count hold up the office
-        until(self, lambda: self.read(fine))
-        until(self, lambda: any(d["lastError"].startswith("The message could not be made") for d in office.devices))
-        self.assertEqual([d["lastSent"] for d in office.devices if d["endpoint"].endswith("slow")], [None])
+        fine = self.add(office, "fine")
+        self.service.says = {"/slow": slow, "/drips": "drips"}
+        error = lambda name: next(d["lastError"] for d in office.devices if d["endpoint"].endswith(name))
+        with mock.patch.object(push, "TIMEOUT", 0.3):                       # for the whole push, however many bytes come
+            started = time.time()
+            office.tell("t", "b", badge=lambda: time.sleep(0.2))
+            self.assertLess(time.time() - started, 0.15)                    # nor does the count hold up the office
+            until(self, lambda: self.read(fine))
+            self.assertLess(time.time() - started, 2)
+            self.assertEqual([error(n) for n in ("slow", "drips")], ["The push service did not answer in time."] * 2)
+            self.assertEqual(error("broken"), "The message could not be made or sent.")
+            until(self, lambda: not office.working)
+            first = len(self.service.got)
+            office.tell("t", "b")                                           # one that failed the last time comes after the others
+            until(self, lambda: len(self.service.got) > first)
+            self.assertEqual(self.service.got[first][0], "/fine")
+            until(self, lambda: not office.working)
+
+    def test_one_worker_and_a_line_with_an_end(self):
+        office, slow = push.Push(self.tmp), threading.Event()
+        self.addCleanup(slow.set)
+        phone = self.add(office, "slow")
+        self.service.says = {"/slow": [slow, (201, b"")]}
+        before = threading.active_count()
+        office.tell("first", "b")
+        until(self, lambda: self.service.got)
+        for n in range(3 * push.WAITING):
+            office.tell(str(n), "b")
+        self.assertLessEqual(len(office.line), push.WAITING)
+        self.assertLessEqual(threading.active_count() - before, 3)          # the worker, its clock, and the service's own
+        slow.set()
+        until(self, lambda: not office.working)
+        titles = [m["notification"]["title"] for m in self.read(phone)]
+        self.assertEqual(titles, ["first", *map(str, range(2 * push.WAITING, 3 * push.WAITING))])       # the oldest went
 
     def test_a_late_answer_about_an_old_address_does_not_touch_the_new_one(self):
         office = push.Push(self.tmp)
@@ -283,14 +361,21 @@ class DevicesTest(WithService):
         self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
         again = push.Push(self.tmp)
         self.assertEqual((again.key(), again.private), (office.key(), office.private))
+        self.assertEqual(again.status()["note"], "")
+        with mock.patch("cryptography.__version__", "45.0.7"):              # this Python had one of its own
+            self.assertEqual((again.status()["note"], again.status()["missing"]),
+                             (f"The office uses version 45.0.7 of the package for notifications, and was tested with {push.VERSION}.", False))
         self.assertEqual(list(self.tmp.glob("*.tmp")), [])
+        file.chmod(0o644)                                                   # as a copy that was put back can be
+        push.Push(self.tmp)
+        self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
 
     def test_a_damaged_file(self):
         office = push.Push(self.tmp)
         self.add(office)
         file = self.tmp / "push.json"
         good = json.loads(file.read_text())
-        for text in ("{", "[]", "null", json.dumps({**good, "private": "x"}), json.dumps({**good, "public": None}), "\x00\x01"):
+        for text in ("{", "[]", "null", "[" * 200000, '{"private": ' + "[" * 200000, json.dumps({**good, "private": "x"}), json.dumps({**good, "public": None}), "\x00\x01"):
             file.write_text(text)
             fresh = push.Push(self.tmp)
             self.assertEqual((fresh.devices, fresh.unread), ([], ""), text)
@@ -343,26 +428,63 @@ class MissingTest(unittest.TestCase):
         done = subprocess.run([sys.executable, "-c", code], cwd=HERE, capture_output=True, text=True, timeout=60)
         self.assertEqual(done.stdout.split(), ["False", "False"], done.stderr)
 
+    def fake(self, lib, version=None):
+        """A folder with a package that can be imported as the real one."""
+        shutil.rmtree(Path(lib) / "cryptography", ignore_errors=True)
+        part = Path(lib) / "cryptography" / "hazmat" / "primitives"
+        for folder, name, text in ((part / "asymmetric", "ec.py", ""), (part / "asymmetric", "utils.py", "decode_dss_signature = None"),
+                                   (part / "ciphers", "aead.py", "AESGCM = None")):
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text(text)
+        (part.parent.parent / "__init__.py").write_text(f"__version__ = {version or push.VERSION!r}")
+
     def test_install_and_uninstall(self):
+        real, commands = subprocess.run, []
+
+        def run(command, **more):
+            """pip is played, and what looks whether it worked is not."""
+            commands.append((command, more))
+            if "pip" not in command:
+                return real(command, **more)
+            self.assertEqual((os.listdir(more["cwd"]), Path(more["cwd"]) == push.LIB), ([], False))
+            pip()
+            return mock.Mock(returncode=code)
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(push, "LIB", Path(tmp) / "lib"), \
-                mock.patch.object(push.subprocess, "run", return_value=mock.Mock(returncode=0)) as run, \
+                mock.patch.object(push.subprocess, "run", side_effect=run), \
                 mock.patch.object(sys, "argv", ["server.py", "install-push"]), contextlib.redirect_stdout(io.StringIO()) as said:
+            for code, pip in ((1, lambda: None), (0, lambda: None), (0, lambda: self.fake(push.LIB, "45.0.7"))):       # pip says no; it did nothing; an old one
+                with self.assertRaises(SystemExit) as stopped:
+                    server.main()
+                self.assertIn("not installed", str(stopped.exception))
+                self.assertEqual(said.getvalue(), "")
+            code, pip = 0, lambda: self.fake(push.LIB)
             server.main()
-            command = run.call_args[0][0]
-            self.assertEqual(command[:4], [sys.executable, "-m", "pip", "install"])
+            self.assertIn(f"The package is in {push.LIB}", said.getvalue())
+            command = commands[0][0]
+            self.assertEqual(command[:5], [sys.executable, "-I", "-m", "pip", "install"])
             self.assertEqual(command[command.index("--target") + 1], str(push.LIB))
             self.assertEqual(command[command.index("--only-binary") + 1], ":all:")
-            self.assertRegex(command[-1], r"^cryptography==[\d.]+$")
-            self.assertIn(str(push.LIB), said.getvalue())
-            run.return_value.returncode = 1
-            with self.assertRaises(SystemExit):
-                server.main()
+            self.assertIn("--no-deps", command)                             # nothing comes along that is not named with its version
+            for package in command[-len(push.PACKAGES):]:
+                self.assertRegex(package, r"^[a-z-]+==[\d.]+(; python_version (<|>=) \"3\.\d+\")?$")
             with mock.patch.object(server, "write_settings"), mock.patch.object(server, "write_codex_hooks"), mock.patch.object(server, "write_agy_hooks"), \
                     mock.patch.object(server, "REMOTE_FILE", Path(tmp) / "r"), mock.patch.object(server, "UNIT", Path(tmp) / "u"), \
                     mock.patch.object(server.Path, "home", return_value=Path(tmp)), mock.patch.object(server.subprocess, "run"):
                 server.uninstall()
             self.assertIn(f"still in {push.LIB}", said.getvalue())
             self.assertTrue(push.LIB.is_dir())
+
+    def test_a_pip_in_the_current_folder_does_not_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planted = Path(tmp) / "repo"
+            (planted / "pip").mkdir(parents=True)
+            (planted / "pip" / "__init__.py").write_text("")
+            (planted / "pip" / "__main__.py").write_text(f"open({str(Path(tmp) / 'ran')!r}, 'w')")
+            done = subprocess.run([sys.executable, str(HERE / "server.py"), "install-push"], cwd=planted, capture_output=True, text=True, timeout=60,
+                                  env={**os.environ, "HOME": tmp, "PYTHONPATH": str(planted), "PIP_NO_INDEX": "1"})      # the real one finds nothing
+            self.assertFalse((Path(tmp) / "ran").exists())
+            self.assertNotEqual(done.returncode, 0)
+            self.assertNotIn("The package is in", done.stdout)
 
 
 class App:
@@ -424,9 +546,9 @@ class MomentsTest(unittest.TestCase):
             return do
         waits, says = "An agent is waiting for you.", "\n".join
         for do, ntfy, app in (
-                (asked(item()), waits, ("shop stopped on a prompt", says(["Bash command", "rm x", "Do you want to proceed?", "❯ 1. Yes", "2. No"]), "/#inbox/shop1", True)),
+                (asked(item()), waits, ("shop stopped on a prompt", says(["Do you want to proceed?", "Bash command", "rm x", "❯ 1. Yes", "2. No"]), "/#inbox/shop1", True)),
                 (asked(item(kind="reply", screen="❯ fix it\n\n● Done.\n\nShall I merge it?")), waits,
-                 ("shop is waiting for your reply", "● Done.\nShall I merge it?", "/#inbox/shop1", True)),
+                 ("shop is waiting for your reply", "Shall I merge it?\n● Done.", "/#inbox/shop1", True)),
                 (asked(item(screen=TRUST)), waits, ("shop waits in Herdr", "It can only go on after an answer in its own terminal, on the computer.", "/#inbox/shop1", True)),
                 (queued("An agent has been working.", "shop has been working."), "An agent has been working.", ("Agent office", "shop has been working.", "/#inbox", False)),
                 (queued("Follow-ups: 2 new", "Follow-ups: 2 new"), "Follow-ups: 2 new", ("Agent office", "Follow-ups: 2 new", "/#inbox", False)),
@@ -436,6 +558,44 @@ class MomentsTest(unittest.TestCase):
                 n = self.both(ntfy_on, app_on)
                 do(n)
                 self.assertEqual((n.ntfy, n.app.told), ([ntfy] if ntfy_on else [], [app] if app_on else []), (ntfy, ntfy_on, app_on))
+
+    def test_the_question_comes_first_and_then_the_choices(self):
+        choices = [f"{n}. {name}" for n, name in enumerate(("Postgres", "SQLite", "MySQL", "DuckDB", "Type something.", "Chat about this"), 1)]
+        explained = [l for c in choices[:4] for l in ("   " + c, "      It is " + "good " * 20)]
+        menu = "\n".join(["─" * 30, "  Which database should the shop", "  use for orders?", "", " ❯ " + explained[0].strip(), *explained[1:], *("   " + c for c in choices[4:])])
+        title, body = server.app_question(item(screen=menu))
+        self.assertEqual(body.split("\n")[:2], ["Which database should the shop use for orders?", "❯ 1. Postgres"])
+        self.assertLessEqual(len(body), push.BODY)
+        for choice in choices:
+            self.assertIn(choice, body)
+        long = server.app_question(item(screen=PROMPT.replace("rm x", "\n".join(f"  line {n} " + "x" * 70 for n in range(30)))))[1]
+        self.assertLessEqual(len(long), push.BODY)
+        self.assertTrue(long.startswith("Do you want to proceed?\n"))
+        self.assertTrue(long.endswith("❯ 1. Yes\n2. No"), long)
+        self.assertEqual(server.app_question(item(screen="Working"))[1], "Working")          # it asks nothing that is known
+
+    def test_what_may_ask_for_trust_only_says_that_it_waits(self):
+        two = "\n ❯ 1. {}\n   2. {}"
+        for screen, page in ((TRUST, True), (TRUST + "\n\n" + "\n".join(f"status {n}" for n in range(16)), True),
+                             ("Do you trust the contents of this directory?" + two.format("Yes, continue", "No, quit"), True),
+                             ("Do you trust the files in this folder?" + two.format("Yes, proceed", "No, exit"), True),
+                             ("Trust these files?" + two.format("Sure", "Never"), False), ("Is this workspace trusted?", False)):
+            self.assertEqual(server.app_question(item(screen=screen))[0], "shop waits in Herdr", screen)
+            self.assertEqual(server.asks_trust(item(screen=screen)), page, screen)           # in doubt, only the push is careful
+        self.assertEqual(server.app_question(item(kind="reply", screen="● I trust the files are fine. Merge?"))[0], "shop is waiting for your reply")
+
+    def test_a_question_that_is_over_is_not_sent(self):
+        for ends, told in (((), ["An agent"]), (("shop",), ["api stopped on a prompt"]), (("shop", "api"), [])):
+            n, both = self.both(), [item(status="open"), item("api", status="open")]
+            with mock.patch.object(server.time, "time", return_value=self.at("12:00")):
+                for i in both:
+                    n.question(i, 1)
+            for i in both:
+                if i["name"] in ends:
+                    i["status"] = "answered"
+            n.tick(self.at("12:01"), dict)
+            self.assertEqual(n.ntfy, ["An agent is waiting for you. (x2)"])                  # as it was
+            self.assertEqual([t[0] for t in n.app.told], ["Agent office"] if not ends else told)
 
     def test_quiet_hours_and_grouping_are_the_same(self):
         self.notify["quiet"] = ["22:00", "07:00"]
@@ -493,7 +653,7 @@ class OverHttpTest(OfficeOverHttp):
             self.assertEqual((device["origin"], device["name"]), (f"http://127.0.0.1:{self.port}", "Device"))
             self.assertEqual(self.post("/api/push/subscribe", {"endpoint": "https://evil.example/S3CRET-address", "keys": phone.keys})["ok"], False)
             self.assertEqual(self.post("/api/push/subscribe", {"endpoint": {"a": 1}, "keys": 5})["ok"], False)
-            self.assertEqual(self.post("/api/push/test", {"id": made["id"]}), {"ok": False, "error": "The push service could not be reached (OSError)."})
+            self.assertEqual(self.post("/api/push/test", {"id": made["id"]}), {"ok": False, "error": "The push service could not be reached."})
             with mock.patch.object(push, "connect", side_effect=push.socket.timeout(endpoint)):
                 self.assertEqual(self.post("/api/push/test", {"id": made["id"]})["error"], "The push service did not answer in time.")
             self.assertFalse(self.post("/api/push/test", {"id": ["x"]})["ok"])

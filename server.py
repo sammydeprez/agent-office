@@ -798,15 +798,25 @@ def counted(texts, between=" "):
 
 
 def app_question(item):
-    """(title, text) of the app's notification for one question: the session, and the last lines of what it asks.
-    It is encrypted for the device. Whether you trust a folder is no question that can be answered here."""
-    if asks_trust(item):
-        return f"{item['name']} waits in Herdr", "It can only go on after an answer in its own terminal, on the computer."
+    """(title, text) of the app's notification for one question: the session, and what it asks. The question comes
+    first, because a closed notification shows only the start; then what it is about, and the choices. It is
+    encrypted for the device. Whether you trust a folder is no question that can be answered here."""
     blocked = item["kind"] == "blocked"
-    lines = [l.strip(" \t│┃") for l in (asked(item.get("screen"))[0] if blocked else agent_lines(item))]
-    lines = [l for l in lines if l and not BORDER_RE.match(l)][-8:]
+    lines, menu = asked(item.get("screen")) if blocked else (agent_lines(item), False)
+    first = max((n for n, l in enumerate(lines) if (OPTION_RE.match(l) or [""] * 2)[1] == "1"), default=len(lines)) if menu else len(lines)
+    question = question_title(item)
+    if blocked and (asks_trust(item) or TRUST_WORDS_RE.search(" ".join([question, *lines]))):
+        return f"{item['name']} waits in Herdr", "It can only go on after an answer in its own terminal, on the computer."
+    question = question if "?" in question else ""                 # else it is only the name of the kind
+    clean = lambda some: [l for l in (l.strip(" \t│┃") for l in some) if l and not BORDER_RE.match(l)]
+    about, choices = [l for l in clean(lines[:first]) if l not in question][-8:], clean(lines[first:])
+    size = lambda *parts: len("\n".join(l for part in parts for l in part))
+    if size([question], choices) > push.BODY:                      # without what is explained below each choice
+        choices = [l for l in choices if OPTION_RE.match(l)]
+    room = push.BODY - size([question], choices, [""] * 2)
+    about = push.tidy("\n".join(about), room, end=True) if about and room > 20 else ""
     return (f"{item['name']} {'stopped on a prompt' if blocked else 'is waiting for your reply'}",
-            push.tidy("\n".join(lines), push.BODY, end=True) or "Open it to see what it asks.")
+            "\n".join(part for part in (question, about, *choices) if part) or "Open it to see what it asks.")
 
 
 class Notifier:
@@ -935,6 +945,7 @@ class Notifier:
             moments, self.moments = self.moments, []
             if items:
                 self.deliver(counted(items))
+            moments = [m for m in moments if not m[0] or m[0].get("status", "open") == "open"]      # not one that is over by now
             if moments and self.to_app():
                 self.tell_app(moments)
         at = clock_minutes(CONFIG["notify"].get("digest_at"))
@@ -1218,7 +1229,7 @@ def next_prompt(before, after):
 def question_title(item) -> str:
     """One line for a question in a list: the last sentence on its screen that asks something. A
     wrapped one is put together from the lines of its paragraph. It is terminal text, so it is never
-    put in a push."""
+    put in a push through ntfy."""
     if asks_trust(item):
         return "Do you trust this folder?"
     paragraphs = [[]]
@@ -1294,10 +1305,30 @@ def read_answer(address, tool=None):
 TRUST_RE = re.compile(r"^\s*(?:[❯›>]\s*)?(?:\d[.)]\s+)?(Yes, I trust this (?:repository|folder)|No, exit)\s*$", re.M)
 
 
+# the choices, and the question where the choices alone say too little: Claude Code, Codex and an older Claude Code
+TRUST_MENUS = [[re.compile(words) for words in menu] for menu in (
+    (r"\bYes, I trust this (?:repository|folder)\b", r"\bNo, exit\b", ""),
+    (r"\bYes, continue\b", r"\bNo, quit\b", r"\bDo you trust the contents of this directory\?"),
+    (r"\bYes, proceed\b", r"\bNo, exit\b", r"\bDo you trust the files in this folder\?"))]
+# what may be such a question in words that are not known here
+TRUST_WORDS_RE = re.compile(r"\btrust(?=.*\b(folder|director(y|ies)|files?|workspace|repository|project)\b)"
+                            r"|\b(folder|director(y|ies)|files?|workspace|repository|project)\b.*\btrust", re.I)
+
+
 def asks_trust(item):
-    """Claude Code stops on this in a folder it was never opened in. The office never answers it: not every
-    version numbers the choices, and trusting a folder is up to you, at the computer."""
-    return item.get("kind") == "blocked" and len({m[:3] for m in TRUST_RE.findall("\n".join((item.get("screen") or "").splitlines()[-15:]))}) == 2
+    """Claude Code and Codex stop on this in a folder they were never opened in. The office never answers it: not
+    every version numbers the choices, and trusting a folder is up to you, at the computer. The menu can stand in a
+    box, be wrapped in a narrow terminal, and have any number of lines below it."""
+    if item.get("kind") != "blocked":
+        return False
+    screen = re.sub(r"[│┃]", " ", item.get("screen") or "")
+    if len({m[:3] for m in TRUST_RE.findall("\n".join(screen.splitlines()[-15:]))}) == 2:
+        return True
+    lines, menu = asked(screen)
+    if menu:                       # what stands above the choices can be a command with the same words
+        lines = lines[max(n for n, l in enumerate(lines) if (OPTION_RE.match(l) or [""] * 2)[1] == "1"):]
+    choices, whole = " ".join(" ".join(lines).split()), " ".join(screen.split())
+    return any(yes.search(choices) and no.search(choices) and asks.search(whole) for yes, no, asks in TRUST_MENUS)
 
 
 OLD_PAGE = "This page is older than the office. Reload it."
@@ -2169,7 +2200,8 @@ class State:
         except (push.Refused, push.Missing) as e:
             return {"ok": False, "error": str(e)}
         except Exception as e:               # the text of any other error could hold the address
-            return {"ok": False, "error": f"That did not work ({type(e).__name__}). Try again."}
+            print(f"push: {path} failed ({type(e).__name__})", file=sys.stderr, flush=True)
+            return {"ok": False, "error": "That did not work. Try again."}
 
     def push_answer(self, qid, secret, keys, mark=None):
         with self.lock:
@@ -3332,8 +3364,9 @@ def main():
                     help="also accept requests proxied by `tailscale serve`, from this machine's own Tailscale user only")
     args = ap.parse_args()
     if args.command == "install-push":
-        if push.install():
-            sys.exit("The package was not installed. What pip says is above.")
+        why = push.install()
+        if why:
+            sys.exit("The package was not installed. " + why)
         return print(f"The package is in {push.LIB}. Now open the office on your device: Settings, Notifications, Turn on.")
     load_config()
     port = args.port or int(CONFIG["port"])

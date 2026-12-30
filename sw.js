@@ -24,7 +24,8 @@ self.addEventListener("notificationclick", event => {
 
 // The app that is open comes to the front and goes to the question itself: loading it again would lose what is half typed.
 async function open(address) {
-  const url = new URL(address, self.location.origin);
+  let url;
+  try { url = new URL(address, self.location.origin); } catch (e) { url = new URL("/#inbox", self.location.origin); }
   if (url.origin !== self.location.origin) return;
   const pages = (await self.clients.matchAll({ type: "window", includeUncontrolled: true })).filter(c => new URL(c.url).pathname === "/");
   const page = pages.find(c => c.focused) || pages.find(c => c.visibilityState === "visible") || pages[0];

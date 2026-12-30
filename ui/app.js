@@ -121,7 +121,9 @@ export function createApp(token, { loadRoom = url => import(url), build = "" } =
     const here = standing(all, lists, customer()), badge = $("badge"), link = badge.parentNode;
     const text = here.n || !here.sure ? here.text : "";
     if (badge.textContent !== text) badge.textContent = text;
-    if (here.sure || (here.n && !here.reading)) setBadge(here.n);        // the same number on the icon; not one that is still being counted
+    // on the icon always that of all customers, as in a push; also when a list is not complete, but not while they are being read
+    const total = customer() ? standing(all, lists, "") : here;
+    if (!total.reading) setBadge(total.n);
     link.title = here.words; link.setAttribute("aria-label", `Inbox: ${here.words}`);
   }
 

@@ -6,11 +6,15 @@ one package, `cryptography`. It is imported only here and only when it is needed
 the office works as before.
 """
 import base64
+import contextlib
 import hashlib
+import heapq
 import hmac
 import http.client
 import importlib
+import itertools
 import json
+import math
 import os
 import re
 import secrets
@@ -18,17 +22,24 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 
-PACKAGE = "cryptography==51.0.1"
+VERSION = "51.0.1"
+# all that pip may install: what the package itself needs has a fixed version too, also for an older Python
+PACKAGES = (f"cryptography=={VERSION}",
+            'cffi==2.1.1; python_version >= "3.10"', 'cffi==2.0.0; python_version < "3.10"',
+            'pycparser==3.12; python_version >= "3.11"', 'pycparser==2.23; python_version < "3.11"',
+            'typing-extensions==4.16.0; python_version < "3.11"')
 LIB = Path.home() / ".agent-office" / "lib"       # where install() puts it; no other module looks there
 COMMAND = "python3 server.py install-push"
 SUBJECT = "https://github.com/sammydeprez/agent-office"      # who sends, for the push service: never an email address
 MOST = 10                    # devices
-TIMEOUT = 10                 # seconds
+TIMEOUT = 10                 # seconds for one message, from the first look at the address to the last byte
 RETRY = 10                   # seconds before the one other try
+WAITING = 100                # messages in line; when there are more, the oldest goes
 TTL = 4 * 3600               # how long the push service keeps a message for a device that is off
 SIGNED_FOR = 12 * 3600       # has to stay under a day
 TITLE, BODY = 100, 600       # characters: with 4 bytes each still well under the 4 KB that a message may be
@@ -63,10 +74,24 @@ def crypto():
 
 
 def install():
-    """Puts the package in LIB, and nowhere else. Returns pip's exit code."""
+    """Puts the package in LIB, and nowhere else. Returns "", or why it is not there. Python runs isolated (-I) and in
+    an empty folder: a `pip` in the folder where you are, or in PYTHONPATH, is not the one that runs."""
     LIB.mkdir(parents=True, exist_ok=True, mode=0o700)
-    return subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", "--only-binary", ":all:", "--no-input",
-                           "--disable-pip-version-check", "--target", str(LIB), PACKAGE]).returncode
+    look = ("import sys; lib, version = sys.argv[1:]; sys.path.insert(0, lib); import cryptography; "
+            "from cryptography.hazmat.primitives.asymmetric import ec, utils; from cryptography.hazmat.primitives.ciphers import aead; "
+            "sys.exit(not (cryptography.__file__.startswith(lib) and cryptography.__version__ == version))")
+    with tempfile.TemporaryDirectory() as empty:
+        if subprocess.run([sys.executable, "-I", "-m", "pip", "install", "--upgrade", "--no-deps", "--only-binary", ":all:", "--no-input",
+                           "--disable-pip-version-check", "--target", str(LIB), *PACKAGES], cwd=empty).returncode:
+            return "What pip says is above."
+        if subprocess.run([sys.executable, "-I", "-c", look, str(LIB), VERSION], cwd=empty, stderr=subprocess.DEVNULL).returncode:
+            return f"pip gave no error, but this Python cannot load version {VERSION} from {LIB}."
+    return ""
+
+
+def log(what):
+    """For the output of the office: never with an address or a key in it."""
+    print(f"push: {what}", file=sys.stderr, flush=True)
 
 
 def b64(data):
@@ -153,25 +178,55 @@ def message(origin, title, body, path, tag, badge):
         ensure_ascii=False).encode()
 
 
-def connect(host):
-    """http.client follows no redirect and uses no proxy."""
-    return http.client.HTTPSConnection(host, 443, timeout=TIMEOUT, context=ssl.create_default_context())
+def connect(host, end):
+    """A connection that is there before `end` (time.monotonic), at the first address of the host that answers.
+    http.client follows no redirect and uses no proxy."""
+    context, failed = ssl.create_default_context(), socket.timeout()
+    for family, kind, proto, _, where in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM):
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        sock = socket.socket(family, kind, proto)
+        try:
+            sock.settimeout(min(left, TIMEOUT / 3))         # room for another address
+            sock.connect(where)
+            sock.settimeout(max(end - time.monotonic(), 0.1))
+            conn = http.client.HTTPSConnection(host, 443, context=context)
+            conn.sock = context.wrap_socket(sock, server_hostname=host)
+            return conn
+        except OSError as e:
+            sock.close()
+            failed = e
+    raise failed
 
 
 def post(endpoint, body, headers):
     """Sends one message. Returns "" when it was taken, "gone" when the device is no longer there, else what went wrong."""
     host, path = address(endpoint)
-    conn = None
+    end, over, conn = time.monotonic() + TIMEOUT, threading.Event(), None
+
+    def cut():
+        """A timeout of a socket starts again with each byte; this ends all of it."""
+        over.set()
+        with contextlib.suppress(OSError, AttributeError):
+            socket.socket.shutdown(conn.sock, socket.SHUT_RDWR)
+    clock = None
     try:
-        conn = connect(host)
+        conn = connect(host, end)
+        clock = threading.Timer(max(end - time.monotonic(), 0), cut)
+        clock.daemon = True
+        clock.start()
         conn.request("POST", path, body=body, headers=headers)
         answer = conn.getresponse()
         said = answer.read(2000).decode("utf-8", "replace")
-    except socket.timeout:
-        return "The push service did not answer in time."
-    except (OSError, http.client.HTTPException) as e:
-        return f"The push service could not be reached ({type(e).__name__})."
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        if over.is_set() or isinstance(e, socket.timeout):
+            return "The push service did not answer in time."
+        log(f"the push service could not be reached ({type(e).__name__})")
+        return "The push service could not be reached."
     finally:
+        if clock:
+            clock.cancel()
         if conn:
             conn.close()
     if 200 <= answer.status < 300:
@@ -179,12 +234,13 @@ def post(endpoint, body, headers):
     if answer.status in (404, 410):
         return "gone"
     reason = re.search(r'"reason"\s*:\s*"([A-Za-z]{1,40})"', said)           # Apple's, such as BadJwtToken
-    return f"The push service refused it ({answer.status}{', ' + reason.group(1) if reason else ''})."
+    log(f"the push service refused it ({answer.status}{', ' + reason.group(1) if reason else ''})")
+    return f"The push service refused it (error {answer.status})."
 
 
 def usable(d):
     """Whether this is a device as push.json holds it."""
-    number = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool)
+    number = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
     return isinstance(d, dict) and all(isinstance(d.get(k), str) for k in ("id", "endpoint", "p256dh", "auth", "origin", "name", "lastError")) \
         and address(d["endpoint"]) is not None and unb64(d["p256dh"], 65) is not None and unb64(d["auth"], 16) is not None \
         and ORIGIN_RE.fullmatch(d["origin"]) is not None and number(d.get("added")) and (d.get("lastSent") is None or number(d["lastSent"]))
@@ -198,14 +254,20 @@ class Push:
         self.path, self.lock = Path(folder) / "push.json", threading.RLock()
         self.private, self.public, self.devices, self.removed = "", "", [], []
         self.unread = ""             # why push.json cannot be read: then it is not written either
+        self.line, self.turn, self.working, self.count = [], threading.Lock(), None, itertools.count()       # see later()
+        self.wake = threading.Event()
         try:
-            saved = json.loads(self.path.read_text())
+            with open(self.path) as f:
+                with contextlib.suppress(OSError):
+                    os.fchmod(f.fileno(), 0o600)            # a copy that was put back can have wider rights
+                saved = json.load(f)
         except FileNotFoundError:
             return
         except OSError as e:
-            self.unread = f"data/push.json cannot be read ({type(e).__name__})."
+            log(f"push.json cannot be read ({type(e).__name__})")
+            self.unread = "data/push.json cannot be read. Look at who owns that file and at its rights."
             return
-        except ValueError:
+        except (ValueError, RecursionError):
             saved = None
         if not isinstance(saved, dict) or unb64(saved.get("private"), 32) is None or unb64(saved.get("public"), 65) is None:
             with_key = self.path.with_name("push.json.damaged")      # a device takes no message of another key, so all start anew
@@ -239,7 +301,8 @@ class Push:
             self.save()
         except OSError as e:
             self.__dict__.update(before)
-            raise Refused(f"data/push.json could not be written ({type(e).__name__}).") from None
+            log(f"push.json could not be written ({type(e).__name__})")
+            raise Refused("data/push.json could not be written. Look at the rights of that folder and at the free space on the disk.") from None
 
     def on(self):
         return bool(self.devices)
@@ -256,16 +319,19 @@ class Push:
     def status(self, endpoint="", known=""):
         """What the page shows. endpoint: the address this browser has; known: the id it was given before."""
         shown = lambda d: {k: d[k] for k in ("id", "name", "added", "lastSent", "lastError")}
-        key, missing, error = "", False, ""
+        key, missing, error, note = "", False, "", ""
         try:
             key = self.key()
+            loaded = str(sys.modules["cryptography"].__version__)          # this Python can have one of its own, and that one wins
+            if loaded != VERSION:
+                note = f"The office uses version {tidy(loaded, 30)} of the package for notifications, and was tested with {VERSION}."
         except Missing:
             missing = True
         except Refused as e:
             error = str(e)
         with self.lock:
             this = next((d for d in self.devices if endpoint and d["endpoint"] == endpoint), None)
-            return {"key": key, "missing": missing, "command": COMMAND, "error": error, "this": shown(this) if this else None,
+            return {"key": key, "missing": missing, "command": COMMAND, "error": error, "note": note, "this": shown(this) if this else None,
                     "others": [shown(d) for d in self.devices if d is not this],
                     "removed": known in self.removed}        # taken off the list by hand: it may not come back by itself
 
@@ -330,31 +396,59 @@ class Push:
         except Missing as e:
             result = str(e)
         except Exception as e:               # whatever it is, the text of an error can hold the address
-            result = f"The message could not be made or sent ({type(e).__name__})."
+            log(f"a message could not be made or sent ({type(e).__name__})")
+            result = "The message could not be made or sent."
         return result
 
     def tell(self, title, body, path="/#inbox", urgent=False, tag="", badge=lambda: None):
-        """Sends to every device, each in a thread of its own: nobody waits for a push service, or for a device
-        that does not work. badge: counts what waits, also there."""
+        """Sends to every device, one after the other, in a thread apart: nobody waits for a push service. A device that
+        failed the last time comes after the others. badge: counts what waits, also there."""
         tag = tag or secrets.token_hex(6)         # the same message twice, after a lost answer, is shown once
 
-        def one(device, number):
+        def one(device, number, again=True):
+            with self.lock:
+                if not any(d["id"] == device["id"] and d["endpoint"] == device["endpoint"] for d in self.devices):
+                    return
             result = self.deliver(device, title, body, path, urgent, tag, number)
-            if self.note(device, result) and result not in ("", "gone"):
-                time.sleep(RETRY)
-                with self.lock:
-                    there = any(d["id"] == device["id"] and d["endpoint"] == device["endpoint"] for d in self.devices)
-                if there:
-                    self.note(device, self.deliver(device, title, body, path, urgent, tag, number))
+            if self.note(device, result) and result not in ("", "gone") and again:
+                self.later(RETRY, lambda: one(device, number, False))
 
         def everyone():
             try:
                 number = badge()
             except Exception:                    # a notification without a number is better than none
                 number = None
-            for device in list(self.devices):
-                threading.Thread(target=one, args=(device, number), daemon=True).start()
-        threading.Thread(target=everyone, daemon=True).start()
+            for device in sorted(self.devices, key=lambda d: bool(d["lastError"])):
+                one(device, number)
+        self.later(0, everyone)
+
+    def later(self, seconds, job):
+        """Puts a job in line for the one worker, which is there only while there is something to do."""
+        with self.turn:
+            if len(self.line) >= WAITING:
+                heapq.heappop(self.line)
+            heapq.heappush(self.line, (time.monotonic() + seconds, next(self.count), job))
+            if not self.working:
+                self.working = threading.Thread(target=self.work, daemon=True)
+                self.working.start()
+        self.wake.set()
+
+    def work(self):
+        while True:
+            self.wake.clear()
+            with self.turn:
+                if not self.line:
+                    self.working = None
+                    return
+                wait = self.line[0][0] - time.monotonic()
+                job = heapq.heappop(self.line)[2] if wait <= 0 else None
+            if not job:
+                self.wake.wait(wait)
+                continue
+            try:
+                job()
+            except Exception as e:               # the next one still has its turn
+                log(f"a message was not sent ({type(e).__name__})")
 
     def test(self, did, badge=lambda: None):
         """Sends a test to one device and waits for the answer. Raises Refused with what went wrong."""
@@ -381,7 +475,7 @@ class DemoPush:
         return False
 
     def status(self, endpoint="", known=""):
-        return {"demo": True, "key": "demo", "missing": False, "command": COMMAND, "error": "", "this": self.this, "others": self.others, "removed": False}
+        return {"demo": True, "key": "demo", "missing": False, "command": COMMAND, "error": "", "note": "", "this": self.this, "others": self.others, "removed": False}
 
     def subscribe(self, body, origin):
         name = body.get("name") if body.get("name") in NAMES else "Device"

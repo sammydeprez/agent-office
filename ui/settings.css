@@ -87,3 +87,6 @@
 .settings .push small.err { color: var(--red); }
 .settings .push .set { padding: 8px 0; }
 .settings .push .set .b { flex: none; }
+.settings .push .block p:empty { margin-top: -10px; }                 /* a line that waits for its text takes no room */
+.settings .push > p { font-size: 14px; }
+.settings .push [aria-disabled="true"] { opacity: .5; cursor: default; }

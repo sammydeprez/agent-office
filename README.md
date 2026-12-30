@@ -188,7 +188,7 @@ Copy `config.example.json` to `config.json` and change what you need. Every key 
 | `port` | Default 4477. Run `install` again after changing it. |
 | `tailscale` | `true` to allow access through `tailscale serve` (see below). |
 | `notify.ntfy_url` | An [ntfy](https://ntfy.sh) topic address. Empty means no pushes through ntfy. |
-| `notify.push_detail` | Notifications of the app: `true` to name the session and show what it asks, `false` for a generic text. Default `true`. The switch "Show what it asks" in Settings writes it. |
+| `notify.push_detail` | Notifications of the app: `true` to name the session and show what it asks, `false` for a generic text. Default `true`. The switch "Show the question in the notification" in Settings writes it. |
 | `notify.detail` | ntfy: `true` to name the session in the push. Default: a generic text. |
 | `notify.link` | ntfy: address of the page, so a tap on the push opens it. |
 | `notify.group_seconds` | Pushes that arrive within this time become one. Default 20. |
@@ -364,31 +364,41 @@ in the file. A new time does not start a second morning check on a day that had 
 ## Phone
 
 **Notifications from the app.** The office can send its own notifications to your iPhone, or to a
-browser on another device. Three steps:
+browser on another device. In Safari itself an iPhone gives none: it has to be the app on the Home
+Screen.
 
-1. In the office's folder, on the computer that runs it: `python3 server.py install-push`. It puts
-   one package (`cryptography`, a fixed version) in `~/.agent-office/lib`, for the Python you run it
-   with. Run it again after an update of Python. `uninstall` names that folder and leaves it there.
-2. On the iPhone, open the page through Tailscale (see Access below) and add it to the Home Screen
-   (see As an app below). In Safari itself an iPhone gives no notifications.
-3. Open it from its icon: Settings, Notifications, **Turn on**, and then **Send a test**.
+1. On the computer, in the office's folder: `python3 server.py install-push`.
+2. Make the page reachable from your iPhone with Tailscale: do what **Access** below says, and open
+   the address in Safari.
+3. Tap Share (it can be behind the **…** button), then **Add to Home Screen**. Had you added it
+   before? Remove the old icon first.
+4. Open **Office** from the Home Screen. In the office, tap **Settings** at the bottom, go down to
+   **Notifications**, tap **Turn on**, and then **Allow** when the iPhone asks.
+5. Tap **Send a test** and lock the phone. It should show within a few seconds.
+
+Step 1 puts one package (`cryptography`, and what it needs, all in fixed versions) in
+`~/.agent-office/lib`, for the Python you run it with. Run it again after an update of Python.
+`uninstall` names that folder and leaves it there. If your Python has a `cryptography` of its own,
+that one is used; Settings says so when it is another version.
 
 You get one at the same moments as with ntfy, with the same quiet hours and grouping. For a single
-question it names the session and shows the last lines of what it asks; a tap opens the app at that
-question. The icon shows how much waits on you. A session that asks whether you trust a folder only
-says that it waits in Herdr. At most ten devices; each can be removed in Settings, also from another
-one, and then stays off until you turn it on there again.
+question it names the session and shows the question, what it is about and the choices; a tap opens
+the app at that question. One that you answered or closed before its notification went out is not
+sent. The icon shows how much waits on you, of all customers. A session that asks whether you trust a
+folder only says that it waits in Herdr. At most ten devices; each can be removed in Settings, also
+from another one, and then stays off until you turn it on there again.
 
 What leaves the computer: each message is encrypted for that one device. The push service of the
 browser's maker (Apple, Google, Mozilla or Microsoft) sees when a message is sent, to which device and
-how long it is, not what it says. The lock screen does show the text: turn off "Show what it asks" in
-Settings, or previews in the iPhone's settings, if others can see your phone. Without Tailscale on, the
-notification still comes, but the app cannot reach the office.
+how long it is, not what it says. The lock screen does show the text: turn off "Show the question in
+the notification" in Settings, or previews in the iPhone's settings, if others can see your phone.
+Without Tailscale on, the notification still comes, but the app cannot reach the office.
 
 The keys and the addresses of the devices are in `data/push.json`, readable by your user only.
 Whoever has that file can send notifications to your devices.
 
-**Notifications through ntfy.** This works beside the app's own, or in place of them. Pick a long random topic name, set `notify.ntfy_url` to
+**Notifications through ntfy.** This works beside the app's own, or in place of them; with both on, you
+get each question twice. Pick a long random topic name, set `notify.ntfy_url` to
 `https://ntfy.sh/<that name>`, install the ntfy app and subscribe to the same topic. A push
 is sent when a new question opens and when a session works longer than
 `notify.stuck_minutes` on one turn; `notify.digest_at` adds one summary a day. The server
@@ -410,7 +420,7 @@ on the phone with the same account and open `https://<computer>.<tailnet>.ts.net
 Tailscale user that owns the computer is let in. Do not use `tailscale funnel`: that would
 put a page that can type into your terminals on the public internet.
 
-**As an app.** In Safari, Share and then **Add to Home Screen** gives the page its own icon and
+**As an app.** In Safari, Share (it can be behind the **…** button) and then **Add to Home Screen** gives the page its own icon and
 no browser around it. The header then has a **Reload** button, right of the customer. It
 comes back to the same view and customer, with a half-typed answer still there; it asks first
 when a message, a task or a change of the team would be lost, and when the office cannot be
@@ -418,7 +428,8 @@ reached the page stays as it is. (**Refresh**, in the Inbox, is something else: 
 customer's sources checked.)
 
 After an update of the office that changes how the app sits on the screen (the status bar at the
-top, for one), remove the icon and add it again once: iOS reads that only when the icon is made.
+top, for one), remove the icon and add it again once: iOS reads that only when the icon is made. Do that before you
+turn on notifications: a new icon most likely needs them turned on again.
 
 **Touch and folding screens.** With a finger everything to tap is at least 44 points high. When a
 screen folds, what you were reading or typing stays in front of you; so does the item you chose when

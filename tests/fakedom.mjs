@@ -149,9 +149,9 @@ export function browser({ state, list, settings = () => null, ticket = () => nul
       if (url === "/api/push") { const said = push(JSON.parse(opts.body)); return { ok: true, json: async () => said }; }
       if (opts && opts.method === "POST") { posted.push([url, JSON.parse(opts.body)]); const said = page.answer; return { ok: true, json: async () => said }; }
       const q = new URL(url, "http://x").searchParams;
-      const body = url.startsWith("/api/state") ? state() : url.startsWith("/api/followups/item") ? { messages: [] }
+      const body = await (url.startsWith("/api/state") ? state() : url.startsWith("/api/followups/item") ? { messages: [] }
         : url.startsWith("/api/followups/settings") ? settings(q.get("customer"))
-        : url.startsWith("/api/followups") ? list(q.get("customer")) : url.startsWith("/api/ticket") ? ticket(q.get("id")) : {};
+        : url.startsWith("/api/followups") ? list(q.get("customer")) : url.startsWith("/api/ticket") ? ticket(q.get("id")) : {});
       return { ok: body != null, json: async () => structuredClone(body) };
     },
   });

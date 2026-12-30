@@ -1,4 +1,4 @@
-// Settings: the look, a card per customer (see customers.js), the team, notifications (see push.js) and the hook events.
+// Settings: the look, notifications (see push.js), a card per customer (see customers.js), the team and the hook events.
 // Names and notes come from other people and tools: they go in as text only.
 
 import { h, ago, once, prefs } from "./dom.js";
@@ -114,7 +114,8 @@ export function createSettings(ctx) {
   }
 
   /* ---------- notifications: of the app itself, and through ntfy ---------- */
-  const push = createPush(ctx);
+  const twice = h("p", { class: "mid", hidden: "" }, "With both on, you get each question twice.");
+  const push = createPush(ctx, any => { twice.hidden = !any; });
   const topic = h("code", {}), sent = h("p", { role: "status" });
   const test = h("button", { type: "button", class: "b", onclick: async () => {
     sent.className = "mid"; sent.textContent = "Sending…"; test.disabled = true;
@@ -123,7 +124,7 @@ export function createSettings(ctx) {
     sent.className = r.ok ? "good" : "err"; sent.textContent = r.ok ? "Sent. It should reach your phone within a few seconds." : (r.error || "Failed");
   } }, "Send a test");
   const on = h("div", { class: "block" }, h("p", { class: "mid" }, "A push goes out when a new question opens, also with the notifications above off. To receive it, install the ntfy app on your phone and subscribe to this address:"),
-    h("p", {}, topic), h("div", { class: "do" }, test), sent);
+    h("p", {}, topic), twice, h("div", { class: "do" }, test), sent);
   const off = h("p", { class: "mid" }, "Off. Set notify.ntfy_url in config.json to turn it on.");
 
   /* ---------- the raw hook events, for when something does not show up ---------- */
@@ -164,8 +165,8 @@ export function createSettings(ctx) {
   const el = h("section", { class: "settings", id: "view-settings" }, h("div", { class: "wrap" }, h("h1", { class: "sr" }, "Settings"),
     // two halves, which stand side by side on an opened screen
     h("div", { class: "half" }, h("section", {}, heading("Look"), h("p", { class: "mid" }, "Kept in this browser only."), look.row, start.row, colours.row, kept),
-    customers.el), h("div", { class: "half" }, team,
     h("section", {}, heading("Notifications"), push.el, h("h3", {}, "ntfy"), on, off),
+    customers.el), h("div", { class: "half" }, team,
     h("section", {}, h("details", { class: "advanced hooks" }, h("summary", {}, heading("Advanced")), h("h3", {}, "Hook events"),
       h("p", { class: "mid" }, "The last 300 events as the tools sent them: which tool, which event, which session and folder. No prompts and no replies. For when a session does not show up."),
       h("div", { class: "block" }, filter, h("div", { class: "do" }, load), events),
