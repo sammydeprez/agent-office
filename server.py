@@ -1203,8 +1203,11 @@ CODEX_ASKS_RE = re.compile(r"^\s*(Would you like to (run the following command|m
 
 
 # Claude Code blocks a prompt of an unattended session by itself, and counts down to that on the screen: another
-# time is no other question. In a narrow terminal the time can stand on the next line.
-COUNTDOWN_RE = re.compile(r"^([ \t]*⚠\s+Claude\s+Code\s+will\s+automatically\s+block\s+this\s+request\s+in\s+)\d+(?::\d\d)*(?=,|\s|$)", re.M)
+# time is no other question. A narrow terminal wraps the line, and a panel can
+# stand to the right of it. Only the whole sentence counts: a command can hold
+# something like it, and two commands must never pass for one.
+COUNTDOWN_RE = re.compile(r"^([ \t]*⚠\s+Claude\s+Code\s+will\s+automatically\s+block\s+this\s+request\s+in\s+)\d+(?::\d\d)+"
+                          r"(?=,\s+to\s+avoid\s+holding\s+up\s+an\s+unattended\s+session(?!\S))", re.M)
 
 
 def asked(screen):

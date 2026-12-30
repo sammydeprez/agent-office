@@ -439,7 +439,8 @@ class QuestionsTest(unittest.TestCase):
     def test_a_countdown_on_a_prompt_is_no_other_question(self):
         # Claude Code blocks a prompt of an unattended session by itself, and counts down on the screen
         def counting(command, left, wrapped=False):
-            line = f"  \u26a0 Claude Code will automatically block this request in{chr(10) + '    ' if wrapped else ' '}{left}, to avoid holding up an unattended session\n\n"
+            panel = "" if wrapped else "        \u2502  a panel beside it"
+            line = f"  \u26a0 Claude Code will automatically block this request in{chr(10) + '    ' if wrapped else ' '}{left}, to avoid holding up an unattended session{panel}\n\n"
             return prompt(command).replace(" Do you want", line + " Do you want", 1)
         self.assertIn("in 1:56,", counting("rm x", "1:56"))
         for wrapped in (False, True):
@@ -458,6 +459,8 @@ class QuestionsTest(unittest.TestCase):
                 self.screens["t1"] = counting("rm y", "1:55", wrapped)     # another command is another prompt
                 self.assertEqual(self.press(first), (False, ELSE))
         self.assertNotEqual(server.prompt_mark(prompt("sleep 1:56")), server.prompt_mark(prompt("sleep 1:55")))
+        folder = lambda year: prompt(f"rm -rf -- \\\n\u26a0 Claude Code will automatically block this request in {year}")
+        self.assertNotEqual(server.prompt_mark(folder(2025)), server.prompt_mark(folder(2026)))
 
     def test_a_reply_reaches_only_the_turn_it_was_written_for(self):
         for name, now, why in (

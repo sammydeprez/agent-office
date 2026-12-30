@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- One notification for a prompt that Claude Code will block by itself, not one each 20 seconds: the countdown
+  on it counted as another question. For the same reason an answer from the page was often refused.
 - Dev Center as a source of follow-ups, a ticket tracker like Jira: your work items, new comments of
   others, status changes and the questions that wait on you. Sign in once with
   `python3 server.py sign-in <customer> devcenter`. That approval technically allows writing and
