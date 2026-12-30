@@ -75,13 +75,14 @@ export function createApp(token, { loadRoom = url => import(url), build = "" } =
     hold();
     if (view !== current) history.pushState(null, "", "#" + view);
     go(view);
+    // under all customers there is no card to name: the focus goes to the heading
+    if (view === "settings" && what !== undefined) return views.settings.focus(what);
     if (!what) return;
     if (what.item || what.ticket) {
       if (!(what.item ? views.inbox.openItem(what.item) : views.work.openTicket(what.ticket))) say("That is not on the list any more.");
       return;
     }
-    if (view === "settings") views.settings.focus(what);      // the id of a customer
-    else if (view !== "work") openQuestion(what);
+    if (view !== "work") openQuestion(what);
     else if (!views.work.openSession(what)) say("That session has ended.");
   }
   function openQuestion(id) { if (!views.inbox.openQuestion(id)) say("That question is answered or closed already."); }

@@ -15,6 +15,7 @@ const FIELDS = [
   { key: "budget_usd", label: "Budget", show: v => `${money(v)} per check`, control: () => h("input", { type: "number", min: "0.01", max: "10", step: "0.01" }),
     read: v => (v.trim() ? Number(v) : ""), hint: "From $0.01 to $10." },
 ];
+const there = name => `The key is there now. Refresh in the Inbox to read ${name}.`;
 const lower = text => text.charAt(0).toLowerCase() + text.slice(1);
 // below the work root a path goes without it, elsewhere its last two parts will do
 const short = (path, root) => (root && path.startsWith(root + "/") ? path.slice(root.length + 1) : path.split("/").filter(Boolean).slice(-2).join("/"));
@@ -147,6 +148,8 @@ export function createCustomers(ctx) {
       if (jira.error && !jira.incomplete) return [["Not compared: Jira failed.", "mid"]];
       if (jira.okAt == null) return [["Not compared: Jira was not read yet.", "mid"]];
     }
+    // an error about the key is old news once the key is there: only a check can clear it
+    if (s.key === "there" && /Keychain/.test(s.error)) return [[there(SOURCES[s.name] || s.name), "mid"]];
     let run = s.error ? [s.incomplete ? `not read completely: ${s.error}` : failed(s), "err"] : s.okAt == null ? ["never read yet", "mid"] : ["working", "good"];
     const unread = s.name === "boards" ? live.boardProblems.length : 0;
     if (unread && !s.error) run = [`${unread} ${unread === 1 ? "board was" : "boards were"} not read. The Inbox says why.`, "err"];
@@ -162,11 +165,20 @@ export function createCustomers(ctx) {
   }
   function sourceRow(card, name) {
     const status = h("div", { class: "status" }), slack = name === "slack" ? channels(card) : null;
-    const check = h("button", { type: "button", class: "link", hidden: "", "aria-label": `Check the Keychain again for ${SOURCES[name] || name}`,
-      onclick: () => load(card, check) }, "Check again");
-    const row = fact(SOURCES[name] || name, h("div", { class: "val" }, status, slack && slack.toggle), check);
-    if (slack) row.append(slack.panel);
-    return { el: row, status, slack, check };
+    const label = SOURCES[name] || name;
+    const check = h("button", { type: "button", class: "link", hidden: "", "aria-label": `Check again for the ${label} key`,
+      onclick: async () => {
+        saved.textContent = "";
+        await load(card, check);
+        const key = !card.failed && card.got.sources.find(s => s.name === name)?.key;
+        row.still = key === "missing" ? `Still missing, checked ${clock(Date.now() / 1000)}.` : "";
+        saved.textContent = row.still || (key === "there" ? there(label) : "");
+        draw(card);
+      } }, "Check again");
+    const el = fact(label, h("div", { class: "val" }, status, slack && slack.toggle), check);
+    if (slack) el.append(slack.panel);
+    const row = { el, status, slack, check, still: "" };
+    return row;
   }
 
   /* ---------- a card ---------- */
@@ -227,6 +239,8 @@ export function createCustomers(ctx) {
     const rows = sources.map(s => {
       if (!card.rows.has(s.name)) card.rows.set(s.name, sourceRow(card, s.name));
       const row = card.rows.get(s.name), said = standing(s, { boardProblems: live.boardProblems, channels: data && data.channels }, sources);
+      if (s.key !== "missing") row.still = "";
+      if (row.still) said.push([row.still, "mid"]);
       once(row.status, said, () => said.map(([text, look]) => h("p", { class: look }, text)));
       row.check.hidden = s.key !== "missing";
       if (row.slack) drawChannels(card, row.slack);
@@ -273,7 +287,9 @@ export function createCustomers(ctx) {
       (card && card.el.isConnected ? card.heading : heading).focus();
     },
     // the next time Settings opens, everything is asked again
-    hide() { for (const card of cards.values()) card.asked = false; },
+    hide() {
+      for (const card of cards.values()) { card.asked = false; for (const row of card.rows.values()) row.still = ""; }
+    },
     // a value that was changed and is not saved
     typed: () => [...cards.values()].some(card => card.fields.some(f => f.edit && f.edit.control.value !== f.edit.was)),
   };

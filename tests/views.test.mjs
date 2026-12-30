@@ -835,6 +835,7 @@ test("a_card_says_per_customer_what_is_set_up_and_whether_it_works", async () =>
     "Add it as in the README under Setup."]);
   assert.deepEqual(said(page, "Slack"), ["working, 1 of 2 channels read"]);
   assert.equal(page.buttons(factOf(page, "Slack"), "Check again").length, 0);
+  assert.equal(page.buttons(factOf(page, "GitLab"), "Check again")[0].getAttribute("aria-label"), "Check again for the GitLab key");
   assert.equal(factOf(page, "Not set up"), undefined);
   assert.deepEqual(said(page, "GitLab", 1), ["never read yet", "The Keychain could not be checked for agent-office-globex-gitlab."]);
   assert.deepEqual(said(page, "Boards", 1), ["Not compared: that needs Jira."]);
@@ -954,6 +955,9 @@ test("a_customer_without_a_source_is_not_called_all_clear", async () => {
   const nobody = await open("inbox", { state: quiet, list: only(["acme", "globex"]) });
   assert.equal(nobody.view("inbox").querySelector(".none b").textContent, "Only your agents");
   assert.match(nobody.view("inbox").querySelector(".none").textContent, /No source is connected for your customers\./);
+  later(nobody);
+  await press(nobody, nobody.view("inbox"), "See Settings");
+  assert.equal(document.activeElement.textContent, "Customers", "under all customers the focus moves too");
 });
 
 test("a_card_can_be_asked_again_and_outlives_a_file_that_is_broken_for_a_moment", async () => {
@@ -992,4 +996,22 @@ test("a_card_can_be_asked_again_and_outlives_a_file_that_is_broken_for_a_moment"
   await page.next(d => ({ ...d, customers: d.customers.slice(1), brokenCustomers: [{ id: "acme", error: "half a file" }] }));
   await page.next(d => ({ ...d, customers: [acme, ...d.customers], brokenCustomers: [] }));
   assert.equal(factOf(page, "Budget").querySelector("input").value, "4");
+});
+
+test("a_missing_key_says_when_it_was_checked_again_and_when_it_is_there", async () => {
+  let there = false;
+  const failedOnIt = s => (s.name === "gitlab" ? { ...s, okAt: null, failedSince: NOW - 90000, error: "cannot read agent-office-acme-gitlab from the Keychain" } : s);
+  const settings = id => ({ ...cardOf(id), sources: cardOf(id).sources.map(failedOnIt).map(s => (there && s.name === "gitlab" ? { ...s, key: "there" } : s)) });
+  const list = id => ({ ...cardList(id), sources: cardList(id).sources.map(failedOnIt) });
+  const page = await cards({ settings, list }), status = () => page.view("settings").querySelector(".sr[role=\"status\"]").textContent;
+  assert.ok(!said(page, "GitLab").join().includes("Still missing"));
+  later(page); await press(page, factOf(page, "GitLab"), "Check again");
+  const still = said(page, "GitLab").find(x => x.startsWith("Still missing"));
+  assert.match(still, /^Still missing, checked \d\d:\d\d\.$/);
+  assert.equal(status(), still);
+  there = true; later(page);
+  await press(page, factOf(page, "GitLab"), "Check again");
+  assert.deepEqual(said(page, "GitLab"), ["The key is there now. Refresh in the Inbox to read GitLab."]);
+  assert.equal(factOf(page, "GitLab").querySelectorAll(".err").filter(x => x.textContent).length, 0, "nothing red");
+  assert.equal(status(), "The key is there now. Refresh in the Inbox to read GitLab.");
 });

@@ -41,6 +41,7 @@
 /* a customer: what it is set up to do, one fact per line */
 /* what is there for a screen reader only is placed inside the part that scrolls, else the page grows past the window */
 .settings .wrap, .settings .card { position: relative; }
+.settings :is(h2, h3):focus-visible { outline-offset: 2px; }
 .settings .card { background: var(--up); border: 1px solid var(--line); border-radius: 12px; padding: 0 16px 4px; margin-top: 12px; }
 .settings .card .top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 12px; padding: 12px 0 8px; font-size: 14px; }
 .settings .card h3 { font-size: 16px; color: var(--ink); padding: 0; overflow-wrap: anywhere; }
