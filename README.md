@@ -10,7 +10,8 @@ tickets. It follows Claude Code, Codex and Antigravity sessions.
 
 ## Quick start
 
-You need Python 3.9 or newer and nothing else, and a browser from Safari 17.5 or Chrome 123
+You need Python 3.9 or newer and nothing else (only notifications from the app itself take one
+package, see [Phone](#phone)), and a browser from Safari 17.5 or Chrome 123
 on.
 
 ```sh
@@ -25,7 +26,7 @@ Like it? Then, in your first five minutes:
 2. Start or continue a Claude Code session. It walks into the office within seconds.
 3. If your repos are not under `~/Work`, copy `config.example.json` to `config.json` and set
    `root`.
-4. For pushes on your phone, set `notify.ntfy_url` (see [Phone](#phone)).
+4. For notifications on your phone, see [Phone](#phone).
 
 Answering questions, sending messages and starting sessions from the page need
 Herdr's `hc` on the same computer; without it the page shows everything
@@ -61,7 +62,8 @@ Four views: in the header on a computer, at the bottom on a phone.
   per project and ticket, and the question log.
 - **Settings**: light, dark or as your device, and the view the page opens on, kept in your
   browser; a card for each customer with how its follow-ups are set up (see
-  [the cards](#the-cards-in-settings)); the team; a test push; and under Advanced
+  [the cards](#the-cards-in-settings)); the team; the notifications of this device and of
+  the others; and under Advanced
   the last 300 hook events as the tools sent them (tool, event, session, folder, never a
   prompt or a reply), for when a session does not show up.
 
@@ -75,7 +77,8 @@ something you typed is not sent: then a line under the header says so.
 
 The pictures show made-up projects.
 
-There is no build step and no dependency to install: Python 3.9 or newer, plus `jq` and
+There is no build step and no dependency to install (one optional package is for
+[notifications from the app](#phone)): Python 3.9 or newer, plus `jq` and
 `curl` for the two small shell scripts. Three.js is included in `vendor/`.
 
 ### Discuss
@@ -184,9 +187,10 @@ Copy `config.example.json` to `config.json` and change what you need. Every key 
 | `root` | Folder that is scanned for `.agent-work`. Default `~/Work`. |
 | `port` | Default 4477. Run `install` again after changing it. |
 | `tailscale` | `true` to allow access through `tailscale serve` (see below). |
-| `notify.ntfy_url` | An [ntfy](https://ntfy.sh) topic address. Empty means no notifications. |
-| `notify.detail` | `true` to name the session in the push. Default: a generic text. |
-| `notify.link` | Address of the page, so a tap on the push opens it. |
+| `notify.ntfy_url` | An [ntfy](https://ntfy.sh) topic address. Empty means no pushes through ntfy. |
+| `notify.push_detail` | Notifications of the app: `true` to name the session and show what it asks, `false` for a generic text. Default `true`. The switch "Show what it asks" in Settings writes it. |
+| `notify.detail` | ntfy: `true` to name the session in the push. Default: a generic text. |
+| `notify.link` | ntfy: address of the page, so a tap on the push opens it. |
 | `notify.group_seconds` | Pushes that arrive within this time become one. Default 20. |
 | `notify.quiet` | Hours without pushes, for example `["22:00", "07:00"]`. Held pushes go out after. |
 | `notify.stuck_minutes` | Push when a session works this long on one turn. Default 60, 0 turns it off. |
@@ -359,14 +363,39 @@ in the file. A new time does not start a second morning check on a day that had 
 
 ## Phone
 
-**Notifications.** Pick a long random topic name, set `notify.ntfy_url` to
+**Notifications from the app.** The office can send its own notifications to your iPhone, or to a
+browser on another device. Three steps:
+
+1. In the office's folder, on the computer that runs it: `python3 server.py install-push`. It puts
+   one package (`cryptography`, a fixed version) in `~/.agent-office/lib`, for the Python you run it
+   with. Run it again after an update of Python. `uninstall` names that folder and leaves it there.
+2. On the iPhone, open the page through Tailscale (see Access below) and add it to the Home Screen
+   (see As an app below). In Safari itself an iPhone gives no notifications.
+3. Open it from its icon: Settings, Notifications, **Turn on**, and then **Send a test**.
+
+You get one at the same moments as with ntfy, with the same quiet hours and grouping. For a single
+question it names the session and shows the last lines of what it asks; a tap opens the app at that
+question. The icon shows how much waits on you. A session that asks whether you trust a folder only
+says that it waits in Herdr. At most ten devices; each can be removed in Settings, also from another
+one, and then stays off until you turn it on there again.
+
+What leaves the computer: each message is encrypted for that one device. The push service of the
+browser's maker (Apple, Google, Mozilla or Microsoft) sees when a message is sent, to which device and
+how long it is, not what it says. The lock screen does show the text: turn off "Show what it asks" in
+Settings, or previews in the iPhone's settings, if others can see your phone. Without Tailscale on, the
+notification still comes, but the app cannot reach the office.
+
+The keys and the addresses of the devices are in `data/push.json`, readable by your user only.
+Whoever has that file can send notifications to your devices.
+
+**Notifications through ntfy.** This works beside the app's own, or in place of them. Pick a long random topic name, set `notify.ntfy_url` to
 `https://ntfy.sh/<that name>`, install the ntfy app and subscribe to the same topic. A push
 is sent when a new question opens and when a session works longer than
 `notify.stuck_minutes` on one turn; `notify.digest_at` adds one summary a day. The server
 watches on its own, so no page has to be open. Anyone who knows the topic name can read
 the pushes, which is why the default text says nothing about your work.
 
-**Answering from the push.** With `notify.actions` and `notify.link` set, the push for a
+**Answering from an ntfy push.** With `notify.actions` and `notify.link` set, the push for a
 stopped prompt shows the last lines of that prompt and two buttons, "Press 1" and "Press
 Esc", which press that key in the terminal. What the key means depends on the prompt, so
 read it first. Two things to know before turning it on: the prompt text then travels
@@ -453,7 +482,9 @@ skipped without it.
 python3 -m unittest discover tests
 ```
 
-They run in temporary folders and never touch Herdr, your settings or your data.
+They run in temporary folders and never touch Herdr, your settings or your data. The tests of the
+encryption and the sending need the package `cryptography` and are skipped without it; the top of
+`tests/test_push.py` says how to run them with it. They send to a fake push service on your computer.
 
 ## Licence
 

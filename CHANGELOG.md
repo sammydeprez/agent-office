@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Notifications from the app itself, on an iPhone from the Home Screen and in other browsers, beside ntfy
+  or without it: `python3 server.py install-push` once, then Settings, Notifications, Turn on. They are
+  encrypted, show what is asked, and a tap opens the app at that question without losing what you typed.
+- The icon of the installed app shows the number that waits on you.
+- A link to a question that is newer than the open page no longer says that it is closed.
 - As an app on an iPhone: remove the icon and add it again once. The status bar is no longer see-through,
   which closes the strip that stayed under the bar at the bottom.
 - Folding screens: what you chose, typed in or have the focus in stays open when the screen folds, with

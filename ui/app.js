@@ -9,6 +9,7 @@ import { createDiscuss } from "./discuss.js";
 import { createWork } from "./work.js";
 import { createOfficeView } from "./office.js";
 import { createSettings } from "./settings.js";
+import { setBadge } from "./push.js";
 
 const VIEWS = { inbox: "Inbox", office: "Office", work: "Work", settings: "Settings" };
 // links in old pushes and bookmarks keep working
@@ -120,6 +121,7 @@ export function createApp(token, { loadRoom = url => import(url), build = "" } =
     const here = standing(all, lists, customer()), badge = $("badge"), link = badge.parentNode;
     const text = here.n || !here.sure ? here.text : "";
     if (badge.textContent !== text) badge.textContent = text;
+    if (here.sure || (here.n && !here.reading)) setBadge(here.n);        // the same number on the icon; not one that is still being counted
     link.title = here.words; link.setAttribute("aria-label", `Inbox: ${here.words}`);
   }
 
@@ -180,9 +182,19 @@ export function createApp(token, { loadRoom = url => import(url), build = "" } =
     const [view, question] = address.split("/");
     go(viewOf(view) || otherwise);
     wanted = current === "inbox" && question || "";
-    if (all) openWanted();
+    if (!all || !wanted) return;
+    if (isOpen(wanted)) openWanted(); else tick();        // newer than this page: a tap on a notification wakes it up
   }
+  const isOpen = id => all.questions.open.some(q => q.id === id);
   function openWanted() { const id = wanted; wanted = ""; if (id && current === "inbox") openQuestion(id); }
+  // the tap on a notification while the app is open, from sw.js: as a link does, but without loading anything again
+  navigator.serviceWorker?.addEventListener("message", e => {
+    const hash = String(e.data?.navigate || "");
+    if (!/^#inbox(\/[0-9a-f]+)?$/.test(hash)) return;
+    hold();
+    if (current !== "inbox") history.pushState(null, "", "#inbox");
+    goTo(hash.slice(1));
+  });
   addEventListener("hashchange", () => goTo(location.hash.slice(1)));
   addEventListener("resize", title);
 
@@ -267,10 +279,11 @@ export function createApp(token, { loadRoom = url => import(url), build = "" } =
     renew();
     draw();
     if (again) { again = false; hold(); }
-    openWanted();
+    if (wanted && isOpen(wanted)) openWanted();
   }
   async function tick() {
-    try { apply(await (await fetch("/api/state")).json()); }
+    const asked = wanted;                      // one that is not in an answer from after the tap is closed by now
+    try { apply(await (await fetch("/api/state")).json()); if (asked && asked === wanted) openWanted(); }
     catch (e) { offline = true; lists.offline(); draw(); }
   }
   /* The server pushes the state: at once after every agent event, otherwise every 5 seconds.
@@ -282,7 +295,7 @@ export function createApp(token, { loadRoom = url => import(url), build = "" } =
   }
   document.addEventListener("visibilitychange", () => {
     if (document.hidden && stream) { stream.close(); stream = null; }
-    else if (!document.hidden) { listen(); tick(); }       // also an app that was asleep: the office may be another one by now
+    else if (!document.hidden) { views.settings.wake(); listen(); tick(); }       // also an app that was asleep: the office may be another one by now
   });
   setInterval(() => {
     drawWarnings();
@@ -294,5 +307,6 @@ export function createApp(token, { loadRoom = url => import(url), build = "" } =
   goTo(location.hash.slice(1), viewOf(prefs.get("start", "auto")));
   tick();
   listen();
+  views.settings.wake();
   return ctx;
 }

@@ -100,8 +100,11 @@ const storage = () => {
 
 /* A fresh page: globals a browser would have. state() answers /api/state, list(customer) /api/followups.
    installed: "app" as other browsers say it, "iphone" as Safari does. session: the sessionStorage of the page before, after a reload.
+   push() answers the look at how notifications stand, which is no click and so not in page.posted. device: what
+   fakeDevice() below makes, for a browser that knows notifications.
    touch: the pointer is a finger. page.width(phone) folds or unfolds the screen, page.type() types as a person does. */
-export function browser({ state, list, settings = () => null, ticket = () => null, hash = "", phone = false, touch = false, installed = "", session = storage() }) {
+export function browser({ state, list, settings = () => null, ticket = () => null, hash = "", phone = false, touch = false, installed = "", session = storage(),
+  push = () => ({ ok: true, key: "", this: null, others: [] }), device = null }) {
   const doc = {};
   const el = tag => new Element(tag, doc);
   doc.documentElement = el("html");
@@ -123,7 +126,8 @@ export function browser({ state, list, settings = () => null, ticket = () => nul
   const location = { hash, search: "?nolive", reload: () => { page.reloads++; } };
   const page = { document: doc, ids, window, history, location, posted, answer: { ok: true }, clock: 1_000_000, reloads: 0, got: [], heard: [], down: false, session };
   ids.reload.hidden = true;
-  Object.defineProperty(globalThis, "navigator", { value: { standalone: installed === "iphone" }, configurable: true });
+  Object.defineProperty(globalThis, "navigator", { value: { standalone: installed === "iphone", ...device?.navigator }, configurable: true });
+  for (const name of ["PushManager", "Notification"]) { delete globalThis[name]; if (device) globalThis[name] = device[name]; }
 
   const real = globalThis.setTimeout;
   Object.assign(globalThis, {
@@ -142,6 +146,7 @@ export function browser({ state, list, settings = () => null, ticket = () => nul
       if (page.down) throw new Error("no connection");
       if (page.slow && opts && opts.method === "POST") await page.slow;
       page.got.push(url);
+      if (url === "/api/push") { const said = push(JSON.parse(opts.body)); return { ok: true, json: async () => said }; }
       if (opts && opts.method === "POST") { posted.push([url, JSON.parse(opts.body)]); const said = page.answer; return { ok: true, json: async () => said }; }
       const q = new URL(url, "http://x").searchParams;
       const body = url.startsWith("/api/state") ? state() : url.startsWith("/api/followups/item") ? { messages: [] }
@@ -193,4 +198,29 @@ export function browser({ state, list, settings = () => null, ticket = () => nul
   page.view = name => ids.main.children.find(v => v.getAttribute("id") === `view-${name}`);
   page.shown = () => ids.main.children.find(v => !v.hidden).getAttribute("id").replace("view-", "");
   return page;
+}
+
+/* A browser that can receive notifications. log: what it was asked to do, in order. sub: the address it has. */
+export function fakeDevice({ permission = "default", answer = "granted", ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X)", sub = null } = {}) {
+  const log = [], heard = [];
+  let made = 0;
+  const subscription = (endpoint, key) => ({ endpoint, options: { applicationServerKey: key }, toJSON: () => ({ endpoint, keys: { p256dh: "p", auth: "a" } }),
+    unsubscribe: async () => { log.push("unsubscribe"); device.sub = null; return true; } });
+  const manager = { getSubscription: async () => device.sub,
+    subscribe: async ({ userVisibleOnly, applicationServerKey }) => {
+      log.push("subscribe");
+      if (!userVisibleOnly || device.Notification.permission !== "granted") throw Object.assign(new Error("no"), { name: "NotAllowedError" });
+      return device.sub = subscription(`https://web.push.apple.com/new${++made}`, applicationServerKey.buffer);
+    } };
+  const registration = { active: {}, pushManager: manager, unregister: async () => { log.push("unregister"); device.registered = false; } };
+  const device = { log, sub: null, registered: false,
+    PushManager: class {},
+    Notification: { permission, requestPermission: async () => { log.push("asked"); return device.Notification.permission = answer; } },
+    navigator: { userAgent: ua, serviceWorker: {
+      register: async url => { log.push("register " + url); device.registered = true; return registration; },
+      getRegistration: async () => (device.registered ? registration : undefined),
+      addEventListener: (type, f) => heard.push([type, f]) } },
+    tell: data => { for (const [type, f] of heard) if (type === "message") f({ data }); } };
+  if (sub) { device.registered = true; device.sub = subscription(sub.endpoint, sub.key); }
+  return device;
 }

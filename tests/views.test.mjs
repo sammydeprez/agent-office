@@ -2,7 +2,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { browser } from "./fakedom.mjs";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+
+import { browser, fakeDevice } from "./fakedom.mjs";
 import { createApp } from "../ui/app.js";
 
 const NOW = Math.floor(new Date(2026, 0, 15, 12).getTime() / 1000);
@@ -43,10 +46,11 @@ const FILES = { id: "A-1", files: [
   { file: "reviewer-opus.md", mtime: NOW - 60, text: "a note", cut: false }, { file: "reviewer.md", mtime: NOW - 120, text: "Status: fail · 81aa03f", cut: false }] };
 
 /* The page as it is, opened on one view. room: what the Office gets instead of the 3D room. */
-async function open(view, { state = made(), phone = false, touch = false, customer = "", loadRoom, build, installed, session, list = emptyList, settings } = {}) {
+async function open(view, { state = made(), phone = false, touch = false, customer = "", loadRoom, build, installed, session, list = emptyList, settings, push, device, prefs = {} } = {}) {
   let current = state;
   const room = { visible: [], onSelect: null };
-  const page = browser({ state: () => current, list, settings, ticket: () => FILES, hash: "#" + view, phone, touch, installed, session });
+  const page = browser({ state: () => current, list, settings, ticket: () => FILES, hash: "#" + view, phone, touch, installed, session, push, device });
+  for (const [k, v] of Object.entries(prefs)) localStorage.setItem("office." + k, v);
   if (customer) localStorage.setItem("office.customer", customer);
   const createOffice = (stage, { onSelect }) => { room.onSelect = onSelect;
     return { update() {}, setFrontDesk() {}, setSelected() {}, resize() {}, dispose() {}, setVisible: v => room.visible.push(v) }; };
@@ -1198,4 +1202,182 @@ test("settings_shows_the_screen_in_a_table_that_follows_a_resize", async () => {
   page.fire("resize");
   assert.deepEqual(rows().slice(1, 3), [["Window", "382 × 580"], ["Visible height", "300"]]);
   assert.deepEqual(page.posted, [], "nothing is sent");
+});
+
+/* ---------- notifications of the app ---------- */
+const KEY = Buffer.from([4, ...Array(64).fill(7)]).toString("base64url"), KEY_BYTES = new Uint8Array([4, ...Array(64).fill(7)]).buffer;
+const stands = more => () => ({ ok: true, key: KEY, missing: false, command: "python3 server.py install-push", error: "", this: null, others: [], removed: false, detail: true, ...more });
+const mine = { id: "d1", name: "iPhone", added: NOW, lastSent: null, lastError: "" };
+const SUB = { endpoint: "https://web.push.apple.com/old", key: KEY_BYTES };
+const pushBox = page => page.view("settings").querySelector(".push");
+const pushSays = page => pushBox(page).querySelector("p").textContent;
+const shownButtons = page => pushBox(page).querySelector(".do").querySelectorAll("button").filter(b => b.offsetParent).map(b => b.textContent);
+
+test("settings_says_in_one_sentence_how_notifications_stand", async () => {
+  const on = { this: mine }, there = () => fakeDevice({ permission: "granted", sub: SUB }), iphone = { installed: "iphone" };
+  const MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)";
+  for (const [what, options, words, buttons] of [
+    ["off", { ...iphone, device: fakeDevice(), push: stands() }, /^Off\. Turn it on/, ["Turn on"]],
+    ["on", { ...iphone, device: there(), push: stands(on) }, /^On\. This device tells you/, ["Send a test", "Turn off"]],
+    ["failed", { ...iphone, device: there(), push: stands({ this: { ...mine, lastError: "The push service refused it (403)." } }) },
+      /did not arrive: The push service refused it \(403\)/, ["Send a test", "Turn off"]],
+    ["in Safari", { device: { ...fakeDevice(), PushManager: undefined }, push: stands() }, /only from the Home Screen\. In Safari, tap Share/, []],
+    ["blocked", { ...iphone, device: fakeDevice({ permission: "denied" }), push: stands() }, /iPhone's Settings, under Notifications, Office/, []],
+    ["blocked on a computer", { device: fakeDevice({ permission: "denied", ua: MAC }), push: stands() }, /in the browser's settings/, []],
+    ["package missing", { ...iphone, device: fakeDevice(), push: stands({ key: "", missing: true }) }, /package is missing/, []],
+    ["another browser", { push: stands() }, /cannot receive notifications/, []],
+    ["file unreadable", { ...iphone, device: fakeDevice(), push: stands({ key: "", error: "data/push.json cannot be read (PermissionError)." }) }, /cannot be read/, []]]) {
+    const page = await open("settings", options);
+    assert.match(pushSays(page), words, what);
+    assert.deepEqual(shownButtons(page), buttons, what);
+    assert.equal(!!pushBox(page).querySelector("code").offsetParent, what === "package missing", what);
+    assert.deepEqual((options.device?.log || []).filter(x => !x.startsWith("register")), [], `${what}: nothing is asked or changed by looking`);
+    assert.deepEqual(page.posted, [], what);
+  }
+});
+
+test("permission_is_asked_on_the_tap_and_turning_off_takes_it_all_back", async () => {
+  const device = fakeDevice();
+  let known = null;
+  const page = await open("settings", { installed: "iphone", device, push: ({ endpoint }) => stands({ this: known === endpoint && endpoint ? mine : null })() });
+  assert.deepEqual(device.log, [], "opening the app and Settings asks nothing");
+  page.answer = { ok: true, id: "d1" };
+  known = "https://web.push.apple.com/new1";
+  await press(page, pushBox(page), "Turn on");
+  assert.deepEqual(device.log, ["asked", "register /sw.js", "subscribe"]);
+  assert.deepEqual(page.posted, [["/api/push/subscribe", { endpoint: known, keys: { p256dh: "p", auth: "a" }, name: "iPhone", was: "" }]]);
+  assert.match(pushSays(page), /^On\./);
+  await press(page, pushBox(page), "Send a test");
+  assert.deepEqual(page.posted.at(-1), ["/api/push/test", { id: "d1" }]);
+  await press(page, pushBox(page), "Turn off");
+  assert.deepEqual(device.log.slice(3), ["unsubscribe", "unregister"]);
+  assert.deepEqual(page.posted.at(-1), ["/api/push/remove", { id: "d1" }]);
+  assert.match(pushSays(page), /^Off\./);
+  assert.equal(localStorage.getItem("office.push"), "");
+
+  const refused = fakeDevice({ answer: "denied" }), other = await open("settings", { installed: "iphone", device: refused, push: stands() });
+  await press(other, pushBox(other), "Turn on");
+  assert.deepEqual([refused.log, other.posted], [["asked"], []]);
+  assert.match(pushSays(other), /^Blocked/);
+});
+
+test("a_device_that_was_on_is_registered_again_without_a_word_and_no_other", async () => {
+  const again = ["unsubscribe", "subscribe"], other = new Uint8Array(65).buffer;
+  for (const [what, id, options, answer, expected] of [
+    ["the office lost it", "d1", { permission: "granted", sub: SUB }, {}, again],
+    ["the browser lost it", "d1", { permission: "granted" }, {}, ["subscribe"]],
+    ["the office has another key", "d1", { permission: "granted", sub: { ...SUB, key: other } }, { this: mine }, again],
+    ["all is well", "d1", { permission: "granted", sub: SUB }, { this: mine }, []],
+    ["never on here", "", { permission: "granted" }, {}, []],
+    ["permission taken back", "d1", { permission: "denied" }, {}, []],
+    ["permission not given yet", "d1", {}, {}, []],
+    ["package gone", "d1", { permission: "granted", sub: SUB }, { key: "", missing: true }, []],
+    ["removed on another device", "d1", { permission: "granted", sub: SUB }, { removed: true }, ["unsubscribe", "unregister"]]]) {
+    const device = fakeDevice(options);
+    const page = await open("inbox", { installed: "iphone", device, push: stands(answer), prefs: { push: id } });
+    assert.deepEqual(device.log.filter(x => !x.startsWith("register")), expected, what);
+    const told = expected.includes("subscribe");
+    assert.deepEqual(page.posted.map(([path, body]) => [path, body.was]), told ? [["/api/push/subscribe", "d1"]] : [], what);
+    if (what.startsWith("removed")) assert.equal(localStorage.getItem("office.push"), "", "it stays off");
+  }
+});
+
+test("other_devices_have_a_remove_and_the_switch_says_when_it_was_not_saved", async () => {
+  const others = [{ id: "d2", name: "Mac", added: NOW, lastSent: NOW - 7200, lastError: "The push service refused it (500)." }];
+  const page = await open("settings", { installed: "iphone", device: fakeDevice(), push: stands({ others }) });
+  assert.match(pushBox(page).textContent, /Other devicesMaclast sent 2 h agoThe push service refused it \(500\)\.Remove/);
+  await press(page, pushBox(page), "Remove");
+  assert.deepEqual(page.posted, [["/api/push/remove", { id: "d2" }]]);
+  const box = pushBox(page).querySelector("input");
+  assert.equal(box.checked, true);
+  page.answer = { ok: false, error: "no" };
+  box.checked = false; await box.onchange(); await page.settle();
+  assert.deepEqual(page.posted.at(-1), ["/api/push/detail", { on: false }]);
+  assert.equal(box.checked, true);
+  assert.match(pushBox(page).textContent, /Not saved: no/);
+});
+
+test("a_tap_on_a_notification_opens_the_question_and_keeps_what_is_half_typed", async () => {
+  const reply = (id, address) => question(id, address, address, { kind: "reply", options: [], screen: "Which one?" });
+  const state = made(d => ({ ...d, questions: { open: [reply("a1", "t1")], history: [] } }));
+  const device = fakeDevice({ permission: "granted", sub: SUB });
+  const page = await open("inbox", { state, installed: "iphone", device, push: stands({ this: mine }), prefs: { push: "d1" }, phone: true });
+  page.ctx.open("inbox", "a1"); await page.settle(); later(page);
+  const area = () => page.view("inbox").querySelector("article").querySelector("textarea");
+  page.type(area(), "half an ans");
+  page.ctx.open("work"); later(page);
+
+  // the question is newer than what this page has: it looks first, and does not say that it is closed
+  const asked = page.view("inbox").querySelector("h2[tabindex]").textContent;
+  const served = { ...state, questions: { open: [reply("a1", "t1"), reply("b2", "t2")], history: [] } };
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => (url.startsWith("/api/state") ? { ok: true, json: async () => structuredClone(served) } : real(url, opts));
+  device.tell({ navigate: "#inbox/b2" }); await page.settle();
+  assert.equal(page.shown(), "inbox");
+  assert.equal(page.view("inbox").querySelector("h2[tabindex]").textContent, "May t2?");
+  assert.notEqual(asked, "May t2?");
+  assert.equal(page.reloads, 0);
+  assert.doesNotMatch(document.getElementById("toast").textContent, /closed/, "it was never called closed");
+  later(page);
+  page.ctx.open("inbox", "a1"); await page.settle();
+  assert.equal(area().value, "half an ans");
+
+  later(page);
+  device.tell({ navigate: "#inbox/c3" }); await page.settle();
+  assert.match(document.getElementById("toast").textContent, /answered or closed already/);
+  // nothing else in a message moves the page
+  page.ctx.open("work");
+  for (const odd of [{ navigate: "#settings" }, { navigate: "https://evil.example/#inbox" }, { navigate: 5 }, null, {}]) device.tell(odd);
+  assert.equal(page.shown(), "work");
+});
+
+test("the_icon_has_the_number_that_the_page_shows", async () => {
+  const device = fakeDevice(), set = [];
+  Object.assign(device.navigator, { setAppBadge: async n => { set.push(n); }, clearAppBadge: async () => { set.push(0); } });
+  const page = await open("office", { device });
+  assert.deepEqual([set.at(-1), page.ids.badge.textContent], [1, "1"]);
+  await page.next(d => ({ ...d, questions: { open: [], history: [] } }));
+  assert.deepEqual([set.at(-1), page.ids.badge.textContent], [0, ""]);
+  // while the lists are still being read there is no number to set
+  const none = [], slow = fakeDevice();
+  Object.assign(slow.navigator, { setAppBadge: async n => { none.push(n); }, clearAppBadge: async () => { none.push(0); } });
+  await open("office", { device: slow, list: () => null });
+  assert.ok(!none.includes(0), "a number that is not sure never clears the icon");
+});
+
+// sw.js as a browser runs it. pages: the windows of the office that are open.
+function worker({ pages = [], badge = true } = {}) {
+  const on = {}, did = [];
+  const self = { addEventListener: (type, f) => { on[type] = f; }, skipWaiting() {}, location: { origin: "https://office.example" },
+    registration: { showNotification: async (title, options) => { did.push(["show", title, options]); } },
+    clients: { claim: async () => {}, matchAll: async () => pages, openWindow: async url => { did.push(["open", url]); } },
+    navigator: badge ? { setAppBadge: async n => { did.push(["badge", n]); }, clearAppBadge: async () => { did.push(["badge", 0]); } } : {} };
+  vm.runInNewContext(readFileSync(new URL("../sw.js", import.meta.url), "utf8"), { self, URL, Promise, Number });
+  const fire = async (type, event) => { let done; on[type]({ ...event, waitUntil: p => { done = p; } }); await done; return did; };
+  return { on, fire, push: text => fire("push", { data: text === undefined ? null : { json: () => JSON.parse(text) } }),
+    tap: navigate => fire("notificationclick", { notification: { close() { did.push(["close"]); }, data: { navigate } } }) };
+}
+const SENT = JSON.stringify({ web_push: 8030, app_badge: "3", notification: { title: "alpha stopped on a prompt", body: "Proceed?", tag: "q1",
+  navigate: "https://office.example/#inbox/a1", app_badge: "3" } });
+
+test("the_worker_shows_what_came_and_stands_between_nothing", async () => {
+  const w = worker();
+  assert.deepEqual(Object.keys(w.on).sort(), ["activate", "install", "notificationclick", "push"], "no fetch handler");
+  assert.doesNotMatch(readFileSync(new URL("../sw.js", import.meta.url), "utf8"), /caches/);
+  const [show, badge] = await w.push(SENT);
+  assert.deepEqual([show[1], show[2].body, show[2].tag, show[2].data.navigate, badge], ["alpha stopped on a prompt", "Proceed?", "q1", "https://office.example/#inbox/a1", ["badge", 3]]);
+  assert.deepEqual((await worker().push(SENT.replaceAll('"3"', '"0"'))).at(-1), ["badge", 0]);
+  for (const odd of [undefined, "not json", "null", "[]"]) assert.deepEqual((await worker({ badge: false }).push(odd)).map(d => d.slice(0, 2)), [["show", "Agent office"]], String(odd));
+});
+
+test("a_tap_goes_to_the_open_app_and_else_opens_it", async () => {
+  const at = "https://office.example/#inbox/a1", got = [];
+  const page = (url, more) => ({ url, postMessage: m => got.push([url, m.navigate]), focus: async () => got.push([url, "focus"]), ...more });
+  const away = page("https://office.example/icons/icon-192.png"), app = page("https://office.example/#work"), front = page("https://office.example/#inbox", { visibilityState: "visible" });
+  assert.deepEqual(await worker({ pages: [away, app, front] }).tap(at), [["close"]]);
+  assert.deepEqual(got, [[front.url, "#inbox/a1"], [front.url, "focus"]]);
+  assert.deepEqual(await worker({ pages: [away] }).tap(at), [["close"], ["open", at]]);
+  assert.deepEqual(await worker().tap("https://evil.example/"), [["close"]]);
+  const stuck = page("https://office.example/", { focus: async () => { throw new Error("no"); } });
+  assert.deepEqual(await worker({ pages: [stuck] }).tap(at), [["close"]], "also when the browser does not bring it to the front");
 });

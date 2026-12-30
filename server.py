@@ -4,6 +4,7 @@
     python3 server.py              run it, then open http://127.0.0.1:4477
     python3 server.py install      start at login, add the status line and the hooks
     python3 server.py uninstall    undo that
+    python3 server.py install-push add the package that notifications from the app need
 
 Settings live in config.json next to this file (see config.example.json and the README).
 
@@ -16,6 +17,7 @@ Reads:
 
 Writes only when you act in the page (an answer or a message to a terminal, a click on a
 follow-up, a session you start), plus data/: the log of questions and answers, and a few lists.
+Sends notifications to the devices where you turned them on (push.py), and to ntfy when that is set.
 """
 import argparse
 import calendar
@@ -40,6 +42,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import push
 from pm import config as pm_config, rules as pm_rules, run as pm_run
 from pm.store import Store
 
@@ -72,6 +75,8 @@ ROSTER, BY_STEM, BY_NAME = [], {}, {}
 CONFIG = {"root": "~/Work", "port": 4477, "tailscale": False,
           "notify": {"ntfy_url": "", "detail": False, "link": "", "group_seconds": 20, "quiet": [],
                      "stuck_minutes": 60, "digest_at": "", "actions": False,
+                     # whether a notification of the app names the session and shows what it asks; not for ntfy
+                     "push_detail": True,
                      # warnings, all off at 0: dollars a day, dollars per ticket, percent left of a plan limit
                      "spend_day": 0, "spend_ticket": 0, "limit_left": 0,
                      # the night runs from night_from to morning_at; a push at morning_at when it is set
@@ -784,15 +789,62 @@ PM_PUSH = "Follow-ups: "        # how a push about the follow-ups starts
 PM_NO_CHECK = PM_PUSH + "the morning check did not work"
 
 
+def counted(texts, between=" "):
+    """The texts one after the other, the same ones once with their number."""
+    counts = {}
+    for text in texts:
+        counts[text] = counts.get(text, 0) + 1
+    return between.join(t if n == 1 else f"{t} (x{n})" for t, n in counts.items())
+
+
+def app_question(item):
+    """(title, text) of the app's notification for one question: the session, and the last lines of what it asks.
+    It is encrypted for the device. Whether you trust a folder is no question that can be answered here."""
+    if asks_trust(item):
+        return f"{item['name']} waits in Herdr", "It can only go on after an answer in its own terminal, on the computer."
+    blocked = item["kind"] == "blocked"
+    lines = [l.strip(" \t│┃") for l in (asked(item.get("screen"))[0] if blocked else agent_lines(item))]
+    lines = [l for l in lines if l and not BORDER_RE.match(l)][-8:]
+    return (f"{item['name']} {'stopped on a prompt' if blocked else 'is waiting for your reply'}",
+            push.tidy("\n".join(lines), push.BODY, end=True) or "Open it to see what it asks.")
+
+
 class Notifier:
-    """Pushes to a phone through ntfy. Off unless notify.ntfy_url is set.
+    """Tells you about something, in two ways that do not depend on each other: through ntfy, when
+    notify.ntfy_url is set, and to the devices of push.py. Every moment goes through question(), queue()
+    or tick(), which serve both.
 
     Messages are queued and sent together: several that arrive within notify.group_seconds
     become one push, and nothing is sent during the notify.quiet hours (it goes out after).
-    By default a push says nothing about your work, because it leaves this machine."""
+    By default a push through ntfy says nothing about your work, because it leaves this machine readable."""
 
-    def __init__(self):
+    def __init__(self, app=None, badge=lambda: None):
         self.pending, self.first, self.digest_day, self.morning_day = [], 0.0, None, None
+        self.app, self.badge = app, badge       # push.Push, and what counts for the number on the app's icon
+        self.moments = []                       # the same as pending, for the app: (item or None, generic, detailed)
+
+    def on(self):
+        return bool(CONFIG["notify"].get("ntfy_url")) or self.to_app()
+
+    def to_app(self):
+        return bool(self.app and self.app.on())
+
+    def tell(self, body):
+        """One text to both."""
+        if CONFIG["notify"].get("ntfy_url"):
+            self.deliver(body)
+        if self.to_app():
+            self.app.tell("Agent office", body, badge=self.badge)
+
+    def tell_app(self, moments):
+        """What was queued, for the app. A question that is alone shows what it asks and opens itself."""
+        detail = CONFIG["notify"].get("push_detail", True)
+        item = moments[0][0] if len(moments) == 1 else None
+        if item:
+            title, body = app_question(item) if detail else ("Agent office", moments[0][1])
+            return self.app.tell(title, body, f"/#inbox/{item['id']}", True, item["id"], self.badge)
+        self.app.tell("Agent office", counted((detailed if detail else generic for _, generic, detailed in moments), "\n"),
+                      urgent=any(m[0] for m in moments), badge=self.badge)
 
     def info(self):
         url = CONFIG["notify"].get("ntfy_url") or ""
@@ -853,44 +905,53 @@ class Notifier:
         minute = t.tm_hour * 60 + t.tm_min
         return start <= minute < end if start < end else (minute >= start or minute < end)
 
-    def queue(self, generic, detailed, now=None):
-        if not CONFIG["notify"].get("ntfy_url"):
+    def queue(self, generic, detailed, now=None, item=None):
+        if not self.on():
             return
-        if not self.pending:
+        if not self.pending and not self.moments:
             self.first = now or time.time()
-        self.pending.append(detailed if CONFIG["notify"].get("detail") else generic)
+        if CONFIG["notify"].get("ntfy_url"):
+            self.pending.append(detailed if CONFIG["notify"].get("detail") else generic)
+        if self.to_app():
+            self.moments.append((item, generic, detailed))
 
     def question(self, item, open_count):
         n = CONFIG["notify"]
-        if n.get("actions") and n.get("link") and item["kind"] == "blocked" and item.get("pushSecret") and not self.quiet(time.time()):
-            return self.deliver_prompt(item)
         what = "stopped on a prompt" if item["kind"] == "blocked" else "is waiting for your reply"
-        self.queue("An agent is waiting for you.", f"{item['name']} {what}.")
+        generic, detailed = "An agent is waiting for you.", f"{item['name']} {what}."
+        if n.get("ntfy_url") and n.get("actions") and n.get("link") and item["kind"] == "blocked" and item.get("pushSecret") \
+                and not self.quiet(time.time()):
+            self.deliver_prompt(item)              # with its buttons, so on its own and at once
+            if self.to_app():
+                self.tell_app([(dict(item), generic, detailed)])
+            return
+        self.queue(generic, detailed, item=item)
 
     def tick(self, now, summary, night=None):
         """Called every few seconds. `summary` returns the day's figures for the digest."""
         wait = float(CONFIG["notify"].get("group_seconds", 20))
-        if self.pending and now - self.first >= wait and not self.quiet(now):
+        if (self.pending or self.moments) and now - self.first >= wait and not self.quiet(now):
             items, self.pending = self.pending, []
-            counts = {}
-            for text in items:
-                counts[text] = counts.get(text, 0) + 1
-            self.deliver(" ".join(t if n == 1 else f"{t} (x{n})" for t, n in counts.items()))
+            moments, self.moments = self.moments, []
+            if items:
+                self.deliver(counted(items))
+            if moments and self.to_app():
+                self.tell_app(moments)
         at = clock_minutes(CONFIG["notify"].get("digest_at"))
         t = time.localtime(now)
         day, minute = time.strftime("%Y-%m-%d", t), t.tm_hour * 60 + t.tm_min
-        if at is not None and at <= minute < at + 10 and self.digest_day != day and CONFIG["notify"].get("ntfy_url"):
+        if at is not None and at <= minute < at + 10 and self.digest_day != day and self.on():
             self.digest_day = day
             d = summary()
             cost = f", ${d['cost']:.0f} at API prices" if d.get("cost") is not None else ""
-            self.deliver(f"Today: {d['tickets']} tickets touched, {d['failed']} reports failed or blocked, "
-                         f"{d['open']} open questions{cost}.")
+            self.tell(f"Today: {d['tickets']} tickets touched, {d['failed']} reports failed or blocked, "
+                      f"{d['open']} open questions{cost}.")
         at = clock_minutes(CONFIG["notify"].get("morning_at"))
-        if night and at is not None and at <= minute < at + 10 and self.morning_day != day and CONFIG["notify"].get("ntfy_url"):
+        if night and at is not None and at <= minute < at + 10 and self.morning_day != day and self.on():
             self.morning_day = day
             n = night()
-            self.deliver(f"Last night: {len(n['passed'])} tickets ended on a pass, {len(n['failed'])} on a fail or block, "
-                         f"{n['asked']} questions for you, ${n['spend']:.0f} at API prices.")
+            self.tell(f"Last night: {len(n['passed'])} tickets ended on a pass, {len(n['failed'])} on a fail or block, "
+                      f"{n['asked']} questions for you, ${n['spend']:.0f} at API prices.")
 
 
 def build_agents(workspaces, terminals, now, hooks=None, customer=lambda cwd: ""):
@@ -1767,12 +1828,14 @@ class State:
         self.cache, self.cache_at = None, 0.0
         self.changed, self.version = threading.Condition(), 0      # wakes the pages' live streams
         self.dirs, self.dirs_at = [], 0.0
-        self.questions, self.hooks, self.notifier = Questions((data_dir or HERE / "data") / "questions.jsonl"), Hooks(), Notifier()
+        self.questions, self.hooks, self.notifier = Questions((data_dir or HERE / "data") / "questions.jsonl"), Hooks(), None
         self.herdr = shutil.which("hc") is not None
         self.build = office_build()    # of what this process runs, also when the files change under it
         self.targets = set()
         self.working, self.stuck_told = {}, set()
         self.data_dir = data_dir or HERE / "data"
+        self.push = push.Push(self.data_dir)
+        self.notifier = Notifier(self.push, self.badge)
         self.warned = set(tuple(k) for k in self.load_json("warned.json", []))      # so a restart does not push them again
         self.muted = set(self.load_json("muted.json", []))                          # terminals you do not want pushes for
         self.hook_seen = dict(self.load_json("hooks-seen.json", {}))                # tool -> time of its last hook event, ever
@@ -2067,6 +2130,46 @@ class State:
             return False, ASKS_NOW
         code, out, err = hc("send", address, text)
         return (True, "") if code == 0 else (False, send_error(out, err, code))
+
+    def badge(self):
+        """What waits on you, for the number on the app's icon: the rule of the badge on Inbox (standing() in
+        ui/inbox.js) for all customers together. A list that cannot be read counts for nothing, as there."""
+        now, people = time.time(), 0
+        for cfg in pm_config.customers(self.pm_base):
+            if not (cfg["dir"] / "pm.db").is_file():
+                continue
+            try:
+                with contextlib.closing(Store(cfg)) as store:
+                    people += sum(1 for i in store.items(now) if i["state"] != "closed" and i["part"] == "waiting_on_you"
+                                  and not pm_rules.is_old(i, now))
+            except (OSError, ValueError, sqlite3.Error):
+                pass
+        return people + sum(1 for i in list(self.questions.items) if i["status"] == "open" and self.questions.wants(i))
+
+    def push_do(self, path, body, origin):
+        """What the page asks about the notifications of the app. Never answers with an endpoint or a key of a device."""
+        text = lambda key: body[key] if isinstance(body.get(key), str) else ""
+        done = {"ok": True, "error": ""}
+        try:
+            if path == "/api/push":
+                return {**done, **self.push.status(text("endpoint"), text("id")), "detail": bool(CONFIG["notify"].get("push_detail", True))}
+            if path == "/api/push/subscribe":
+                return {**done, "id": self.push.subscribe(body, origin)}
+            if path == "/api/push/remove":
+                self.push.remove(text("id"))
+            elif path == "/api/push/test":
+                self.push.test(text("id"), self.badge)
+            else:
+                on = body.get("on") is True
+                ok, why = write_config(self.config_path, lambda data: data.setdefault("notify", {}).update(push_detail=on))
+                if not ok:
+                    raise push.Refused(why)
+                CONFIG["notify"]["push_detail"] = on
+            return done
+        except (push.Refused, push.Missing) as e:
+            return {"ok": False, "error": str(e)}
+        except Exception as e:               # the text of any other error could hold the address
+            return {"ok": False, "error": f"That did not work ({type(e).__name__}). Try again."}
 
     def push_answer(self, qid, secret, keys, mark=None):
         with self.lock:
@@ -2556,6 +2659,11 @@ class Tailnet:
         return bool(self.enabled and self.host and host == self.host
                     and self.login and headers.get("Tailscale-User-Login") == self.login)
 
+    def origin(self, headers):
+        """The address of the page that sent this request, which was let in: https through tailscale serve,
+        else this computer's own."""
+        return ("https://" if self.allows(headers) else "http://") + (headers.get("Host") or "").lower()
+
 
 PAGE_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".woff2": "font/woff2"}
 
@@ -2570,7 +2678,7 @@ def page_files():
 def office_build():
     """Short name for this version of the office and its page. A page that was loaded from another one
     loads itself again."""
-    files = [HERE / name for name in ("server.py", "index.html", "followups.js", "office3d.js")] + sorted((HERE / "ui").glob("*"))
+    files = [HERE / name for name in ("server.py", "push.py", "index.html", "sw.js", "followups.js", "office3d.js")] + sorted((HERE / "ui").glob("*"))
     return hashlib.sha256(b"\0".join(f.name.encode() + b"\0" + f.read_bytes() for f in files if f.is_file())).hexdigest()[:12]
 
 
@@ -2679,7 +2787,7 @@ def make_handler(state: State, tailnet: Tailnet):
                            "application/manifest+json")
             elif path in ("/icons/icon-180.png", "/icons/icon-192.png", "/icons/icon-512.png"):
                 self._send(200, (HERE / path.lstrip("/")).read_bytes(), "image/png")
-            elif path in ("/office3d.js", "/followups.js", "/vendor/three.module.min.js"):
+            elif path in ("/sw.js", "/office3d.js", "/followups.js", "/vendor/three.module.min.js"):
                 self._send(200, (HERE / path.lstrip("/")).read_bytes(), "text/javascript; charset=utf-8")
             elif path in files:
                 self._send(200, files[path][0].read_bytes(), files[path][1])
@@ -2721,6 +2829,8 @@ def make_handler(state: State, tailnet: Tailnet):
                       "/api/followups/channel": lambda: state.pm_channel(customer, body.get("channel"), body.get("on"))}.get(path)
             if change:
                 return self.followups(customer, lambda: dict(zip(("ok", "error"), change())))
+            if path in ("/api/push", "/api/push/subscribe", "/api/push/remove", "/api/push/test", "/api/push/detail"):
+                return self._send(200, json.dumps(state.push_do(path, body, tailnet.origin(self.headers))).encode(), "application/json")
             if path == "/api/discuss":
                 ok, msg, address = state.discuss(body)
                 return self._send(200, json.dumps({"ok": ok, "error": msg, "address": address}).encode(), "application/json")
@@ -2999,6 +3109,8 @@ def uninstall():
         subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
     print("Agent office removed from login items and from Claude Code's settings. "
           "If you used it: tailscale serve --https=443 off")
+    if push.LIB.is_dir():
+        print(f"The package for notifications is still in {push.LIB}. Nothing else uses that folder: delete it if you want.")
 
 
 DEMO_TICKETS = [
@@ -3149,6 +3261,7 @@ def demo_state():
         "# Board\n\n## Blocked\n\n- API-77 waits for the user: approve the new staging cluster\n")
     state = State(root, data_dir=tmp / "data", state_dir=tmp / "state")
     state.herdr = False
+    state.push = state.notifier.app = push.DemoPush()
     demo_customers(state)
     state.usage_file, state.cost_sources = tmp / "usage.json", [tmp / "cost.jsonl"]
     t0 = time.time()
@@ -3209,8 +3322,8 @@ def demo_state():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("command", nargs="?", choices=("run", "install", "uninstall", "demo"), default="run",
-                    help="demo serves made-up data on port 4478, so you can look around first")
+    ap.add_argument("command", nargs="?", choices=("run", "install", "uninstall", "install-push", "demo"), default="run",
+                    help="install-push adds the package for notifications from the app; demo serves made-up data on port 4478, so you can look around first")
     ap.add_argument("--port", type=int, help="default 4477, or `port` in config.json")
     ap.add_argument("--root", help="folder to scan for .agent-work, default ~/Work or `root` in config.json")
     ap.add_argument("--report-to", help="with install on a second computer: the main office's https address")
@@ -3218,6 +3331,10 @@ def main():
     ap.add_argument("--tailscale", action="store_true",
                     help="also accept requests proxied by `tailscale serve`, from this machine's own Tailscale user only")
     args = ap.parse_args()
+    if args.command == "install-push":
+        if push.install():
+            sys.exit("The package was not installed. What pip says is above.")
+        return print(f"The package is in {push.LIB}. Now open the office on your device: Settings, Notifications, Turn on.")
     load_config()
     port = args.port or int(CONFIG["port"])
     CONFIG["tailscale"] = bool(args.tailscale or CONFIG["tailscale"])
