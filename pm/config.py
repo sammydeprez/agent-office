@@ -13,6 +13,8 @@ BASE = Path.home() / ".agent-office" / "customers"
 LEVELS = ("read", "draft")
 DEFAULTS = {"level": "read", "me": {}, "sources": {}, "run_at": "07:30", "model": "sonnet", "budget_usd": 0.50}
 ID = re.compile(r"[a-z0-9-]{1,30}")
+# source -> name of the secret it needs, see `secret`
+SECRETS = {"jira": "jira", "gitlab": "gitlab", "slack": "composio"}
 
 
 class ConfigError(Exception):
@@ -126,3 +128,16 @@ def secret(customer: str, name: str) -> str:
     if not value:
         raise ConfigError("%s is empty in the Keychain" % service)
     return value
+
+
+def has_secret(customer: str, name: str):
+    """True when the Keychain has this entry, False when it has not, None when that could not be checked.
+    Without -w the secret itself is not read."""
+    check_id(customer)
+    check_id(name, "secret name")
+    try:
+        code = subprocess.run(["security", "find-generic-password", "-s", "agent-office-%s-%s" % (customer, name)],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return {0: True, 44: False}.get(code)       # 44: there is no such entry

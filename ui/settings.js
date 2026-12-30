@@ -1,7 +1,8 @@
-// Settings: the look, the Slack channels each customer's follow-ups read, the team, phone pushes and the
-// hook events. Names and notes come from other people and tools: they go in as text only.
+// Settings: the look, a card per customer (see customers.js), the team, phone pushes and the hook events.
+// Names and notes come from other people and tools: they go in as text only.
 
-import { h, ago, once, place, prefs } from "./dom.js";
+import { h, ago, once, prefs } from "./dom.js";
+import { createCustomers } from "./customers.js";
 
 const heading = text => h("h2", {}, text);
 const option = ([value, text]) => h("option", { value }, text);
@@ -9,9 +10,9 @@ const option = ([value, text]) => h("option", { value }, text);
 const START = { inbox: "auto", needs: "auto", followups: "auto", board: "work", today: "work" };
 
 export function createSettings(ctx) {
-  const { lists } = ctx;
   let d = null;
   const visible = node => !!node.offsetParent;
+  const customers = createCustomers(ctx);
 
   /* ---------- the look, kept in this browser ---------- */
   const kept = h("p", { class: "err", role: "alert" });
@@ -42,63 +43,6 @@ export function createSettings(ctx) {
     colours.row.hidden = !own.length;
     once(colours.select, own.map(t => [t.id, t.name]), () => [["", "As built"], ...own.map(t => [t.id, t.name])].map(option));
     colours.select.value = own.some(t => t.id === prefs.get("theme", "")) ? prefs.get("theme", "") : "";
-  }
-
-  /* ---------- follow-ups: the channels of each customer ---------- */
-  const search = h("input", { type: "search", placeholder: "Search channels", "aria-label": "Search channels", oninput: () => drawChannels() });
-  const groups = h("div", {}), blocks = new Map();
-  const followups = h("section", {}, heading("Follow-ups"),
-    h("p", { class: "mid" }, "The Slack channels that are read. A channel that is switched off is not read from the next check on. What is already on the list stays."),
-    search, groups);
-
-  function channelRow(customer, channel) {
-    const name = h("span", {}), box = h("input", { type: "checkbox", role: "switch" }), why = h("p", { class: "err", role: "alert" });
-    const row = { el: h("div", {}, h("label", { class: "set" }, name, box), why), name, box };
-    box.onchange = async () => {
-      const on = box.checked, visit = ctx.visits();
-      box.disabled = true; why.textContent = "";
-      const r = await lists.setChannel(customer, channel, on);
-      box.disabled = false;
-      if (r.ok) return;
-      box.checked = !on; why.textContent = "Not saved: " + r.error;
-      // after a switch of customer the lists tell it themselves
-      if (visit === ctx.visits() && !visible(why)) ctx.failed(customer, `The switch of the channel ${name.textContent} was not saved: ${r.error}`);
-    };
-    return row;
-  }
-  function block(id) {
-    let b = blocks.get(id);
-    if (!b) {
-      const title = h("h3", {}), note = h("p", { class: "mid" }), list = h("div", {});
-      blocks.set(id, b = { el: h("div", {}, title, note, list), title, note, list, rows: new Map() });
-    }
-    return b;
-  }
-  function drawChannels() {
-    const chosen = ctx.customer(), words = search.value.trim().toLowerCase(), shown = [];
-    let many = 0;
-    for (const c of d.customers.filter(c => !chosen || c.id === chosen)) {
-      const l = lists.list(c.id), data = l && l.data;
-      if (data && !data.sources.some(s => s.name === "slack")) continue;
-      const b = block(c.id), all = data ? [...data.channels].sort((a, z) => a.name.localeCompare(z.name)) : [];
-      const found = all.filter(x => x.name.toLowerCase().includes(words));
-      many += all.length;
-      b.title.textContent = c.name;
-      b.note.textContent = !data ? (l && l.failed ? "The channels could not be read: " + l.failed : "Loading…")
-        : !all.length ? "No channels known yet. They appear after a check that reads Slack." : !found.length ? "No channel has that name." : "";
-      b.note.hidden = !b.note.textContent;
-      place(b.list, found.map(x => {
-        if (!b.rows.has(x.id)) b.rows.set(x.id, channelRow(c.id, x.id));
-        const row = b.rows.get(x.id);
-        row.name.textContent = x.name;
-        if (!row.box.disabled) row.box.checked = x.on;
-        return row.el;
-      }));
-      shown.push(b.el);
-    }
-    place(groups, shown);
-    followups.hidden = !shown.length;
-    search.hidden = many < 2 && !words;
   }
 
   /* ---------- the team, saved to config.json on the computer that runs the office ---------- */
@@ -200,7 +144,7 @@ export function createSettings(ctx) {
 
   const el = h("section", { class: "settings", id: "view-settings" }, h("div", { class: "wrap" }, h("h1", { class: "sr" }, "Settings"),
     h("section", {}, heading("Look"), h("p", { class: "mid" }, "Kept in this browser only."), look.row, start.row, colours.row, kept),
-    followups, team,
+    customers.el, team,
     h("section", {}, heading("Phone pushes"), on, off),
     h("section", {}, h("details", { class: "advanced hooks" }, h("summary", {}, heading("Advanced")), h("h3", {}, "Hook events"),
       h("p", { class: "mid" }, "The last 300 events as the tools sent them: which tool, which event, which session and folder. No prompts and no replies. For when a session does not show up."),
@@ -210,12 +154,13 @@ export function createSettings(ctx) {
     el,
     update(all) {
       d = all;
-      drawColours(); drawChannels(); drawTeam();
+      drawColours(); customers.update(all); drawTeam();
       const notify = d.notify || {};
       on.hidden = !notify.enabled; off.hidden = !!notify.enabled;
       topic.textContent = notify.topic || "";
     },
     show() {},
-    typed: () => !unsaved.hidden,              // a change of the team
+    hide: customers.hide,
+    typed: () => !unsaved.hidden || customers.typed(),        // a change of the team, or of a customer
   };
 }

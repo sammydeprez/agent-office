@@ -100,7 +100,7 @@ const storage = () => {
 
 /* A fresh page: globals a browser would have. state() answers /api/state, list(customer) /api/followups.
    installed: "app" as other browsers say it, "iphone" as Safari does. session: the sessionStorage of the page before, after a reload. */
-export function browser({ state, list, ticket = () => null, hash = "", phone = false, installed = "", session = storage() }) {
+export function browser({ state, list, settings = () => null, ticket = () => null, hash = "", phone = false, installed = "", session = storage() }) {
   const doc = {};
   const el = tag => new Element(tag, doc);
   doc.documentElement = el("html");
@@ -120,7 +120,7 @@ export function browser({ state, list, ticket = () => null, hash = "", phone = f
   const posted = [], history = { state: null, entries: [], pushState(s, t, url) { this.state = s; this.entries.push(url || "(item)"); if (url) location.hash = url; },
     replaceState(s, t, url) { this.state = s; if (url) location.hash = url; }, back() {} };
   const location = { hash, search: "?nolive", reload: () => { page.reloads++; } };
-  const page = { document: doc, ids, window, history, location, posted, clock: 1_000_000, reloads: 0, got: [], heard: [], down: false, session };
+  const page = { document: doc, ids, window, history, location, posted, answer: { ok: true }, clock: 1_000_000, reloads: 0, got: [], heard: [], down: false, session };
   ids.reload.hidden = true;
   Object.defineProperty(globalThis, "navigator", { value: { standalone: installed === "iphone" }, configurable: true });
 
@@ -136,9 +136,10 @@ export function browser({ state, list, ticket = () => null, hash = "", phone = f
       if (page.down) throw new Error("no connection");
       if (page.slow && opts && opts.method === "POST") await page.slow;
       page.got.push(url);
-      if (opts && opts.method === "POST") { posted.push([url, JSON.parse(opts.body)]); return { ok: true, json: async () => ({ ok: true }) }; }
+      if (opts && opts.method === "POST") { posted.push([url, JSON.parse(opts.body)]); const said = page.answer; return { ok: true, json: async () => said }; }
       const q = new URL(url, "http://x").searchParams;
       const body = url.startsWith("/api/state") ? state() : url.startsWith("/api/followups/item") ? { messages: [] }
+        : url.startsWith("/api/followups/settings") ? settings(q.get("customer"))
         : url.startsWith("/api/followups") ? list(q.get("customer")) : url.startsWith("/api/ticket") ? ticket(q.get("id")) : {};
       return { ok: body != null, json: async () => structuredClone(body) };
     },

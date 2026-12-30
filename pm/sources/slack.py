@@ -115,7 +115,7 @@ class _Slack:
             raise SourceError("needs sources.slack.workspace_url in customer.json to start with https://")
         self.me = my_id(customer, "slack")
         self.off, self.skip = _list(customer, "off"), _list(customer, "skip_users")
-        self.key = config.secret(customer["id"], "composio")
+        self.key = config.secret(customer["id"], config.SECRETS["slack"])
         self.deadline = monotonic() + LIMIT
         self.mine, self.my_names = set(), {}        # ids, name -> the ids that have it
         self.left_out, self.busy = {}, {}           # id -> name, id -> the most messages seen in a day

@@ -131,6 +131,17 @@ class SecretTest(CustomerTest):
         with self.assertRaisesRegex(config.ConfigError, "empty"):
             config.secret("acme", "jira")
 
+    def test_has_secret_asks_without_reading_it(self):
+        asked = self.base / "asked"
+        # what it prints and how it ends: found, not found, locked
+        for code, answer in ((0, True), (44, False), (36, None), (1, None)):
+            self.security('echo "$*" > %s; echo hunter2; exit %d' % (asked, code))
+            self.assertIs(config.has_secret("acme", "jira"), answer, code)
+            self.assertEqual(asked.read_text().split(), ["find-generic-password", "-s", "agent-office-acme-jira"])
+        for broken in (subprocess.TimeoutExpired("security", 10), FileNotFoundError("security")):
+            with mock.patch.object(config.subprocess, "run", side_effect=broken):
+                self.assertIsNone(config.has_secret("acme", "jira"))
+
 
 class StoreTest(CustomerTest):
     def setUp(self):

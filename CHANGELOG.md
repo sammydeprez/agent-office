@@ -36,7 +36,11 @@
 - A Reload button in the header when the page is installed as an app, on an iPhone for example.
 - The first Slack check of a customer in a busy workspace asks far less of Slack, and when its time
   runs out the next check gets further instead of stopping at the same place.
-- Settings lists a customer's Slack channels, each with a switch.
+- Settings has a card for each customer: its folders, what is read and whether it works, a key that
+  is missing in the Keychain and what is not set up. Replies, the time of the daily check and the
+  budget can be changed there.
+- The Slack channels of a customer, each with a switch, are on its card.
+- A customer without a source is no longer called "All clear" in the Inbox.
 - The demo has two made-up customers.
 - Hook events in Settings: the last 300 events as they arrived, with a filter.
 - Removed: the toy bricks theme, the adventure village theme, and the small talk of agents on a

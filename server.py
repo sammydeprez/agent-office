@@ -1620,6 +1620,8 @@ def pm_usable(known):
     if not isinstance(known, dict) or not isinstance(known.get("tries", []), list):
         return False
     error = known.get("error", {"at": 0, "text": ""})
+    if not number(known.get("since", 0)) or not number(known.get("kept", 0)):
+        return False
     return all(isinstance(t, list) and len(t) == 2 and number(t[1]) for t in known.get("tries", [])) and \
         isinstance(error, dict) and number(error.get("at")) and isinstance(error.get("text"), str)
 
@@ -1786,8 +1788,10 @@ class State:
         self.pm_base = pm_config.BASE if state_dir is None else state_dir / "customers"
         self.pm_lock, self.pm_running = threading.Lock(), set()
         self.pm_seen, self.pm_known = None, ([], [])        # see pm_customers
+        self.has_secret = None                              # only the demo sets this: it asks no Keychain
         # customer -> {"tries": [[local date, start], ...] of scheduled runs, "done": local date of the last
-        # good run, "error": {"at", "text"} of the last run that broke, until one works}
+        # good run, "error": {"at", "text"} of the last run that broke, until one works; after a new run_at
+        # "since": only a later run can count as a morning run, "kept": the check that made the list fresh then}
         saved = self.load_json("pm-runs.json", {})
         self.pm_runs = {c: known for c, known in saved.items() if pm_usable(known)} if isinstance(saved, dict) else {}
         # One stable token: the page gets it embedded, hook.sh reads it from this file.
@@ -2092,7 +2096,8 @@ class State:
         cfg = pm_config.load(customer, self.pm_base)
         now = time.time()
         with self.pm_lock:
-            running, error = customer in self.pm_running, self.pm_runs.get(customer, {}).get("error")
+            known = self.pm_runs.get(customer, {})
+            running, error, kept = customer in self.pm_running, known.get("error"), known.get("kept")
         # also one this office did not start; before the list is read, so that a run that ends now is not missed
         running = running or pm_run.going_on(cfg)
         with contextlib.closing(Store(cfg)) as store:
@@ -2105,9 +2110,13 @@ class State:
         if error and worked and error["at"] < worked["at"] <= now:      # one started by hand: the office did not see it
             error = None
         listed = [i for i in items if i["state"] != "closed"]
+        planned = pm_planned(cfg, now)
+        # the day that was checked before run_at changed is not missed because of the new time
+        if kept and time.localtime(kept)[:3] == time.localtime(planned)[:3]:
+            planned = min(planned, kept)
         names = ["boards"] + [n for n in cfg["sources"] if n != "boards"]
         return {"customer": customer, "level": cfg["level"], "checkedAt": last.get("at"), "running": running,
-                "workedAt": worked.get("at"), "plannedAt": pm_planned(cfg, now),
+                "workedAt": worked.get("at"), "plannedAt": planned,
                 "left": last.get("left", 0), "notJudged": last.get("judge_error", ""),
                 "lastError": {"at": error["at"], "text": error["text"]} if error else None, "boardProblems": problems,
                 "sources": [{"name": n, "okAt": s.get("ok_at"), "error": s.get("error", ""), "failedSince": s.get("failed_since"),
@@ -2119,6 +2128,56 @@ class State:
                 "closedForYou": [pm_item(i, cfg["level"], now) for i in items if i["state"] == "closed"],
                 "closedByYou": [{**pm_item(i, cfg["level"], now), "state": i["state"], "closedAt": i["closed_at"]} for i in mine],
                 "later": later}
+
+    def pm_settings(self, customer):
+        """How the follow-ups of one customer are set up, for the card in Settings. Raises ConfigError.
+        Of customer.json only what is picked here leaves: never `me`, an address or an account."""
+        cfg = pm_config.load(customer, self.pm_base)
+        shown = self.pm_followups(customer)
+        has = self.has_secret or pm_config.has_secret
+        sources = []
+        for source in shown["sources"]:
+            secret, key, name = pm_config.SECRETS.get(source["name"]), None, None
+            if secret:
+                key = {True: "there", False: "missing", None: "unknown"}[has(customer, secret)]
+                name = "agent-office-%s-%s" % (customer, secret)
+            sources.append({**source, "key": key, "keyName": name})
+        return {**{k: cfg[k] for k in ("name", "folders", "level", "run_at", "budget_usd")},
+                **{k: shown[k] for k in ("customer", "checkedAt", "lastError", "boardProblems")},
+                "sources": sources, "notSetUp": [n for n in pm_config.SECRETS if n not in cfg["sources"]]}
+
+    def pm_set(self, customer, changes):
+        """Changes one of level, run_at and budget_usd in customer.json: (ok, message). Raises ConfigError."""
+        cfg = pm_config.load(customer, self.pm_base)
+        if len(changes) != 1 or not set(changes) <= {"level", "run_at", "budget_usd"}:
+            return False, "Only one of level, run_at or budget_usd can be changed at a time."
+        (key, value), = changes.items()
+        wrong = pm_config.problem({**cfg, key: value})
+        if key == "budget_usd" and (wrong or value > 10):
+            return False, "The budget must be a number above 0 and at most 10."
+        if key == "run_at" and (wrong or not value.isascii()):
+            return False, "The time must be one such as 07:30."
+        if wrong:
+            return False, wrong
+        moved = key == "run_at" and value != cfg["run_at"]
+        if moved:       # what today had is settled with the old time, before the new one counts
+            now = time.time()
+            counted = self.pm_worked(cfg, now)
+            with contextlib.closing(Store(cfg)) as store:
+                last = store.last_run(worked=True)
+        with self.pm_lock:             # two changes at the same time are both kept
+            cfg = pm_config.load(customer, self.pm_base)
+            if moved:
+                known = self.pm_runs.setdefault(customer, {})
+                if not counted and known.get("done") != pm_day(cfg, now)[0]:
+                    known["since"] = now
+                if last and last["at"] >= pm_planned(cfg, now):
+                    known["kept"] = last["at"]
+                self.save_json("pm-runs.json", self.pm_runs)
+            ok, msg = write_config((cfg["dir"] / "customer.json").resolve(), lambda data: data.update({key: value}))
+        if ok:
+            self.touch()
+        return ok, msg
 
     def pm_messages(self, customer, item):
         """The messages one item is about, for the page only: never part of the state. Raises ConfigError
@@ -2177,7 +2236,9 @@ class State:
         except (OSError, ValueError, sqlite3.Error):       # the run says what is wrong
             return False
         today = pm_day(cfg, now)[0]
-        if not last or pm_day(cfg, last["at"]) != (today, True):
+        with self.pm_lock:
+            since = self.pm_runs.get(cfg["id"], {}).get("since", 0)
+        if not last or last["at"] < since or pm_day(cfg, last["at"]) != (today, True):
             return False
         with self.pm_lock:
             self.pm_runs.setdefault(cfg["id"], {})["done"] = today
@@ -2595,6 +2656,11 @@ def make_handler(state: State, tailnet: Tailnet):
                     return self._send(403, b'{"ok":false,"error":"forbidden"}', "application/json")
                 customer = (urllib.parse.parse_qs(self.path.partition("?")[2]).get("customer") or [""])[0]
                 self.followups(customer, lambda: state.pm_followups(customer))
+            elif path == "/api/followups/settings":
+                if not secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token):
+                    return self._send(403, b'{"ok":false,"error":"forbidden"}', "application/json")
+                customer = (urllib.parse.parse_qs(self.path.partition("?")[2]).get("customer") or [""])[0]
+                self.followups(customer, lambda: state.pm_settings(customer))
             elif path == "/api/followups/item":
                 if not secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token):
                     return self._send(403, b'{"ok":false,"error":"forbidden"}', "application/json")
@@ -2648,7 +2714,9 @@ def make_handler(state: State, tailnet: Tailnet):
                 state.hook(body)
                 return self._send(200, b'{"ok":true}', "application/json")
             customer = body.get("customer")
-            change = {"/api/followups/act": lambda: state.pm_act(customer, body.get("item"), body.get("action"), body.get("until")),
+            changes = {k: v for k, v in body.items() if k != "customer"}
+            change = {"/api/followups/setting": lambda: state.pm_set(customer, changes),
+                      "/api/followups/act": lambda: state.pm_act(customer, body.get("item"), body.get("action"), body.get("until")),
                       "/api/followups/refresh": lambda: pm_config.load(customer, state.pm_base) and state.pm_refresh(customer),
                       "/api/followups/channel": lambda: state.pm_channel(customer, body.get("channel"), body.get("on"))}.get(path)
             if change:
@@ -2999,7 +3067,7 @@ def demo_customers(state):
                 store.add_run(morning, left=0, judge_error="")
                 continue
             store.source_ok("gitlab", "", before(before(morning, 30), 30))
-            store.source_failed("gitlab", "GitLab refused the login (401)", before(morning, 31))
+            store.source_failed("gitlab", "cannot read agent-office-acme-gitlab from the Keychain", before(morning, 31))
             store.set_meta("slack_channels", [{"id": "C1", "name": "webshop"}, {"id": "C2", "name": "alerts"}, {"id": "C3", "name": "launch"}])
             store.add_run(morning, left=2, judge_error="the budget ran out during a call")
             for part, group, by, source, key, author, ago, summary, draft in DEMO_FOLLOWUPS:
@@ -3028,6 +3096,7 @@ def demo_customers(state):
             store.add_run(**{**last, "at": time.time()})
         return {"error": "", "no_source": False}
     state.pm_process, state.pm_due = run, lambda now: []
+    state.has_secret = lambda customer, name: (customer, name) != ("acme", "gitlab")
 
 
 def demo_sessions(state):

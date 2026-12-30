@@ -43,10 +43,10 @@ const FILES = { id: "A-1", files: [
   { file: "reviewer-opus.md", mtime: NOW - 60, text: "a note", cut: false }, { file: "reviewer.md", mtime: NOW - 120, text: "Status: fail · 81aa03f", cut: false }] };
 
 /* The page as it is, opened on one view. room: what the Office gets instead of the 3D room. */
-async function open(view, { state = made(), phone = false, customer = "", loadRoom, build, installed, session, list = emptyList } = {}) {
+async function open(view, { state = made(), phone = false, customer = "", loadRoom, build, installed, session, list = emptyList, settings } = {}) {
   let current = state;
   const room = { visible: [], onSelect: null };
-  const page = browser({ state: () => current, list, ticket: () => FILES, hash: "#" + view, phone, installed, session });
+  const page = browser({ state: () => current, list, settings, ticket: () => FILES, hash: "#" + view, phone, installed, session });
   if (customer) localStorage.setItem("office.customer", customer);
   const createOffice = (stage, { onSelect }) => { room.onSelect = onSelect;
     return { update() {}, setFrontDesk() {}, setSelected() {}, resize() {}, dispose() {}, setVisible: v => room.visible.push(v) }; };
@@ -791,4 +791,146 @@ test("no_discuss_without_a_program_or_a_repo", async () => {
   const page = await open("work", { state: calm(d => ({ ...d, canStart: false })) });
   page.click(page.view("work").querySelector(".ticket")); await page.settle();
   assert.equal(page.buttons(page.view("work").querySelector("dialog"), "Discuss").length, 0);
+});
+
+/* ---------- the customer cards of Settings, and the Inbox of a customer without a source ---------- */
+const source = (name, more) => ({ name, okAt: NOW - 3600, error: "", failedSince: null, incomplete: false,
+  key: name === "boards" ? null : "there", keyName: name === "boards" ? null : `agent-office-acme-${name}`, ...more });
+const CARDS = {
+  acme: { name: "Acme", folders: ["/w/acme", "/srv/worktrees/acme"], level: "draft", run_at: "07:30", budget_usd: 0.5,
+    sources: [source("boards"), source("jira", { error: "Jira refused the login (401)", failedSince: NOW - 90000 }),
+      source("gitlab", { okAt: null, key: "missing" }), source("slack")], notSetUp: [] },
+  globex: { name: "Globex <img>", folders: [], level: "read", run_at: "09:00", budget_usd: 2,
+    sources: [source("boards"), source("gitlab", { okAt: null, key: "unknown", keyName: "agent-office-globex-gitlab" })], notSetUp: ["jira", "slack"] },
+};
+const cardOf = id => ({ customer: id, checkedAt: NOW - 3600, lastError: null, boardProblems: [], ...structuredClone(CARDS[id]) });
+const cardList = id => ({ ...emptyList(id), checkedAt: NOW - 3600, sources: CARDS[id].sources,
+  channels: id === "acme" ? [{ id: "C1", name: "webshop", on: true }, { id: "C2", name: "<b>alerts</b>", on: false }] : [] });
+const rooted = made(d => ({ ...d, root: "/w", brokenCustomers: [{ id: "acme-old", error: "customer.json of acme-old: name is missing" }] }));
+const cards = (more = {}) => open("settings", { state: rooted, list: cardList, settings: cardOf, ...more });
+const card = (page, n = 0) => page.view("settings").querySelectorAll(".card")[n];
+const factOf = (page, label, n = 0) => card(page, n).querySelectorAll(".fact").find(f => f.querySelector("dt").textContent === label);
+const said = (page, label, n = 0) => factOf(page, label, n).querySelector("dd").querySelectorAll("p").map(p => p.textContent).filter(Boolean);
+const settingsReads = page => page.got.filter(u => u.startsWith("/api/followups/settings")).length;
+const key = (node, name) => node.closest(".edit").onkeydown({ key: name, target: node, preventDefault() {} });
+
+test("a_card_says_per_customer_what_is_set_up_and_whether_it_works", async () => {
+  const page = await cards();
+  assert.deepEqual(page.view("settings").querySelectorAll(".card h3").map(h => h.textContent), ["Acme", "Globex <img>", "acme-old"]);
+  assert.match(card(page).querySelector(".top").textContent, /^Acmelast check .*\d\d:00$/);
+  const folders = factOf(page, "Folders").querySelector("dd");
+  assert.deepEqual(folders.children.map(f => [f.getAttribute("title"), f.children[0].textContent]),
+    [["/w/acme", "acme"], ["/srv/worktrees/acme", "worktrees/acme"]]);
+  assert.equal(folders.children[0].querySelector(".sr").textContent, "/w/acme");
+  for (const [label, value] of [["Replies", "Drafts"], ["Daily check", "07:30"], ["Budget", "$0.50"]])
+    assert.equal(factOf(page, label).querySelector("dd").querySelector("span").textContent, value);
+  assert.match(said(page, "Jira").join(), /^failed since .*\d\d:00: Jira refused the login \(401\)$/);
+  assert.deepEqual(said(page, "Boards"), ["Not compared: Jira failed."]);
+  assert.deepEqual(said(page, "GitLab"), ["The key is missing in the Keychain: agent-office-acme-gitlab"]);
+  assert.deepEqual(said(page, "Slack"), ["working, 2 channels, 1 off"]);
+  assert.equal(factOf(page, "Not set up"), undefined);
+  assert.deepEqual(said(page, "GitLab", 1), ["never read yet", "The Keychain could not be checked for agent-office-globex-gitlab."]);
+  assert.deepEqual(said(page, "Boards", 1), ["Not compared: that needs Jira."]);
+  assert.equal(factOf(page, "Not set up", 1).querySelector("dd").textContent, "Jira, Slack");
+  assert.equal(factOf(page, "Folders", 1).querySelector("dd").textContent, "None listed");
+  assert.equal(card(page, 2).textContent, "acme-oldThese settings cannot be used: customer.json of acme-old: name is missing");
+
+  // asked when Settings opens, not with every update
+  assert.equal(settingsReads(page), 2);
+  await page.next(); await page.next();
+  assert.equal(settingsReads(page), 2);
+  page.ctx.open("work"); page.ctx.open("settings"); await page.settle();
+  assert.equal(settingsReads(page), 4);
+  page.ctx.choose("globex");
+  assert.deepEqual(page.view("settings").querySelectorAll(".card h3").map(h => h.textContent), ["Globex <img>"], "only the chosen one");
+});
+
+test("a_change_of_a_setting_is_kept_until_it_is_saved_or_cancelled", async () => {
+  const page = await cards({ installed: "app" });
+  const open = async label => { later(page); await press(page, factOf(page, label), "Change"); return factOf(page, label).querySelector(".edit"); };
+  let edit = await open("Budget");
+  const input = edit.querySelector("input");
+  assert.equal(input.value, "0.5");
+  assert.ok(document.activeElement === input);
+  input.value = "3";
+  await page.next();                                // an update leaves it alone
+  assert.ok(factOf(page, "Budget").querySelector(".edit") === edit && input.value === "3");
+  const asked = [];
+  globalThis.confirm = text => { asked.push(text); return false; };
+  later(page); await reload(page);
+  assert.deepEqual([asked.length, page.reloads], [1, 0], "it counts as typed");
+  key(input, "Escape");
+  assert.equal(factOf(page, "Budget").querySelector(".edit"), null);
+  assert.ok(document.activeElement === page.buttons(factOf(page, "Budget"), "Change")[0], "the focus is back on Change");
+  assert.deepEqual(page.posted, []);
+
+  // a failure stays in the card with what was typed
+  edit = await open("Daily check");
+  edit.querySelector("input").value = "08:00";
+  page.answer = { ok: false, error: "Disk full" };
+  await press(page, edit, "Save");
+  assert.deepEqual(page.posted, [["/api/followups/setting", { customer: "acme", run_at: "08:00" }]]);
+  assert.deepEqual(said(page, "Daily check"), ["Not saved: Disk full"]);
+  assert.equal(edit.querySelector("input").value, "08:00");
+  // and goes under the header when he has left
+  let done;
+  page.slow = new Promise(r => { done = r; });
+  later(page); page.click(page.buttons(edit, "Save")[0]);
+  page.ctx.open("work");
+  done(); await page.settle();
+  assert.match(document.getElementById("warn").textContent, /Acme: Daily check was not saved: Disk full/);
+
+  page.ctx.open("settings"); await page.settle();
+  page.slow = null; page.answer = { ok: true };
+  edit = factOf(page, "Daily check").querySelector(".edit");
+  const reads = settingsReads(page);
+  later(page); await press(page, edit, "Save");
+  assert.equal(factOf(page, "Daily check").querySelector(".edit"), null);
+  assert.equal(settingsReads(page), reads + 1, "asked again after a change");
+  edit = await open("Replies");
+  edit.querySelector("select").value = "read";
+  key(edit.querySelector("select"), "Enter"); await page.settle();
+  assert.deepEqual(page.posted.at(-1), ["/api/followups/setting", { customer: "acme", level: "read" }]);
+});
+
+test("the_channel_switches_and_their_search_are_behind_show", async () => {
+  const page = await cards(), slack = () => factOf(page, "Slack"), panel = () => slack().querySelector(".channels");
+  const names = () => panel().querySelectorAll(".set").map(row => row.textContent);
+  assert.equal(panel().hidden, true);
+  await press(page, slack(), "Show");
+  assert.equal(panel().hidden, false);
+  assert.deepEqual(names(), ["<b>alerts</b>", "webshop"], "names are text");
+  assert.deepEqual(panel().querySelectorAll("input[type=\"checkbox\"]").map(b => b.checked), [false, true]);
+  const search = panel().querySelector("input[type=\"search\"]");
+  type(search, "shop");
+  assert.deepEqual(names(), ["webshop"]);
+  type(search, "nothing");
+  assert.match(panel().textContent, /No channel has that name\./);
+  type(search, "");
+  const box = panel().querySelector("input[type=\"checkbox\"]");
+  page.answer = { ok: false, error: "Disk full" };
+  box.checked = true; await box.onchange(); await page.settle();
+  assert.deepEqual(page.posted, [["/api/followups/channel", { customer: "acme", channel: "C2", on: true }]]);
+  assert.equal(box.checked, false);
+  assert.match(panel().textContent, /Not saved: Disk full/);
+  await press(page, slack(), "Hide");
+  assert.equal(panel().hidden, true);
+});
+
+test("a_customer_without_a_source_is_not_called_all_clear", async () => {
+  const quiet = made(d => ({ ...d, questions: { open: [], history: [] } }));
+  const list = id => ({ ...emptyList(id), sources: id === "globex" ? [source("boards")] : [source("boards"), source("jira")] });
+  const page = await open("inbox", { state: quiet, list, customer: "globex" });
+  const inbox = () => page.view("inbox"), none = () => inbox().querySelector(".none").textContent;
+  assert.equal(none(), "Only your agents: no source is connected for Globex.See Settings");
+  later(page);
+  await press(page, inbox(), "See Settings");
+  assert.equal(page.shown(), "settings");
+  page.ctx.open("inbox");
+  page.ctx.choose(""); await page.settle();
+  assert.match(none(), /^All clear/);
+  assert.match(inbox().querySelector(".checked").textContent, /Acme/);
+  assert.doesNotMatch(inbox().querySelector(".checked").textContent, /Globex/);
+  page.ctx.choose("acme"); await page.settle();
+  assert.match(none(), /^All clear/);
 });

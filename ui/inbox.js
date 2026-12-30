@@ -325,7 +325,16 @@ export function createInbox(ctx) {
     if (selected && selected.key === r.key) e.setAttribute("aria-current", "true"); else e.removeAttribute("aria-current");
     return e;
   }
+  // a customer whose list comes from no source but the boards: nothing there says that nothing waits
+  function unconnected(id) {
+    const l = lists.list(id);
+    return !!(l && l.data) && l.data.sources.every(s => s.name === "boards");
+  }
   function empty(got) {
+    const chosen = ctx.customer();
+    if (!search.trim() && !got.count && chosen && unconnected(chosen))
+      return h("div", { class: "none" }, `Only your agents: no source is connected for ${lists.list(chosen).name}.`,
+        h("p", {}, h("button", { type: "button", class: "link", onclick: () => ctx.open("settings") }, "See Settings")));
     const here = standing(d, lists, ctx.customer());
     let title = "All clear", more = "Nothing here needs you.";
     if (search.trim()) { if (got.groups.length) return null; title = "Nothing found"; more = "Try another word."; }
@@ -349,7 +358,8 @@ export function createInbox(ctx) {
   }
   // one line per customer: when it was last checked, and Refresh
   function drawChecked() {
-    const chosen = ctx.customer(), mine = d.customers.filter(c => !chosen || c.id === chosen);
+    // under all customers one without a source is not named as checked
+    const chosen = ctx.customer(), mine = d.customers.filter(c => (chosen ? c.id === chosen : !unconnected(c.id)));
     place(checked, mine.map(c => {
       let e = checks.get(c.id);
       if (!e) {

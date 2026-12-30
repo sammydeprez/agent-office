@@ -64,7 +64,7 @@ class _Jira:
     def __init__(self, customer):
         self.url = setting(customer, "jira", "url").rstrip("/")
         self.me = my_id(customer, "jira")
-        login = "%s:%s" % (setting(customer, "jira", "email"), config.secret(customer["id"], "jira"))
+        login = "%s:%s" % (setting(customer, "jira", "email"), config.secret(customer["id"], config.SECRETS["jira"]))
         self.headers = {"Authorization": "Basic " + base64.b64encode(login.encode()).decode()}
         self.sprint = customer["sources"]["jira"].get("sprint_field")
         self.fields = FIELDS + ("," + self.sprint if self.sprint else "")

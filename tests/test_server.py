@@ -1287,6 +1287,11 @@ class DemoTest(unittest.TestCase):
         self.assertIn([False, True, False], [[m["mine"] for m in of] for of in said])
         self.assertEqual({c["on"] for c in acme["channels"]}, {True, False})
         self.assertEqual((globex["parts"]["waiting_on_you"], globex["left"], [s["error"] for s in globex["sources"]]), ([], 0, ["", ""]))
+        # the cards of Settings, without a look in the real Keychain
+        with mock.patch.object(config, "has_secret", side_effect=AssertionError("the Keychain was asked")):
+            cards = [state.pm_settings(c) for c in ("acme", "globex")]
+        self.assertEqual([[s["name"] for s in c["sources"] if s["key"] == "missing"] for c in cards], [["gitlab"], []])
+        self.assertEqual([c["notSetUp"] for c in cards], [[], ["gitlab", "slack"]])
         # the demo asks no source and makes no call to Claude, also not at 07:30
         self.assertEqual(state.pm_due(time.mktime((2026, 12, 28, 9, 0, 0, 0, 0, -1))), [])
         with mock.patch.object(server.time, "sleep"), mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError):
@@ -1672,12 +1677,67 @@ class CustomerRunTest(unittest.TestCase):
                 time.sleep(0.01)
             self.assertEqual(self.state.pm_due(self.at(0, "07:40")), due, clock)
 
+    def move(self, now, run_at, run_at_before="07:30"):
+        """The office and customer as they were, with a new time set on the page at `now`."""
+        self.state.pm_runs = {}
+        (self.tmp / "data" / "pm-runs.json").unlink(missing_ok=True)
+        shutil.rmtree(self.tmp / "state" / "customers")
+        self.customer("acme", run_at=run_at_before)
+        self.started = []
+
+        def change():
+            with mock.patch.object(server.time, "time", return_value=now):
+                self.assertEqual(self.state.pm_set("acme", {"run_at": run_at}), (True, ""))
+        return change
+
+    def ran(self, at):
+        """A run that this office did not see: only the customer's own file has it."""
+        with contextlib.closing(store.Store(config.load("acme", self.state.pm_base))) as s:
+            s.add_run(at, error="", no_source=False)
+
+    def due(self, *clocks):
+        return [bool(self.state.pm_due(self.at(0, clock))) for clock in clocks]
+
+    def test_a_new_time_gives_no_second_check_and_loses_none(self):
+        for run_at in ("06:00", "09:00"):           # checked at 07:31: no other check today, whoever started it
+            for seen in (True, False):
+                change = self.move(self.at(0, "08:00"), run_at)
+                self.tick(self.at(0, "07:31")) if seen else self.ran(self.at(0, "07:31"))
+                change()
+                self.assertEqual(self.due("08:01", "09:00", "23:00"), [False] * 3, (run_at, seen))
+                self.assertEqual(self.state.pm_due(self.at(1, run_at)), ["acme"])
+        self.move(self.at(0, "07:00"), "09:00")()                     # not checked yet: at the new time
+        self.assertEqual(self.due("07:30", "08:59", "09:00"), [False, False, True])
+        self.move(self.at(0, "07:00"), "06:00")()                     # a time that has passed: at once
+        self.assertEqual(self.due("07:00"), [True])
+        # a Refresh before the old time was no morning check, and the new time does not turn it into one
+        change = self.move(self.at(0, "07:10"), "06:00")
+        self.ran(self.at(0, "07:00"))
+        change()
+        self.assertEqual(self.due("07:11"), [True])
+        self.state = self.office()                                    # also after a restart
+        self.assertEqual(self.due("07:11"), [True])
+        self.ran(self.at(0, "07:12"))
+        self.assertEqual(self.due("07:13"), [False])
+
+    def test_a_new_time_does_not_call_a_checked_list_old(self):
+        for now, ran in ((self.at(1, "08:00"), self.at(1, "07:31")), (self.at(1, "07:00"), self.at(0, "07:31"))):
+            change = self.move(now, "09:00")
+            self.ran(ran)
+            change()
+            with mock.patch.object(server.time, "time", return_value=now):
+                got = self.state.pm_followups("acme")
+            self.assertGreaterEqual(got["checkedAt"], got["plannedAt"])
+            with mock.patch.object(server.time, "time", return_value=self.at(2, "09:01")):
+                got = self.state.pm_followups("acme")
+            self.assertEqual(got["plannedAt"], self.at(2, "09:00"), "the next day counts from the new time")
+
     def test_old_or_damaged_schedule_file_blocks_nothing(self):
         later = self.at(42, "07:30")
         good = [["2024-01-01", 1.0]]
         for content in ("{", "[1]", "null", *(json.dumps({"acme": entry}) for entry in (
                 {"tries": [later, later], "done": later}, 5, {"tries": 5}, {"tries": [["2024-01-01", None]]},
-                {"tries": [["2024-01-01"]]}, {"tries": good * 2, "error": 5}, {"tries": good * 2, "error": {"at": 1}}))):
+                {"tries": [["2024-01-01"]]}, {"tries": good * 2, "error": 5}, {"tries": good * 2, "error": {"at": 1}}, {"since": "x"}, {"kept": []}))):
             (self.tmp / "data").mkdir(exist_ok=True)
             (self.tmp / "data" / "pm-runs.json").write_text(content)
             self.state = self.office()
@@ -2402,6 +2462,10 @@ class FollowupsTest(OfficeOverHttp):
         status, out = self.call("POST", "/api/followups/" + what, {"customer": "acme", **body}, token=self.state.token)
         return status, json.loads(out)
 
+    def settings(self, cid="acme"):
+        status, body = self.call("GET", "/api/followups/settings?customer=" + urllib.parse.quote(cid, safe=""), token=self.state.token)
+        return status, json.loads(body)
+
     def fresh_state(self):
         self.state.cache = None
         return json.loads(self.call("GET", "/api/state")[1])
@@ -2412,7 +2476,8 @@ class FollowupsTest(OfficeOverHttp):
         with mock.patch.dict(server.CONFIG["notify"], actions=True):        # the notification buttons change nothing here
             for token in (None, "wrong"):
                 self.assertEqual(self.call("GET", "/api/followups?customer=acme", token=token)[0], 403)
-                for what in ("act", "refresh", "channel"):
+                self.assertEqual(self.call("GET", "/api/followups/settings?customer=acme", token=token)[0], 403)
+                for what in ("act", "refresh", "channel", "setting"):
                     self.assertEqual(self.call("POST", "/api/followups/" + what, body, token=token)[0], 403)
         self.assertEqual(self.call("GET", "/api/followups?customer=acme", token=self.state.token, host="evil.example")[0], 403)
         self.assertEqual(len(self.get()[1]["parts"]["waiting_on_you"]), 1)
@@ -2439,9 +2504,11 @@ class FollowupsTest(OfficeOverHttp):
         for cid in ("globex", "../acme", "acme/../acme", "", "ACME!", "broken"):
             status, out = self.get(cid)
             self.assertEqual((status, out["ok"]), (404, False), cid)
+            self.assertEqual(self.settings(cid)[0], 404, cid)
         for cid in ("globex", "../acme", None, 5, ["acme"], {"a": 1}, "broken"):
-            for what in ("act", "refresh", "channel"):
-                status, out = self.post(what, customer=cid, item=1, action="done", channel="C1", on=True)
+            for what in ("act", "refresh", "channel", "setting"):
+                extra = {"level": "read"} if what == "setting" else {"item": 1, "action": "done", "channel": "C1", "on": True}
+                status, out = self.post(what, customer=cid, **extra)
                 self.assertEqual((status, out["ok"]), (404, False), cid)
         self.assertEqual([p.name for p in path.parent.iterdir()], ["customer.json"])
         self.assertFalse((self.base / "globex").exists())
@@ -2692,6 +2759,71 @@ class FollowupsTest(OfficeOverHttp):
         self.assertTrue(path.is_symlink())
         self.assertEqual(json.loads(real.read_text())["sources"]["slack"]["off"], ["C1"])
         self.assertFalse(self.get()[1]["channels"][0]["on"])
+        self.assertEqual(self.post("setting", level="read")[1], {"ok": True, "error": ""})
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(json.loads(real.read_text())["level"], "read")
+
+    def test_settings_hold_no_secret_email_or_id(self):
+        self.customer("acme", run_at="08:15", budget_usd=2, me={"jira": "account-4711", "slack": "U0SECRET"},
+                      sources={"jira": {"url": "https://jira.example", "email": "me@acme.example"},
+                               "slack": {"account": "composio-9", "workspace_url": "https://chat.example"}, "forum": {}})
+        with self.store() as s:
+            s.source_ok("slack", "", 100.0)
+            s.source_failed("jira", "Jira refused the login (401)", 200.0)
+            s.add_run(300.0, left=0, judge_error="")
+        answers = {"agent-office-acme-jira": False, "agent-office-acme-composio": None}
+        with mock.patch.object(config, "has_secret", side_effect=lambda c, n: answers["agent-office-%s-%s" % (c, n)]):
+            status, got = self.settings()
+        self.assertEqual(status, 200)
+        source = lambda name, **more: {"name": name, "okAt": None, "error": "", "failedSince": None, "incomplete": False,
+                                       "key": None, "keyName": None, **more}
+        self.assertEqual(got, {"customer": "acme", "name": "Acme", "folders": ["/w/acme"], "level": "draft", "run_at": "08:15",
+                               "budget_usd": 2, "checkedAt": 300.0, "lastError": None, "boardProblems": [], "sources": [
+                                   source("boards"),
+                                   source("jira", error="Jira refused the login (401)", failedSince=200.0, key="missing",
+                                          keyName="agent-office-acme-jira"),
+                                   source("slack", okAt=100.0, key="unknown", keyName="agent-office-acme-composio"),
+                                   source("forum")],
+                               "notSetUp": ["gitlab"]})
+        self.assertNotRegex(json.dumps(got), "4711|U0SECRET|@|composio-9")
+        with mock.patch.object(config, "has_secret", side_effect=AssertionError("the Keychain was asked")):
+            self.fresh_state()
+            self.assertEqual(self.get()[0], 200)
+
+    def test_a_setting_is_checked_and_keeps_the_rest(self):
+        path = self.customer("acme", sources={"slack": {"off": []}}, me={"jira": "1"}, extra={"kept": "\u00e9"})
+        before = json.loads(path.read_text())
+        for key, good, bad in (
+                ("level", ("read", "draft"), ("act", "", None, 1, True, ["read"], {"read": 1})),
+                ("run_at", ("00:00", "23:59"), ("24:00", "7:30", "07:60", "07:30\n", "\u0660\u0667:30", "", 730, None, True)),
+                ("budget_usd", (0.01, 10, 1.5), (0, -1, 10.01, 11, float("nan"), float("inf"), True, False, "1", None, [1]))):
+            for value in good:
+                self.assertEqual(self.post("setting", **{key: value}), (200, {"ok": True, "error": ""}), (key, value))
+                self.assertEqual(json.loads(path.read_text()), {**before, key: value})
+                before[key] = value
+            text = path.read_text()
+            for value in bad:
+                status, out = self.post("setting", **{key: value})
+                self.assertEqual((status, out["ok"], bool(out["error"])), (200, False, True), (key, value))
+            self.assertEqual(path.read_text(), text, key)
+        for other in ({}, {"name": "Other"}, {"folders": []}, {"level": "read", "run_at": "08:00"}, {"level": "read", "name": "x"},
+                      {"key": "level", "value": "read"}):
+            self.assertFalse(self.post("setting", **other)[1]["ok"], other)
+        self.assertEqual(path.read_text(), text)
+        with self.store() as s:
+            s.set_meta("slack_channels", [{"id": "C1", "name": "shop"}])
+        with mock.patch.object(Path, "write_text", autospec=True, side_effect=self.slow_write(Path.write_text)):
+            together = [threading.Thread(target=self.post, args=(what,), kwargs=more) for what, more in (
+                ("setting", {"level": "read"}), ("setting", {"run_at": "09:45"}), ("setting", {"budget_usd": 3}),
+                ("channel", {"channel": "C1", "on": False}))]
+            [t.start() for t in together]
+            [t.join() for t in together]
+        self.assertEqual(json.loads(path.read_text()), {**before, "level": "read", "run_at": "09:45", "budget_usd": 3,
+                                                        "sources": {"slack": {"off": ["C1"]}}})
+        for broken in ('{"name": "Acme", ', json.dumps({**before, "level": "act"})):
+            path.write_text(broken)
+            self.assertEqual(self.post("setting", level="draft")[0], 404)
+            self.assertEqual(path.read_text(), broken)
 
     @staticmethod
     def slow_write(real):

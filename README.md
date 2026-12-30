@@ -60,7 +60,8 @@ Four views: in the header on a computer, at the bottom on a phone.
   under **History**, today's timeline, waiting times, the last night, the last 7 days, spend
   per project and ticket, and the question log.
 - **Settings**: light, dark or as your device, and the view the page opens on, kept in your
-  browser; the Slack channels of each customer; the team; a test push; and under Advanced
+  browser; a card for each customer with how its follow-ups are set up (see
+  [the cards](#the-cards-in-settings)); the team; a test push; and under Advanced
   the last 300 hook events as the tools sent them (tool, event, session, folder, never a
   prompt or a reply), for when a session does not show up.
 
@@ -260,7 +261,8 @@ leaves the list when that discussion is resolved, unless you brought it back wit
 end of the list says when each customer was checked, with **Refresh**. A line above the list
 says what went wrong: a source that failed, a check that stopped, messages that are not judged
 yet, and what to do about it. "All clear" shows only when everything was checked since the
-last weekday morning.
+last weekday morning. For a customer without a source the page says instead that only your
+agents are there, and the end of the list under **All customers** does not name it.
 
 **Setup.** Each customer has a private folder on this computer, outside every repo:
 `~/.agent-office/customers/<id>/`. The id is made of lower-case letters, digits and dashes.
@@ -319,10 +321,19 @@ For Jira Cloud, make an API token without scopes: one with scopes needs another 
 - A check reads your own channels and chats. Messages of bots are left out, unless a person
   replied in their thread or they mention you. The first check goes back 14 days and can take
   20 minutes. What does not fit follows at the next check, and the page says so.
-- Settings lists the channels a check found, each with a switch; one that is off is not read
-  (`off` in `sources.slack`).
+- **Show** on the customer's card in Settings lists the channels a check found, each with a
+  switch; one that is off is not read (`off` in `sources.slack`).
 - The Composio key can do more than read Slack. This code only ever asks for the four reading
   tools in `ALLOWED_TOOLS` in `pm/http.py`.
+
+#### The cards in Settings
+
+One card per customer says what is read and whether it works: its folders, each source with
+what the last check said of it, the entry that is missing in the Keychain, and what is not set
+up. The office only asks the Keychain whether an entry is there, never for the key itself.
+**Change** sets three things in `customer.json`: replies (`level`), the time of the daily check
+(`run_at`) and the budget (`budget_usd`, at most 10 from the page). Everything else is changed
+in the file. A new time does not start a second morning check on a day that had one.
 
 **What leaves your computer.**
 

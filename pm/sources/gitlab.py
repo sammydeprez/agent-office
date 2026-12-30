@@ -50,7 +50,7 @@ class _GitLab:
     def __init__(self, customer):
         self.url = setting(customer, "gitlab", "url").rstrip("/")
         self.me = my_id(customer, "gitlab")
-        self.headers = {"PRIVATE-TOKEN": config.secret(customer["id"], "gitlab")}
+        self.headers = {"PRIVATE-TOKEN": config.secret(customer["id"], config.SECRETS["gitlab"])}
 
     def check_login(self):
         user = get_json(self.url, "/api/v4/user", {}, self.headers)[0]
