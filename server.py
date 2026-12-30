@@ -1242,6 +1242,11 @@ def blocks_itself(screen):
     return menu and bool(COUNTS_RE.search("\n".join(lines)))
 
 
+def works_on(screen):
+    """Whether a screen without a menu says that the agent works: then the status "blocked" is only behind."""
+    return not asked(screen)[1] and any(SPINNER_RE.match(l) and "esc to interrupt" in l for l in screen.splitlines())
+
+
 def without_cursor(lines, menu):
     """The lines of a menu as if its ❯ stood nowhere. Only the menu's own rows are read so, from its 1 on and
     with the number right below that 1: "> 1. Chapter" in a command or a reason stays as it is."""
@@ -1476,6 +1481,9 @@ class Questions:
     def sync(self, terminals, now, on_new=None):
         changed, waiting, replaced = False, {}, []
         agents_here = {t["address"] for t in terminals if t.get("agent") not in SHELLS}
+        # Started by an agent that is still there. What you run in the shell that you started a session from is no agent.
+        bosses = {t["address"] for t in terminals if t.get("agent") in ("claude", "claude-code", *OTHER_TOOLS)}
+        children = {t["address"] for t in terminals if t.get("parent") in bosses}
         for t in terminals:
             if t.get("agent") in SHELLS:
                 continue
@@ -1499,17 +1507,15 @@ class Questions:
             new, screen = not known or (entered and not is_open and kind == "blocked"), None
             if not new and kind == "blocked" and known[-1]["status"] == "answered" and "msg" not in t:
                 # Still stopped in the same turn: the next prompt, which no look saw the agent work towards. While
-                # the answered one is still on the screen nothing is new, until a while has passed. A screen
-                # without a menu that says it works is no prompt: then the status is only behind.
+                # the answered one is still on the screen nothing is new, until a while has passed.
                 screen = read_screen(t["address"], False, t.get("agent"))
-                busy = not asked(screen)[1] and any(SPINNER_RE.match(l) and "esc to interrupt" in l for l in screen.splitlines())
-                new = bool(screen) and (next_prompt(known[-1]["screen"], screen) or now - known[-1]["answeredAt"] > 20 and not busy)
+                new = bool(screen) and (next_prompt(known[-1]["screen"], screen) or now - known[-1]["answeredAt"] > 20 and not works_on(screen))
             if new:
                 if screen is None:
                     screen = t["msg"] if "msg" in t else self.look(key, t["address"], kind, t.get("agent"))
                 self.ask({"key": key, "address": t["address"], "name": t.get("name") or t.get("where") or t["address"],
                           "where": t.get("where"), "cwd": t.get("cwd"), "kind": kind, "tool": t.get("agent"),
-                          "child": t.get("parent") in agents_here,
+                          "child": t["address"] in children,
                           "viewOnly": "msg" in t},    # known from a hook only: there is no terminal here to type into
                          screen, now, on_new)
                 changed = True
@@ -1530,11 +1536,15 @@ class Questions:
                         i.update(status="closed", answer="(handled in Herdr, not from this page)", answeredAt=now)
                         replaced.append((i, screen))
                     else:
+                        # no push was sent for a prompt that blocks itself; what stands there now may wait for you
+                        silent = i.get("child") and i["kind"] == "blocked" and blocks_itself(i["screen"])
                         i["screen"] = screen
+                        if silent and on_new and not blocks_itself(screen) and not works_on(screen):
+                            on_new(i, sum(1 for q in self.items if q["status"] == "open"))
                     changed = True
         for old, screen in replaced:
-            self.ask({k: old.get(k) for k in ("key", "address", "name", "where", "cwd", "kind", "tool", "child", "viewOnly")},
-                     screen, now, on_new)
+            self.ask({**{k: old[k] for k in ("key", "address", "name", "where", "cwd", "kind", "tool", "viewOnly")},
+                      "child": old["address"] in children}, screen, now, on_new)
         self.started = True            # questions found at startup are not news
         self.waiting = waiting
         if changed:

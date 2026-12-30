@@ -464,9 +464,11 @@ class QuestionsTest(unittest.TestCase):
 
     def test_a_question_knows_whether_another_agent_started_its_session(self):
         boss = {"address": "t0", "agent": "claude", "status": "working", "turn": 1}
-        shell = {**boss, "agent": "zsh"}
+        shell, node = {**boss, "agent": "zsh"}, {**boss, "agent": "node"}
         for name, others, parent, child in (("by an agent", [boss], "t0", True), ("by you", [boss], None, False),
-                                            ("its agent is gone", [], "t0", False), ("from a shell", [shell], "t0", False)):
+                                            ("its agent is gone", [], "t0", False), ("from a shell", [shell], "t0", False),
+                                            ("from a shell that runs something", [node], "t0", False),
+                                            ("by Codex", [{**boss, "agent": "codex"}], "t0", True)):
             with self.subTest(name):
                 self.q.items, self.screens["t1"] = [], prompt("rm x")
                 self.sync(others + self.term("blocked", parent=parent))
@@ -477,6 +479,26 @@ class QuestionsTest(unittest.TestCase):
         self.screens["t1"] = prompt("rm y")                                 # the next prompt of the same turn
         self.sync([boss] + self.term("blocked", parent="t0"), 130.0)
         self.assertEqual([(i["status"], i["child"]) for i in self.q.items], [("closed", True), ("open", True)])
+        self.screens["t1"] = prompt("rm z")
+        self.sync(self.term("blocked", parent="t0"), 160.0)                 # its agent is gone by now
+        self.assertEqual(self.q.items[-1]["child"], False)
+
+    def test_a_silent_prompt_that_turns_into_one_that_waits_is_told(self):
+        boss = {"address": "t0", "agent": "claude", "status": "working", "turn": 1}
+        counting = prompt("rm x").replace(" Do you want", "  \u26a0 Claude Code will automatically block this request in 1:56, "
+                                          "to avoid holding up an unattended session\n\n Do you want", 1)
+        busy = "\u2736 Waiting\u2026 (47s \u00b7 esc to interrupt)"
+        for name, status, screen, told in (("a form", "blocked", "Token:\nEnter to submit", 1), ("an error", "error", "API error", 1),
+                                           ("it still counts", "blocked", counting.replace("1:56", "0:30"), 0),
+                                           ("it works again, the status is behind", "blocked", busy, 0)):
+            with self.subTest(name):
+                self.stop_on(counting)
+                self.q.items[-1]["child"] = True
+                self.news.clear()
+                for now in (50.0, 80.0, 110.0):
+                    self.screens["t1"] = screen
+                    self.sync([boss] + self.term(status, parent="t0"), now)
+                self.assertEqual(self.news, ["blocked"] * told)
 
     def test_a_reply_reaches_only_the_turn_it_was_written_for(self):
         for name, now, why in (
