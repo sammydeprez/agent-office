@@ -475,6 +475,9 @@ Without Tailscale on, the notification still comes, but the app cannot reach the
 The keys and the addresses of the devices are in `data/push.json`, readable by your user only.
 Whoever has that file can send notifications to your devices.
 
+**What gives no notification.** Claude Code blocks a prompt of an unattended session by itself after a
+while, and shows a countdown. When another agent started that session, the prompt is in the Inbox only.
+
 **Notifications through ntfy.** This works beside the app's own, or in place of them; with both on, you
 get each question twice. Pick a long random topic name, set `notify.ntfy_url` to
 `https://ntfy.sh/<that name>`, install the ntfy app and subscribe to the same topic. A push

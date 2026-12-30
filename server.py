@@ -1206,8 +1206,10 @@ CODEX_ASKS_RE = re.compile(r"^\s*(Would you like to (run the following command|m
 # time is no other question. A narrow terminal wraps the line, and a panel can
 # stand to the right of it. Only the whole sentence counts: a command can hold
 # something like it, and two commands must never pass for one.
-COUNTDOWN_RE = re.compile(r"^([ \t]*⚠\s+Claude\s+Code\s+will\s+automatically\s+block\s+this\s+request\s+in\s+)\d+(?::\d\d)+"
-                          r"(?=,\s+to\s+avoid\s+holding\s+up\s+an\s+unattended\s+session(?!\S))", re.M)
+COUNTDOWN = (r"^([ \t]*⚠\s+Claude\s+Code\s+will\s+automatically\s+block\s+this\s+request\s+in\s+)%s"
+             r"(?=,\s+to\s+avoid\s+holding\s+up\s+an\s+unattended\s+session(?!\S))")
+COUNTDOWN_RE = re.compile(COUNTDOWN % r"\d+(?::\d\d)+", re.M)
+COUNTS_RE = re.compile(COUNTDOWN % "a moment", re.M)       # the same line as asked() leaves it
 
 
 def asked(screen):
@@ -1231,6 +1233,13 @@ def asked(screen):
         # the topmost: a command can hold such a line too, and what stands above it has to count
         start = next((n for n in range(start, first) if CODEX_ASKS_RE.match(lines[n])), start)
     return lines[start:end + 1], True
+
+
+def blocks_itself(screen):
+    """Whether the prompt that a terminal is stopped on counts down to blocking itself. Such a line in what the
+    agent printed above the prompt does not count."""
+    lines, menu = asked(screen)
+    return menu and bool(COUNTS_RE.search("\n".join(lines)))
 
 
 def without_cursor(lines, menu):
@@ -1500,6 +1509,7 @@ class Questions:
                     screen = t["msg"] if "msg" in t else self.look(key, t["address"], kind, t.get("agent"))
                 self.ask({"key": key, "address": t["address"], "name": t.get("name") or t.get("where") or t["address"],
                           "where": t.get("where"), "cwd": t.get("cwd"), "kind": kind, "tool": t.get("agent"),
+                          "child": t.get("parent") in agents_here,
                           "viewOnly": "msg" in t},    # known from a hook only: there is no terminal here to type into
                          screen, now, on_new)
                 changed = True
@@ -1523,7 +1533,8 @@ class Questions:
                         i["screen"] = screen
                     changed = True
         for old, screen in replaced:
-            self.ask({k: old[k] for k in ("key", "address", "name", "where", "cwd", "kind", "tool", "viewOnly")}, screen, now, on_new)
+            self.ask({k: old.get(k) for k in ("key", "address", "name", "where", "cwd", "kind", "tool", "child", "viewOnly")},
+                     screen, now, on_new)
         self.started = True            # questions found at startup are not news
         self.waiting = waiting
         if changed:
@@ -2573,8 +2584,11 @@ class State:
             pass
 
     def on_question(self, item, open_count):
-        """A push for a new question, unless its session is muted or it only told you something."""
+        """A push for a new question, unless its session is muted or it only told you something. A prompt that
+        blocks itself holds up nobody when another agent started the session: it is in the Inbox only."""
         if item["address"] in self.muted or not self.questions.wants(item):
+            return
+        if item.get("child") and item["kind"] == "blocked" and blocks_itself(item["screen"]):
             return
         self.notifier.question(item, open_count)
 

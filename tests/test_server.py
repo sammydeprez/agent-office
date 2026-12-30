@@ -462,6 +462,22 @@ class QuestionsTest(unittest.TestCase):
         folder = lambda year: prompt(f"rm -rf -- \\\n\u26a0 Claude Code will automatically block this request in {year}")
         self.assertNotEqual(server.prompt_mark(folder(2025)), server.prompt_mark(folder(2026)))
 
+    def test_a_question_knows_whether_another_agent_started_its_session(self):
+        boss = {"address": "t0", "agent": "claude", "status": "working", "turn": 1}
+        shell = {**boss, "agent": "zsh"}
+        for name, others, parent, child in (("by an agent", [boss], "t0", True), ("by you", [boss], None, False),
+                                            ("its agent is gone", [], "t0", False), ("from a shell", [shell], "t0", False)):
+            with self.subTest(name):
+                self.q.items, self.screens["t1"] = [], prompt("rm x")
+                self.sync(others + self.term("blocked", parent=parent))
+                self.assertEqual(self.q.items[-1]["child"], child)
+                self.assertEqual(self.shown()["kind"], "blocked")           # in the Inbox either way
+        self.q.items, self.screens["t1"] = [], prompt("rm x")
+        self.sync([boss] + self.term("blocked", parent="t0"), 100.0)
+        self.screens["t1"] = prompt("rm y")                                 # the next prompt of the same turn
+        self.sync([boss] + self.term("blocked", parent="t0"), 130.0)
+        self.assertEqual([(i["status"], i["child"]) for i in self.q.items], [("closed", True), ("open", True)])
+
     def test_a_reply_reaches_only_the_turn_it_was_written_for(self):
         for name, now, why in (
                 ("unchanged", {}, ""), ("looked at in Herdr meanwhile", {"status": "idle"}, ""),
@@ -939,7 +955,18 @@ class AsksTest(unittest.TestCase):
             state.targets = {"t4"}
             self.assertTrue(state.mute("t4", True)[0])
             state.on_question(item("t4", "blocked", ""), 1)
+            left = lambda time: f"  \u26a0 Claude Code will automatically block this request in {time}, to avoid holding up an unattended session\n\n"
+            counting = prompt("rm x").replace(" Do you want", left("1:56") + " Do you want", 1)
+            wrapped = counting.replace("request in 1:56", "request in\n    1:56")
+            for screen in (counting, wrapped):
+                state.on_question({**item("t6", "blocked", screen), "child": True}, 1)      # goes on by itself, and tells its agent
             self.assertEqual(pushed, ["t2", "t3", "t5"])
+            state.on_question({**item("t7", "blocked", counting), "child": False}, 1)       # your own session
+            state.on_question(item("t8", "blocked", counting), 1)                           # logged before this was known
+            state.on_question({**item("t9", "blocked", prompt("rm x")), "child": True}, 1)  # waits until you answer
+            state.on_question({**item("t10", "blocked", left("1:56") + prompt("rm x")), "child": True}, 1)     # only in what it printed
+            self.assertEqual(pushed[3:], ["t7", "t8", "t9", "t10"])
+            pushed[3:] = []
             self.assertFalse(state.mute("t9", True)[0])
             self.assertEqual(server.State(tmp, data_dir=tmp / "data", state_dir=tmp / "state").muted, {"t4"})     # kept over a restart
 
