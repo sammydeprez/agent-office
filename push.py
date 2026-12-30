@@ -91,7 +91,8 @@ def install():
 
 def log(what):
     """For the output of the office: never with an address or a key in it."""
-    print(f"push: {what}", file=sys.stderr, flush=True)
+    with contextlib.suppress(OSError, ValueError):             # nobody may be reading it any more
+        print(f"push: {what}", file=sys.stderr, flush=True)
 
 
 def b64(data):
@@ -203,22 +204,23 @@ def connect(host, end):
 def post(endpoint, body, headers):
     """Sends one message. Returns "" when it was taken, "gone" when the device is no longer there, else what went wrong."""
     host, path = address(endpoint)
-    end, over, conn = time.monotonic() + TIMEOUT, threading.Event(), None
+    end, over, conn, clock = time.monotonic() + TIMEOUT, threading.Event(), None, None
 
     def cut():
         """A timeout of a socket starts again with each byte; this ends all of it."""
         over.set()
-        with contextlib.suppress(OSError, AttributeError):
-            socket.socket.shutdown(conn.sock, socket.SHUT_RDWR)
-    clock = None
+        with contextlib.suppress(OSError):
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
     try:
         conn = connect(host, end)
+        sock = conn.sock                       # http.client lets go of it before the answer is read, when that ends the connection
         clock = threading.Timer(max(end - time.monotonic(), 0), cut)
         clock.daemon = True
         clock.start()
         conn.request("POST", path, body=body, headers=headers)
-        answer = conn.getresponse()
-        said = answer.read(2000).decode("utf-8", "replace")
+        answer, said = conn.getresponse(), ""
+        with contextlib.suppress(OSError, http.client.HTTPException, ValueError):      # how it went is known by now: the rest only says why
+            said = answer.read(2000).decode("utf-8", "replace")
     except (OSError, http.client.HTTPException, ValueError) as e:
         if over.is_set() or isinstance(e, socket.timeout):
             return "The push service did not answer in time."
@@ -430,10 +432,22 @@ class Push:
             heapq.heappush(self.line, (time.monotonic() + seconds, next(self.count), job))
             if not self.working:
                 self.working = threading.Thread(target=self.work, daemon=True)
-                self.working.start()
+                try:
+                    self.working.start()
+                except Exception as e:           # no room for a thread: the next message tries again, with this one in line
+                    self.working = None
+                    log(f"nothing can be sent now ({type(e).__name__})")
         self.wake.set()
 
     def work(self):
+        try:
+            self.empty_line()
+        finally:                                 # whatever ended it, the next message starts another one
+            with self.turn:
+                if self.working is threading.current_thread():
+                    self.working = None
+
+    def empty_line(self):
         while True:
             self.wake.clear()
             with self.turn:
@@ -447,7 +461,7 @@ class Push:
                 continue
             try:
                 job()
-            except Exception as e:               # the next one still has its turn
+            except BaseException as e:           # the next one still has its turn
                 log(f"a message was not sent ({type(e).__name__})")
 
     def test(self, did, badge=lambda: None):

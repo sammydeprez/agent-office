@@ -343,6 +343,9 @@ class QuestionsTest(unittest.TestCase):
         for screen in (whole("\u276f No, exit", "  Yes, I trust this repository"), whole("\u276f 1. Yes, I trust this folder", "  2. No, exit"),
                        whole("\u276f 1. Yes, I trust this folder", "  2. No, exit", *[f"status {n}" for n in range(16)]),
                        whole("\u276f 1. Yes, I trust", "     this folder", "  2. No, exit"),          # a narrow terminal
+                       whole("\u276f No, exit", "  Yes, I trust this", "  repository", *[f"status {n}" for n in range(16)], "? for shortcuts"),
+                       prompt("ls") + "\n" + whole("  Yes, I trust this repository", "\u276f No, exit"),      # below an older menu
+                       two("Do you trust the files in this", "Yes, proceed", "No, exit").replace("in this", "in this\n folder?\n\n /w/shop\n\n It may read them."),
                        two("Do you trust the contents of this directory? Working with", "Yes, continue", "No, quit"),
                        "\n".join(["\u256d" + "\u2500" * 50 + "\u256e", *["\u2502" + l.ljust(50) + "\u2502" for l in boxed], "\u2570" + "\u2500" * 50 + "\u256f"])):
             shown = self.stop_on(screen)
@@ -352,9 +355,27 @@ class QuestionsTest(unittest.TestCase):
             with mock.patch.dict(server.CONFIG["notify"], ntfy_url="https://ntfy.example/x", link="https://o.example"):
                 self.assertEqual(server.Notifier().prompt_payload(self.q.items[-1])["actions"], [])
         self.assertEqual(self.typed, [])
-        for other in ("Do you want to proceed?\n\u276f 1. Yes, and trust this folder\n  2. No", prompt("grep 'Yes, I trust this folder' 'No, exit'"),
-                      two("Do you want to go on?", "Yes, continue", "No, quit")):
-            self.assertFalse(self.stop_on(other)["trust"], other)
+        # prompts that only hold the words, as in work on this office itself: they keep their choices and their keys
+        words = "Yes, I trust this folder' -e 'No, exit"
+        source = [f"{n}:{l}" for name in ("server.py", "tests/test_server.py") for n, l in enumerate((server.HERE / name).read_text().splitlines(), 1)
+                  if re.search("I trust|No, exit|Do you trust", l)]
+        known = ["  Yes, I trust this folder", "  No, exit"]
+        asks = [" Do you trust the files in this folder?", " Do you trust the contents of this directory?"]
+        for other in (menu(" Do you want to proceed?").replace("1. Yes", "1. Yes, and trust this folder"), prompt("grep '" + words + "'"),
+                      prompt("ls").replace("don't ask again", f"don't ask again for: grep -n '{words}' *"),
+                      prompt("cat <<E\n   " + "\n   ".join(known + asks)), prompt("\n   ".join(source)), codex_prompt("cat notes", *known, *asks),
+                      menu(" Edit file", " tests/test_server.py", "\u254c" * 40, *[f" {n} +{l}" for n, l in enumerate(known + asks)], "\u254c" * 40, " Do you want to make this edit?"),
+                      menu(*asks, *known, " Which one is right?"), two("Do you want to go on?", "Yes, continue", "No, quit"),
+                      two(asks[0].strip() + "\n\n Delete the build?", "Yes, proceed", "No, exit"), two(asks[1].strip() + "\n\n Go on?", "Yes, continue", "No, quit"),
+                      "\n".join([two(asks[1].strip(), "Yes, continue", "No, quit"), RULE, " Leave now?", " \u203a 1. Yes, continue", "   2. No, quit"]),
+                      *("\n".join([*above, *[f"line {n}" for n in range(16)], "Overwrite a.txt? (y/N)"]) for above in (source, known, asks + ["> " + known[0].strip(), known[1]]))):
+            with self.subTest(other):
+                shown = self.stop_on(other)
+                self.assertEqual((shown["trust"], shown["options"]), (False, server.prompt_options(other)))
+                with mock.patch.dict(server.CONFIG["notify"], ntfy_url="https://ntfy.example/x", link="https://o.example"):
+                    self.assertTrue(server.Notifier().prompt_payload(self.q.items[-1])["actions"])
+                self.typed.clear()
+                self.assertEqual(self.press(shown, "1"), (True, ""))
 
     def test_a_refused_answer_shows_the_new_prompt(self):
         shown = self.stop_on(prompt("rm -rf build"))

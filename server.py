@@ -805,8 +805,12 @@ def app_question(item):
     lines, menu = asked(item.get("screen")) if blocked else (agent_lines(item), False)
     first = max((n for n, l in enumerate(lines) if (OPTION_RE.match(l) or [""] * 2)[1] == "1"), default=len(lines)) if menu else len(lines)
     question = question_title(item)
-    if blocked and (asks_trust(item) or TRUST_WORDS_RE.search(" ".join([question, *lines]))):
+    if asks_trust(item):
         return f"{item['name']} waits in Herdr", "It can only go on after an answer in its own terminal, on the computer."
+    # in doubt nothing of it is sent; what could be sent stands around the first choice
+    near = " ".join([question, " ".join(lines[:first])[-2000:], " ".join(lines[first:])[:2000]])
+    if blocked and TRUST_WORDS_RE.search(near):
+        return f"{item['name']} stopped on a prompt", "Open the office to see it."
     question = question if "?" in question else ""                 # else it is only the name of the kind
     clean = lambda some: [l for l in (l.strip(" \t│┃") for l in some) if l and not BORDER_RE.match(l)]
     about, choices = [l for l in clean(lines[:first]) if l not in question][-8:], clean(lines[first:])
@@ -1305,11 +1309,14 @@ def read_answer(address, tool=None):
 TRUST_RE = re.compile(r"^\s*(?:[❯›>]\s*)?(?:\d[.)]\s+)?(Yes, I trust this (?:repository|folder)|No, exit)\s*$", re.M)
 
 
-# the choices, and the question where the choices alone say too little: Claude Code, Codex and an older Claude Code
+# how two choices start, and the question where the choices alone say too little: Claude Code, Codex and an older Claude Code
 TRUST_MENUS = [[re.compile(words) for words in menu] for menu in (
-    (r"\bYes, I trust this (?:repository|folder)\b", r"\bNo, exit\b", ""),
-    (r"\bYes, continue\b", r"\bNo, quit\b", r"\bDo you trust the contents of this directory\?"),
-    (r"\bYes, proceed\b", r"\bNo, exit\b", r"\bDo you trust the files in this folder\?"))]
+    (r"Yes, I trust this (?:repository|folder)\b", r"No, exit\b", ""),
+    (r"Yes, continue\b", r"No, quit\b", r"\bDo you trust the contents of this directory\?$"),
+    (r"Yes, proceed\b", r"No, exit\b", r"\bDo you trust the files in this folder\?$"))]
+# the two choices right below each other, also without numbers; a choice can be wrapped
+_YES, _NO = (r"^\s*(?:[❯›>]\s*)?(?:\d[.)]\s+)?" + words + r"\s*$" for words in (r"Yes,\s+I\s+trust\s+this\s+(?:repository|folder)", r"No,\s+exit"))
+TRUST_PAIR_RE = re.compile(f"{_YES}\\n{_NO}|{_NO}\\n{_YES}", re.M)
 # what may be such a question in words that are not known here
 TRUST_WORDS_RE = re.compile(r"\btrust(?=.*\b(folder|director(y|ies)|files?|workspace|repository|project)\b)"
                             r"|\b(folder|director(y|ies)|files?|workspace|repository|project)\b.*\btrust", re.I)
@@ -1318,17 +1325,33 @@ TRUST_WORDS_RE = re.compile(r"\btrust(?=.*\b(folder|director(y|ies)|files?|works
 def asks_trust(item):
     """Claude Code and Codex stop on this in a folder they were never opened in. The office never answers it: not
     every version numbers the choices, and trusting a folder is up to you, at the computer. The menu can stand in a
-    box, be wrapped in a narrow terminal, and have any number of lines below it."""
+    box, be wrapped in a narrow terminal, and have any number of lines below it. Only the choices of the prompt that
+    is open count, and the question right above them: a command or an edit can hold the same words."""
     if item.get("kind") != "blocked":
         return False
     screen = re.sub(r"[│┃]", " ", item.get("screen") or "")
-    if len({m[:3] for m in TRUST_RE.findall("\n".join(screen.splitlines()[-15:]))}) == 2:
-        return True
     lines, menu = asked(screen)
-    if menu:                       # what stands above the choices can be a command with the same words
-        lines = lines[max(n for n, l in enumerate(lines) if (OPTION_RE.match(l) or [""] * 2)[1] == "1"):]
-    choices, whole = " ".join(" ".join(lines).split()), " ".join(screen.split())
-    return any(yes.search(choices) and no.search(choices) and asks.search(whole) for yes, no, asks in TRUST_MENUS)
+    if not menu and len({m[:3] for m in TRUST_RE.findall("\n".join(screen.splitlines()[-15:]))}) == 2:
+        return True
+    # a menu without numbers: anywhere, or below the last one that has them; what is asked below it is newer
+    rest = [l for l in screen.splitlines() if l.strip()]
+    if menu:
+        rest = rest[max(n for n, l in enumerate(rest) if OPTION_RE.match(l)) + 1:]
+    text = "\n".join(rest)
+    if any(re.search(r"[❯›>]", m.group()) and not re.search(r"\w\?(\s|$)", text[m.end():]) for m in TRUST_PAIR_RE.finditer(text)):
+        return True
+    if not menu:
+        return False
+    first, choices = max(n for n, l in enumerate(lines) if (OPTION_RE.match(l) or [""] * 2)[1] == "1"), []
+    for line in lines[first:]:
+        m = OPTION_RE.match(line)
+        if m:
+            choices.append(m.group(2))
+        else:
+            choices[-1] += " " + line.strip()
+    above = " ".join(" ".join(lines[:first]).split())
+    question = above[:max((m.end() for m in re.finditer(r"\?(?=\s|$)", above)), default=0)]     # up to the last one that is asked
+    return any(any(map(yes.match, choices)) and any(map(no.match, choices)) and asks.search(question) for yes, no, asks in TRUST_MENUS)
 
 
 OLD_PAGE = "This page is older than the office. Reload it."

@@ -74,7 +74,8 @@ class Phone:
 
 
 class Service(BaseHTTPRequestHandler):
-    """The push service. server.says: path -> (status, body), a list of those, an Event to wait for, or "drips"."""
+    """The push service. server.says: path -> (status, body), a list of those, an Event to wait for, or a
+    text after which a byte comes now and then, without an end."""
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
@@ -85,9 +86,10 @@ class Service(BaseHTTPRequestHandler):
         if isinstance(says, threading.Event):
             says.wait(20)
             says = (201, b"")
-        if says == "drips":                       # a byte now and then, without an end
+        if isinstance(says, str):
             with contextlib.suppress(OSError):
-                for _ in range(100):
+                self.wfile.write(says.encode())
+                for _ in range(60):
                     self.wfile.write(b"H")
                     time.sleep(0.05)
             return
@@ -122,7 +124,9 @@ class WithService(unittest.TestCase):
 
         def connect(host, end):
             self.hosts.append(host)
-            return http.client.HTTPConnection("127.0.0.1", self.service.server_port, timeout=10)
+            conn = http.client.HTTPConnection("127.0.0.1", self.service.server_port, timeout=10)
+            conn.connect()
+            return conn
         for name, value in (("connect", connect), ("RETRY", 0.05)):
             patch = mock.patch.object(push, name, value)
             patch.start()
@@ -222,6 +226,13 @@ class ConnectTest(unittest.TestCase):
                     self.assertEqual(push.post("https://other.push.apple.com/a", b"x", {}), "The push service could not be reached.")
                     self.assertEqual(service.got, [])
                     self.assertEqual(push.post(APPLE + "a", b"x", {}), "")
+                    # such an answer takes the socket out of the connection before it is read
+                    for start in ("HTTP/1.1 500 x\r\nConnection: close\r\n\r\n", "HTTP/1.0 500 x\r\n\r\n", "HTTP/1.1 500 x\r\nContent-Length: 900\r\n\r\n"):
+                        service.says["/drips"], started = start, time.time()
+                        with mock.patch.object(push, "TIMEOUT", 0.6):
+                            self.assertEqual(push.post(APPLE + "drips", b"x", {}), "The push service refused it (error 500).", start)
+                        self.assertLess(time.time() - started, 1.5, start)
+                    del service.got[1:]
                     with mock.patch.object(push, "TIMEOUT", 0):
                         self.assertEqual(push.post(APPLE + "a", b"x", {}), "The push service did not answer in time.")
             self.assertEqual([(path, headers["Host"]) for path, headers, _ in service.got], [("/a", "web.push.apple.com")])
@@ -280,7 +291,7 @@ class DevicesTest(WithService):
         broken = self.add(office, "broken")
         next(d for d in office.devices if d["id"] == broken.id)["p256dh"] = push.b64(b"\x04" + b"\x01" * 64)       # no point on the curve
         fine = self.add(office, "fine")
-        self.service.says = {"/slow": slow, "/drips": "drips"}
+        self.service.says = {"/slow": slow, "/drips": "H"}
         error = lambda name: next(d["lastError"] for d in office.devices if d["endpoint"].endswith(name))
         with mock.patch.object(push, "TIMEOUT", 0.3):                       # for the whole push, however many bytes come
             started = time.time()
@@ -313,6 +324,21 @@ class DevicesTest(WithService):
         until(self, lambda: not office.working)
         titles = [m["notification"]["title"] for m in self.read(phone)]
         self.assertEqual(titles, ["first", *map(str, range(2 * push.WAITING, 3 * push.WAITING))])       # the oldest went
+
+    def test_no_error_stops_the_line(self):
+        office = push.Push(self.tmp)
+        phone = self.add(office)
+        with mock.patch.object(push.threading.Thread, "start", side_effect=RuntimeError("can't start new thread")), contextlib.redirect_stderr(io.StringIO()):
+            office.tell("first", "b")                                       # the office itself goes on
+        self.assertIsNone(office.working)
+        for error in (KeyboardInterrupt, SystemExit, MemoryError):
+            office.tell("t", "b", badge=mock.Mock(side_effect=error))
+        with mock.patch.object(push, "log", side_effect=BrokenPipeError), mock.patch.object(threading, "excepthook"):
+            office.later(0, mock.Mock(side_effect=ValueError))              # what ends the worker leaves the place free
+            until(self, lambda: not office.working)
+        office.tell("last", "b")
+        until(self, lambda: not office.working and any(m["notification"]["title"] == "last" for m in self.read(phone)))
+        self.assertEqual(self.read(phone)[0]["notification"]["title"], "first")
 
     def test_a_late_answer_about_an_old_address_does_not_touch_the_new_one(self):
         office = push.Push(self.tmp)
@@ -579,9 +605,15 @@ class MomentsTest(unittest.TestCase):
         for screen, page in ((TRUST, True), (TRUST + "\n\n" + "\n".join(f"status {n}" for n in range(16)), True),
                              ("Do you trust the contents of this directory?" + two.format("Yes, continue", "No, quit"), True),
                              ("Do you trust the files in this folder?" + two.format("Yes, proceed", "No, exit"), True),
-                             ("Trust these files?" + two.format("Sure", "Never"), False), ("Is this workspace trusted?", False)):
-            self.assertEqual(server.app_question(item(screen=screen))[0], "shop waits in Herdr", screen)
+                             ("Trust these files?" + two.format("Sure", "Never"), False), ("Is this workspace trusted?", False),
+                             ("aws iam create-role --policy file://trust.json\n Do you want to proceed?" + two.format("Yes", "No"), False)):
+            self.assertEqual(server.app_question(item(screen=screen)), ("shop waits in Herdr", "It can only go on after an answer in its own terminal, on the computer.")
+                             if page else ("shop stopped on a prompt", "Open the office to see it."), screen)
             self.assertEqual(server.asks_trust(item(screen=screen)), page, screen)           # in doubt, only the push is careful
+        started = time.time()
+        with mock.patch.object(server, "question_title", return_value="Stopped on a prompt"):              # slow by itself on such a text
+            self.assertEqual(server.app_question(item(screen="trust " * 30000 + "folder?", viewOnly=True))[1], "Open the office to see it.")
+        self.assertLess(time.time() - started, 3)                                           # a hook can bring a text of any length
         self.assertEqual(server.app_question(item(kind="reply", screen="● I trust the files are fine. Merge?"))[0], "shop is waiting for your reply")
 
     def test_a_question_that_is_over_is_not_sent(self):

@@ -385,8 +385,9 @@ You get one at the same moments as with ntfy, with the same quiet hours and grou
 question it names the session and shows the question, what it is about and the choices; a tap opens
 the app at that question. One that you answered or closed before its notification went out is not
 sent. The icon shows how much waits on you, of all customers. A session that asks whether you trust a
-folder only says that it waits in Herdr. At most ten devices; each can be removed in Settings, also
-from another one, and then stays off until you turn it on there again.
+folder only says that it waits in Herdr, and a prompt that may be about that only that it stopped. At
+most ten devices; each can be removed in Settings, also from another one, and then stays off until
+you turn it on there again.
 
 What leaves the computer: each message is encrypted for that one device. The push service of the
 browser's maker (Apple, Google, Mozilla or Microsoft) sees when a message is sent, to which device and

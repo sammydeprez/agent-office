@@ -26,6 +26,7 @@ const able = () => !!navigator.serviceWorker && !!globalThis.PushManager && !!gl
 // changed(any): whether any device is on, each time that is known
 export function createPush(ctx, changed = () => {}) {
   let office = null, failed = "";                 // the office's answer, and why there is none
+  let shown = "";                                 // the state that the page shows
   let busy = "", said = {};                       // what is going on, and { at, good, text } of the last tap
   let line = Promise.resolve();                   // one thing at a time: opening the app and a tap can meet
   const inTurn = job => (line = line.then(job, job));
@@ -82,7 +83,12 @@ export function createPush(ctx, changed = () => {}) {
   }
   const look = async () => { try { await ask(); } catch (e) { failed = "Failed"; } };
   // what kept it from working can be put right elsewhere: with Settings in front that shows when he comes back
-  const wake = () => inTurn(async () => { await renew(); if (visible(el)) await look(); draw(); });
+  const wake = () => inTurn(async () => {
+    await renew();
+    if (visible(el)) await look();
+    if (!busy && said.at === "this" && state() !== shown) said = {};         // the last result is about how it was
+    draw();
+  });
 
   /* ---------- the taps ---------- */
   const visible = node => node.isConnected && !!node.offsetParent;
@@ -90,10 +96,10 @@ export function createPush(ctx, changed = () => {}) {
      is busy is not disabled, because that drops the focus; it comes back only when it is not somewhere else by now. */
   const tap = (name, at, job, next) => async () => {
     if (busy) return;
-    const from = document.activeElement;
+    const from = document.activeElement, was = shown;
     busy = name; said = { at }; draw();
     let answer;
-    try { answer = await job(); } catch (e) { answer = { text: "That did not work. Try again." }; }
+    try { answer = await job(was); } catch (e) { answer = { text: "That did not work. Try again." }; }
     try { await inTurn(ask); } catch (e) {}
     busy = ""; said = { at, ...(typeof answer === "function" ? answer() : answer) };
     draw();
@@ -117,11 +123,10 @@ export function createPush(ctx, changed = () => {}) {
     return r.ok ? { good: true, text: "Sent. It should show within a few seconds." }
       : () => ({ text: r.error === office?.this?.lastError ? "The test did not arrive." : r.error });      // the sentence above has the reason
   }, () => [testButton, onButton, againButton]);
-  const check = tap("check", "this", async () => {
-    const was = state();
-    return () => (AGAIN.includes(state()) ? { text: `Checked at ${clock(Date.now() / 1000)}${state() === was ? ": nothing changed" : ""}.` }
-      : { good: true, text: "That is solved." + (state() === "off" ? " You can turn them on here." : "") });
-  }, () => [againButton, onButton, testButton]);
+  const check = tap("check", "this", async was =>
+    () => (AGAIN.includes(state()) ? { text: `Checked at ${clock(Date.now() / 1000)}${state() === was ? ": nothing changed" : ""}.` }
+      : { good: true, text: "That is solved." + (state() === "off" ? " You can turn them on here." : "") }),
+  () => [againButton, onButton, testButton]);
 
   /* ---------- Settings ---------- */
   const AGAIN = ["blocked", "missing", "broken", "unknown"];         // what he puts right elsewhere
@@ -190,7 +195,7 @@ export function createPush(ctx, changed = () => {}) {
   const set = (node, text) => { if (node.textContent !== text) node.textContent = text; };
   const added = d => new Date(d.added * 1000).toLocaleDateString([], { day: "numeric", month: "short" });
   function draw() {
-    const is = state(), on = is === "on" || is === "failed", at = ctx.state()?.now || Date.now() / 1000;
+    const is = shown = state(), on = is === "on" || is === "failed", at = ctx.state()?.now || Date.now() / 1000;
     set(now, words[is] ? words[is]() : ""); now.className = is === "failed" || is === "broken" || is === "unknown" ? "err" : "";
     set(note, office?.note || ""); note.hidden = !note.textContent;
     command.hidden = is !== "missing"; set(command.firstChild, office?.command || "");
@@ -216,7 +221,7 @@ export function createPush(ctx, changed = () => {}) {
       node.className = !node.textContent ? "" : busy ? "mid" : said.good ? "good" : "err";       // an empty .err is not shown at all
     }
     detail.hidden = !office;
-    if (office) { box.checked = !!office.detail; set(shows, office.detail ? "Also on the lock screen, where others can read it." : "It only says that an agent is waiting for you."); }
+    if (office) { box.checked = !!office.detail; set(shows, office.detail ? "Also on the lock screen, where others can read it." : "Off: it only says that an agent is waiting for you."); }
     changed(!!office?.this || devices.length > 0);
   }
   draw();

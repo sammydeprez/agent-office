@@ -1271,6 +1271,13 @@ test("permission_is_asked_on_the_tap_and_turning_off_takes_it_all_back", async (
   assert.deepEqual([refused.log, other.posted], [["asked"], []]);
   assert.match(pushSays(other), /^Blocked/);
   assert.deepEqual([focus(), told(other)], ["Check again", "Not turned on: notifications are blocked."]);
+  const back = async () => { other.fire("visibilitychange"); await other.settle(); };
+  await back();
+  assert.match(told(other), /^Not turned on/, "as long as nothing changed");
+  refused.Notification.permission = "default";
+  await back();
+  assert.match(pushSays(other), /^Off\./);
+  assert.equal(told(other), "", "it is no longer true");
 });
 
 test("what_was_put_right_elsewhere_shows_at_once_and_turns_nothing_on", async () => {
@@ -1288,6 +1295,15 @@ test("what_was_put_right_elsewhere_shows_at_once_and_turns_nothing_on", async ()
   await press(page, pushBox(page), "Check again");
   assert.match(told(page), /^Checked at \d\d:\d\d: nothing changed\.$/);
   assert.equal(document.activeElement.textContent, "Check again");
+  answer = stands();
+  await back(page);
+  assert.deepEqual([pushSays(page).slice(0, 4), told(page)], ["Off.", ""], "nothing changed is no longer true");
+  answer = stands({ key: "", missing: true });
+  await back(page);
+  device.Notification.permission = "denied";
+  await press(page, pushBox(page), "Check again");
+  assert.match(told(page), /^Checked at \d\d:\d\d\.$/, "from one problem to another is a change");
+  device.Notification.permission = "default";
   answer = stands();
   await press(page, pushBox(page), "Check again");
   assert.match(pushSays(page), /^Off\./);
@@ -1370,7 +1386,7 @@ test("other_devices_have_a_remove_and_the_switch_says_when_it_was_not_saved", as
   page.answer = { ok: true };
   box.checked = false; await box.onchange(); await page.settle();
   assert.deepEqual([box.checked, told(page, 2)], [false, "Saved."]);
-  assert.match(words(), /It only says that an agent is waiting for you\./);
+  assert.match(words(), /Off: it only says that an agent is waiting for you\./);
 });
 
 test("notifications_stand_after_the_look_and_say_when_each_comes_twice", async () => {
