@@ -2,7 +2,7 @@
 // something changed, so what you type, your cursor and the focus stay. Everything from outside goes in as text.
 
 import { h, age, ago, dayClock, once, midnight, date } from "./dom.js";
-import { SOURCES, ONLY_HERE } from "../followups.js";
+import { SOURCES, onlyHere } from "../followups.js";
 
 const LINES = 12;          // of a terminal screen, until you ask for all of it
 const TRUST = "Claude asks once whether you trust this folder, before it does anything in it. Answer that in Herdr on your Mac: this page does not answer it for you.";
@@ -110,7 +110,7 @@ export function createReading(ctx, on) {
     const main = button("", "main free"), done = button("Done"), tomorrow = button("Tomorrow", "soft"), when = button("Pick a date", "soft free"), not = button("Not mine", "soft"), undo = button("Undo");
     const day = h("input", { type: "date", "aria-label": "Hide until" }), hide = h("button", { type: "submit", class: "b main" }, "Hide");
     const form = h("form", { class: "until", novalidate: "" }, h("span", { class: "mid" }, "Hide until"), day, hide);
-    const err = h("p", { class: "err", role: "alert" }), here = h("p", { class: "mid why", id: "only-here" }, ONLY_HERE);
+    const err = h("p", { class: "err", role: "alert" }), here = h("p", { class: "mid why", id: "only-here" });
     const wait = h("p", { class: "mid wait", role: "status" });
     area.oninput = () => keep(pane.row.item, area.value);
     const openForm = open => { form.hidden = !open; when.setAttribute("aria-expanded", String(open)); };
@@ -169,10 +169,10 @@ export function createReading(ctx, on) {
       for (const b of [done, tomorrow, when, not]) b.hidden = !open;
       undo.hidden = open;
       if (!open) openForm(false);
-      const jira = it.source === "jira";
-      done.title = jira ? ONLY_HERE : "";
-      if (jira) done.setAttribute("aria-describedby", here.id); else done.removeAttribute("aria-describedby");
-      here.hidden = !jira;
+      const only = onlyHere(it.source);
+      done.title = here.textContent = only;
+      if (only) done.setAttribute("aria-describedby", here.id); else done.removeAttribute("aria-describedby");
+      here.hidden = !only;
     } };
   }
 

@@ -805,7 +805,8 @@ const CARDS = {
     sources: [source("boards"), source("jira", { error: "Jira refused the login (401)", failedSince: NOW - 90000 }),
       source("gitlab", { okAt: null, key: "missing" }), source("slack")], notSetUp: [] },
   globex: { name: "Globex <img>", folders: [], level: "read", run_at: "09:00", budget_usd: 2,
-    sources: [source("boards"), source("gitlab", { okAt: null, key: "unknown", keyName: "agent-office-globex-gitlab" })], notSetUp: ["jira", "slack"] },
+    sources: [source("boards"), source("gitlab", { okAt: null, key: "unknown", keyName: "agent-office-globex-gitlab" }),
+      source("devcenter", { okAt: null, key: "missing", keyName: "agent-office-globex-devcenter" })], notSetUp: ["jira", "slack"] },
 };
 const cardOf = id => ({ customer: id, checkedAt: NOW - 3600, lastError: null, boardProblems: [], ...structuredClone(CARDS[id]) });
 // the list says nothing about keys: only the settings do
@@ -842,6 +843,7 @@ test("a_card_says_per_customer_what_is_set_up_and_whether_it_works", async () =>
   assert.equal(page.buttons(factOf(page, "GitLab"), "Check again")[0].getAttribute("aria-label"), "Check again for the GitLab key");
   assert.equal(factOf(page, "Not set up"), undefined);
   assert.deepEqual(said(page, "GitLab", 1), ["never read yet", "The Keychain could not be checked for agent-office-globex-gitlab."]);
+  assert.deepEqual(said(page, "Dev Center", 1), ["Not signed in: agent-office-globex-devcenter is not in the Keychain", "Sign in as in the README under Dev Center."]);
   assert.deepEqual(said(page, "Boards", 1), ["Not compared: that needs Jira."]);
   assert.equal(factOf(page, "Not set up", 1).querySelector("dd").textContent, "Jira, Slack");
   assert.equal(factOf(page, "Folders", 1).querySelector("dd").textContent, "None listed");
@@ -856,6 +858,12 @@ test("a_card_says_per_customer_what_is_set_up_and_whether_it_works", async () =>
   assert.equal(settingsReads(page), 4);
   page.ctx.choose("globex");
   assert.deepEqual(page.view("settings").querySelectorAll(".card h3").map(h => h.textContent), ["Globex <img>"], "only the chosen one");
+
+  // the key is there, but it is spent: that does not read as solved
+  const spent = "Dev Center renewed the sign-in, but the office cannot save it in the Keychain. It needs a new sign-in: run python3 server.py sign-in globex devcenter";
+  const other = await cards({ list: id => { const l = cardList(id); if (id === "globex") l.sources[2] = source("devcenter", { error: spent, failedSince: NOW - 60 }); return l; },
+    settings: id => { const c = cardOf(id); if (id === "globex") c.sources[2].key = "there"; return c; } });
+  assert.match(said(other, "Dev Center", 1).join(), /^failed since .*needs a new sign-in/);
 });
 
 test("a_change_of_a_setting_is_kept_until_it_is_saved_or_cancelled", async () => {
@@ -1186,6 +1194,10 @@ test("on_a_touch_screen_the_line_that_explains_the_buttons_is_not_part_of_what_s
     const item = await itemPage({ touch, list: people([mail(1, { source: "jira" })]) });
     assert.equal(item.view("inbox").querySelectorAll(".do .why").length, touch ? 0 : 1);
     assert.equal(item.view("inbox").querySelectorAll(".why").length, 1);
+    for (const [source, name] of [["jira", "Jira"], ["devcenter", "Dev Center"], ["slack", ""]]) {
+      const why = (await itemPage({ touch, list: people([mail(1, { source })]) })).view("inbox").querySelector(".why");
+      assert.deepEqual([why.textContent, why.hidden], name ? [`Only takes it off this list: nothing changes in ${name}.`, false] : ["", true]);
+    }
   }
 });
 

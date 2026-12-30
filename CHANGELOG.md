@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Dev Center as a source of follow-ups, a ticket tracker like Jira: your work items, new comments of
+  others, status changes and the questions that wait on you. Sign in once with
+  `python3 server.py sign-in <customer> devcenter`. That approval technically allows writing and
+  deleting too; the office only reads. Setup, and how to withdraw it, is in the README.
 - Azure DevOps as a source of follow-ups, beside GitLab: your active pull requests, those that wait
   for your review and their open comments. It signs in with `az login`, so there is no key to keep.
   Setup is in the README.

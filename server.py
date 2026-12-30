@@ -5,6 +5,7 @@
     python3 server.py install      start at login, add the status line and the hooks
     python3 server.py uninstall    undo that
     python3 server.py install-push add the package that notifications from the app need
+    python3 server.py sign-in <customer> devcenter   sign in to Dev Center for its follow-ups
 
 Settings live in config.json next to this file (see config.example.json and the README).
 
@@ -43,7 +44,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import push
-from pm import config as pm_config, rules as pm_rules, run as pm_run
+from pm import config as pm_config, rules as pm_rules, run as pm_run, signin as pm_signin
+from pm.http import SourceError
 from pm.store import Store
 
 HERE = Path(__file__).resolve().parent
@@ -3206,6 +3208,14 @@ DEMO_PULL_REQUESTS = [
     ("to_do", "in_progress", "shop.web PR 9", 30, "shop.web PR 9: approved, not completed yet. New order overview"),
 ]
 
+# (part, group, number, hours ago, summary, what it is about) of Globex, from Dev Center
+DEMO_WORK_ITEMS = [
+    ("waiting_on_you", "", 41, 4, "#41: Which address goes on the invoice? (Invoices as PDF)",
+     "Which address goes on the invoice?\nBoth are known when the order is paid.\n- The delivery address\n- The address of the company"),
+    ("to_do", "in_progress", 41, 4, "#41: Invoices as PDF", "Invoices as PDF"),
+    ("news", "", 38, 7, "#38: status in-progress -> testing. Search by order number", "Search by order number"),
+]
+
 # Items about more than one short message: (summary, draft, thread, [(author, mine, hours ago, text)])
 DEMO_THREADS = [
     ("Chris asks whether the delivery day can also show in the order email",
@@ -3228,7 +3238,7 @@ def demo_customers(state):
     if morning > now:
         morning = before(morning, 30)
     for cid, name, level, sources in (("acme", "Acme", "draft", {"jira": {}, "gitlab": {}, "slack": {"off": ["C2"]}}),
-                                      ("globex", "Globex", "read", {"jira": {}, "azure": {}})):
+                                      ("globex", "Globex", "read", {"jira": {}, "azure": {}, "devcenter": {}})):
         folder = state.pm_base / cid
         folder.mkdir(parents=True)
         (folder / "customer.json").write_text(json.dumps(
@@ -3244,6 +3254,11 @@ def demo_customers(state):
                               "link": "https://azure.example/" + urllib.parse.quote(key)}
                     store.put(record)
                     store.add_item(part, summary, key, [record], by="rule", group=group)
+                for part, group, number, ago, summary, text in DEMO_WORK_ITEMS:
+                    record = {"source": "devcenter", "key": "#%d/%s" % (number, part), "thread": str(number), "kind": "ticket", "author": "Erin",
+                              "mine": False, "ts": now - ago * 3600, "text": text, "data": {}, "link": "https://devcenter.example/%d" % number}
+                    store.put(record)
+                    store.add_item(part, summary, str(number), [record], by="rule", group=group)
                 continue
             store.source_ok("gitlab", "", before(before(morning, 30), 30))
             store.source_failed("gitlab", "cannot read agent-office-acme-gitlab from the Keychain", before(morning, 31))
@@ -3387,10 +3402,24 @@ def demo_state():
     return state, refresh
 
 
+def sign_in(customer, base=pm_config.BASE):
+    """Signs in to Dev Center for a customer, from a terminal."""
+    wrong = ""
+    try:
+        pm_signin.sign_in(customer, base, write_config)
+    except (SourceError, pm_config.ConfigError) as e:
+        wrong = str(e)
+    except (KeyboardInterrupt, EOFError):
+        wrong = "\nStopped."
+    if wrong:
+        sys.exit(wrong)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("command", nargs="?", choices=("run", "install", "uninstall", "install-push", "demo"), default="run",
+    ap.add_argument("command", nargs="?", choices=("run", "install", "uninstall", "install-push", "sign-in", "demo"), default="run",
                     help="install-push adds the package for notifications from the app; demo serves made-up data on port 4478, so you can look around first")
+    ap.add_argument("what", nargs="*", help="with sign-in: the id of the customer, and devcenter")
     ap.add_argument("--port", type=int, help="default 4477, or `port` in config.json")
     ap.add_argument("--root", help="folder to scan for .agent-work, default ~/Work or `root` in config.json")
     ap.add_argument("--report-to", help="with install on a second computer: the main office's https address")
@@ -3398,6 +3427,12 @@ def main():
     ap.add_argument("--tailscale", action="store_true",
                     help="also accept requests proxied by `tailscale serve`, from this machine's own Tailscale user only")
     args = ap.parse_args()
+    if args.command == "sign-in":
+        if len(args.what) != 2 or args.what[1] != "devcenter":
+            ap.error("sign-in needs the id of the customer and then devcenter")
+        return sign_in(args.what[0])
+    if args.what:
+        ap.error("unknown: " + " ".join(args.what))
     if args.command == "install-push":
         why = push.install()
         if why:

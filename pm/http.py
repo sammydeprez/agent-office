@@ -1,5 +1,5 @@
-"""The only network code: GET a JSON answer from the server the customer's config names, and run one
-reading tool of Slack through Composio.
+"""The network code: GET a JSON answer from the server the customer's config names, and run one
+reading tool of Slack through Composio. pm/devcenter.py sends its messages through `_request` too.
 
 No redirect is followed, so a token in a header never reaches another host.
 """

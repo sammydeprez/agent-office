@@ -3,12 +3,15 @@
 
 import { clock, date, day, dayClock } from "./ui/dom.js";
 
-export const SOURCES = { boards: "Boards", jira: "Jira", gitlab: "GitLab", azure: "Azure DevOps", github: "GitHub", slack: "Slack" };
+export const SOURCES = { boards: "Boards", jira: "Jira", gitlab: "GitLab", azure: "Azure DevOps", devcenter: "Dev Center", github: "GitHub", slack: "Slack" };
 export const GROUPS = [["in_progress", "In progress", true], ["sprint", "Current sprint", true],
                 ["assigned", "Other tickets", false], ["created", "Created by you, with someone else", false]];
 // what a source that refused the login leaves out
-const MISSING = { boards: "Board lines", jira: "Tickets", gitlab: "Merge requests", azure: "Pull requests", github: "Pull requests", slack: "Messages" };
-export const ONLY_HERE = "Only takes it off this list: nothing changes in Jira.";
+const MISSING = { boards: "Board lines", jira: "Tickets", gitlab: "Merge requests", azure: "Pull requests", devcenter: "Tickets", github: "Pull requests", slack: "Messages" };
+// Done on the page is not done in a ticket tracker: said for these
+const TRACKERS = ["jira", "devcenter"];
+export const onlyHere = source => (TRACKERS.includes(source) ? `Only takes it off this list: nothing changes in ${SOURCES[source]}.` : "");
+export const doneText = source => (TRACKERS.includes(source) ? `Done here, not changed in ${SOURCES[source]}` : "Done");
 const UNDO_FOR = 3600 * 1000;        // how long a line with Undo stays
 const OTHERS_AFTER = 60 * 1000;      // how old the list gets of a customer that is not on the page, because another one is chosen
 const OTHERS_AT_ONCE = 3;            // a browser has six connections: a slow customer may not hold up the rest, or a click
@@ -179,7 +182,7 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
     if (state === "snoozed") l.data.later.push(it.id);
   }
   const lineOf = it => (it.state === "snoozed" ? `Hidden until ${date(new Date(it.until * 1000))}`
-    : it.state === "not_mine" ? "Not mine" : it.source === "jira" ? "Done here, not changed in Jira" : "Done");
+    : it.state === "not_mine" ? "Not mine" : doneText(it.source));
   /* name: of the button, for the message when saving fails */
   function act(item, action, { until, name } = {}) {
     const l = find(item.customer);
@@ -233,7 +236,8 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
     // it has no token in the Keychain: the Azure command line signs it in
     if (s.name === "azure" && /az login/.test(s.error)) return `${until} that is done. Then press Refresh.`;
     if (s.name === "azure" && /\(403\)/.test(s.error)) return `${MISSING.azure} may be missing or out of date. Check that the account of az login may read the project, then Refresh.`;
-    if (/\((401|403)\)|Keychain/.test(s.error)) return `${MISSING[s.name] || "Items"} may be missing or out of date. Renew the token in the Keychain, then Refresh.`;
+    if (s.name === "devcenter" && /server\.py sign-in|Keychain/.test(s.error)) return `${until} that is solved. Then press Refresh.`;
+    if (s.name !== "devcenter" && /\((401|403)\)|Keychain/.test(s.error)) return `${MISSING[s.name] || "Items"} may be missing or out of date. Renew the token in the Keychain, then Refresh.`;
     return `${until} it works again. The next check tries again.`;
   }
   // what is wrong with a list, for the details behind the warning line: [[title, text]]

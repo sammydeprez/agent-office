@@ -1,7 +1,7 @@
 // Saving, undo and failures of the follow-ups. Run by tests/test_page.py.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createLists } from "../followups.js";
+import { createLists, doneText } from "../followups.js";
 
 const tick = () => new Promise(done => setImmediate(done));
 
@@ -83,6 +83,7 @@ test("done_leaves_the_list_and_can_be_undone", async () => {
   assert.deepEqual(page.undoLines(), ["Done here, not changed in Jira: Item 2"]);
   const reloaded = await open(page.server.lists);             // or the other device
   assert.deepEqual(reloaded.undoLines(), ["Done here, not changed in Jira: Item 2"]);
+  assert.equal(doneText("devcenter"), "Done here, not changed in Dev Center");
   page.later(3600 * 1000 + 1);
   assert.deepEqual(page.undoLines(), [], "after an hour the line is gone");
 });
@@ -234,6 +235,15 @@ test("what_was_not_checked_is_said_and_the_desk_agrees", async () => {
   page.server.lists.acme.sources = [source("azure", "Azure DevOps refused access (403)")];
   await page.update();
   assert.match(page.followups.problems("acme")[0].join(" "), /Pull requests may be missing.*the account of az login may read the project/);
+  // Dev Center has no token to paste either: its error says what to run
+  for (const [error, advice] of [
+    ["Dev Center needs a new sign-in: run python3 server.py sign-in acme devcenter in the folder of the office", /are missing until that is solved\. Then press Refresh\.$/],
+    ["Dev Center ended the sign-in during the check (401)", /are missing until it works again\./],
+    ["Dev Center refused access (403)", /are missing until it works again\. The next check tries again\.$/]]) {
+    page.server.lists.acme.sources = [source("devcenter", error)];
+    await page.update();
+    assert.match(page.followups.problems("acme")[0].join(" "), advice);
+  }
 });
 
 test("a_channel_switch_that_fails_goes_back", async () => {

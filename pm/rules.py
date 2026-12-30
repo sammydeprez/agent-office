@@ -72,6 +72,8 @@ def _answered(store, item, read):
     resolved = _resolved(store, item, about) if read is None or item["source"] in read else set()
     if item["part"] == "waiting_on_them":
         return bool(about) and resolved == set(about)
+    if any(r["kind"] == "ask" for r in store.item_records(item["id"])):
+        return False            # a comment is no answer to it: the tracker says when it is answered, see asks
     records = store.records(thread=item["thread"], source=item["source"])
     # a question in a chat can be answered in a thread under it: that thread has the key of the question
     under = {r["key"] for r in store.item_records(item["id"])} - {item["thread"]}
@@ -170,9 +172,33 @@ def _merge_request(store, r, now):
             store.update_item(item, "rule", state="open")       # asked again while it was snoozed
 
 
+def asks(store, source, records, read) -> None:
+    """What the tracker itself says waits on the user: an item when it is new, asked again or changed. It
+    leaves when a ticket was read (its thread is in `read`) without it; the record then changes, so that the
+    same question is new when it comes back."""
+    for r in records:
+        with store.transaction():
+            if store.put(r) != "same":
+                key = r["key"].split("/")[0]
+                about = "%s: %s (%s)" % (key, r["text"].split("\n")[0], store.record(source, key)["text"])
+                item = store.add_item("waiting_on_you", clip(about), r["thread"], [r], by="rule")
+                store.update_item(item, "rule", state="open")       # asked again while it was snoozed
+    still = {r["key"] for r in records}
+    for r in store.records(source=source):
+        if r["kind"] == "ask" and r["data"] and r["thread"] in read and r["key"] not in still:
+            with store.transaction():
+                store.put({**r, "text": "", "data": {}})
+                _close(store, [i for i in _rule_items(store, r["thread"]) if i["part"] == "waiting_on_you"])
+
+
+def _with_me(data, me):
+    """Whether I have this ticket: as its assignee, or as its tester in a tracker that has those."""
+    return me in (data["assignee"], data.get("tester", ""))
+
+
 def to_do_group(ticket: dict, me: str) -> str:
     data = ticket["data"]
-    if data["assignee"] != me:
+    if not _with_me(data, me):
         return "created"
     if data["category"] == "indeterminate":
         return "in_progress"
@@ -207,10 +233,10 @@ def _ticket(store, r, seen_before, now, me):
             _close(store, [i for i in _live(store) if i["thread"] == r["thread"]])
         return
     # to_do before news: see Store.add_item
-    if me in (data["assignee"], data["creator"]):
+    if _with_me(data, me) or data["creator"] == me:
         store.add_item("to_do", clip("%s: %s" % (r["key"], r["text"])), r["thread"], [r], by="rule",
                        group=to_do_group(r, me))
-    elif old and me in (old["data"]["assignee"], old["data"]["creator"]):
+    elif old and (_with_me(old["data"], me) or old["data"]["creator"] == me):
         _close(store, [i for i in _rule_items(store, r["thread"]) if i["part"] == "to_do"])
     news = _news(store, r, old, seen_before, now, me)
     if news:
@@ -225,7 +251,7 @@ def _news(store, r, old, seen_before, now, me):
             return ""
         if data["created"] >= now - 14 * DAY:
             return "%s is new: %s" % (key, title)
-        return "%s is now assigned to you: %s" % (key, title) if data["assignee"] == me else ""
+        return "%s is now assigned to you: %s" % (key, title) if _with_me(data, me) else ""
     changes = _changes(old["data"], data)
     if not changes:
         return ""

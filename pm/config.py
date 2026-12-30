@@ -3,6 +3,8 @@
 Each customer has a folder ~/.agent-office/customers/<id>/ with a customer.json. Secrets are not
 in there: they are in the macOS Keychain, as "agent-office-<id>-<name>".
 """
+import fcntl
+import getpass
 import json
 import os
 import re
@@ -14,11 +16,11 @@ LEVELS = ("read", "draft")
 DEFAULTS = {"level": "read", "me": {}, "sources": {}, "run_at": "07:30", "model": "sonnet", "budget_usd": 0.50}
 ID = re.compile(r"[a-z0-9-]{1,30}")
 # source -> name of the secret it needs, see `secret`
-SECRETS = {"jira": "jira", "gitlab": "gitlab", "slack": "composio"}
+SECRETS = {"jira": "jira", "gitlab": "gitlab", "slack": "composio", "devcenter": "devcenter"}
 # every source that can be set up, apart from the boards; Azure DevOps needs no secret: `az` signs it in
-KNOWN = ("jira", "gitlab", "azure", "slack")
+KNOWN = ("jira", "devcenter", "gitlab", "azure", "slack")
 # where the id of a source is not how it reads
-NAMES = {"azure": "Azure DevOps"}
+NAMES = {"azure": "Azure DevOps", "devcenter": "Dev Center"}
 
 
 class ConfigError(Exception):
@@ -132,6 +134,37 @@ def secret(customer: str, name: str) -> str:
     if not value:
         raise ConfigError("%s is empty in the Keychain" % service)
     return value
+
+
+def save_secret(customer: str, name: str, value: str) -> None:
+    """Puts it in the Keychain, over what is there. The value goes in on standard input: other programs on this
+    computer can see the arguments of a command."""
+    check_id(customer)
+    check_id(name, "secret name")
+    service = "agent-office-%s-%s" % (customer, name)
+    command = "add-generic-password -U -a %s -s %s -w %s\n" % tuple(
+        '"%s"' % text.replace("\\", "\\\\").replace('"', '\\"') for text in (getpass.getuser(), service, value))
+    saved = False
+    if value.isascii() and value.isprintable() and len(command) < 4000:         # `security -i` cuts a longer line
+        try:
+            subprocess.run(["security", "-i"], input=command, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+            saved = secret(customer, name) == value         # how it ends says little: it is asked back
+        except (OSError, subprocess.TimeoutExpired, ConfigError):
+            pass                    # raised below, so that the error does not carry the value
+    if not saved:
+        raise ConfigError("cannot save %s in the Keychain" % service)
+
+
+def lock(customer: dict) -> int:
+    """The lock of a run for this customer, as an open file: closing it gives it back, and so does the end of
+    this process, however it ends. BlockingIOError when another one has it."""
+    held = os.open(str(customer["dir"] / "run.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        os.close(held)
+        raise
+    return held
 
 
 def has_secret(customer: str, name: str):

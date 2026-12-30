@@ -2,7 +2,7 @@
 // createInbox() draws. Titles, names and summaries come from other people: they go in as text only.
 
 import { h, age, dayClock, place, once } from "./dom.js";
-import { SOURCES, GROUPS } from "../followups.js";
+import { SOURCES, GROUPS, doneText } from "../followups.js";
 import { createReading } from "./reading.js";
 import { aboutOf, lineOf } from "./discuss.js";
 import { createDrafts } from "./drafts.js";
@@ -291,7 +291,7 @@ export function createInbox(ctx) {
         ctx.toast("Back on the list");
         showAgain(row, row.item.part, "item");
       } else {
-        ctx.toast(more.toast || (action === "not_mine" ? "Marked as not yours" : row.item.source === "jira" ? "Done here, not changed in Jira" : "Done"),
+        ctx.toast(more.toast || (action === "not_mine" ? "Marked as not yours" : doneText(row.item.source)),
           () => (held.quiet(400) ? false : void act({ ...row, kind: "mine" }, "reopen")));
         advance(row.key, before);
       }

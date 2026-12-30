@@ -237,7 +237,7 @@ The page is light or dark as your device is, unless you choose one on the Settin
 ## Customers and follow-ups
 
 Do you work for several customers? Give each one a project manager. It reads that customer's
-tickets, merge requests, pull requests, Slack messages and boards every weekday morning and keeps its list,
+tickets, work items, merge requests, pull requests, Slack messages and boards every weekday morning and keeps its list,
 shown in the Inbox: **Waiting on you**, **To do**, **Waiting on others** and **News**. Without
 customers the Inbox holds only your agents. `python3 server.py demo` shows two made-up ones.
 
@@ -344,6 +344,41 @@ add:
   you, a reviewer without a vote means you wait on them, and when all have approved it is on your
   to-do list until it is completed.
 
+**Dev Center** (work items, their comments and their open questions) has a sign-in in the browser
+instead of a token that you paste. Add the address of the site, without anything behind it:
+
+```json
+"sources": { "devcenter": { "url": "https://<the site>" } }
+```
+
+Then sign in once per customer, in the folder of the office:
+
+```sh
+python3 server.py sign-in acme devcenter
+```
+
+1. Read what it says and press Enter. Your browser opens; if not, open the address it prints.
+2. Sign in and approve **Agent Office (reads only)**. You have 20 minutes. Close the page after that.
+3. Type your work email address. With it the command finds your own id and puts it in `me` as
+   `devcenter`. When nobody has exactly that address, it says how to fill it in by hand.
+
+- **What the approval allows.** Dev Center has no approval for reading only: this one also covers
+  writing and deleting, in every product that the page lists. The office uses it only to read. It
+  can send only the four reading tools in `TOOLS` in `pm/devcenter.py`, with the arguments named
+  there, and only to the host of `url`.
+- **To withdraw it**, open your profile on the site, then **Connected assistants**. Then delete
+  `agent-office-acme-devcenter` from the Keychain. A new sign-in does not withdraw the old one.
+- The Keychain entry holds the client id and a refresh token that works once: every check
+  replaces it. When a check breaks off just then, or the sign-in was withdrawn or not used for 90
+  days, the card in Settings says that it needs a new sign-in, with the command.
+- It reads the open items that you have as assignee or tester, those that you created, and those in
+  your areas that nobody has and that you can act on. The first check looks through the whole board
+  for what you created; when that takes too long, the next ones go on and the page says so.
+- **Waiting on you** has the questions and tasks that Dev Center says wait on you, and open questions
+  on items that you created. You answer them in Dev Center; they leave the list at the next check.
+- Comments of the software factory and of the system are left out, unless they mention you.
+  Descriptions are not read. The boards are compared with Jira only.
+
 **Slack** is read through [Composio](https://composio.dev). Put your Slack member id in `me` as
 `slack`, and this in `sources`:
 
@@ -381,6 +416,8 @@ in the file. A new time does not start a second morning check on a day that had 
   that address instead. After an update of Claude Code, run `python3 tests/check_isolation.py`: it
   checks, without a call to Claude, that a message cannot pull in a file, and should print `isolated`.
 - Slack text also passes through Composio.
+- The sign-in of Dev Center goes only to the host of `sources.devcenter.url`. It could change and
+  delete there; this code only reads.
 - The token of `az` goes only to the `url` of `sources.azure`, which has to be Azure DevOps. It
   can do there what you can; this code only reads.
 - The push after the morning check holds counts only, also of sources that failed. When both
