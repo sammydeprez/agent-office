@@ -487,16 +487,23 @@ class QuestionsTest(unittest.TestCase):
         boss = {"address": "t0", "agent": "claude", "status": "working", "turn": 1}
         counting = prompt("rm x").replace(" Do you want", "  \u26a0 Claude Code will automatically block this request in 1:56, "
                                           "to avoid holding up an unattended session\n\n Do you want", 1)
-        busy = "\u2736 Waiting\u2026 (47s \u00b7 esc to interrupt)"
-        for name, status, screen, told in (("a form", "blocked", "Token:\nEnter to submit", 1), ("an error", "error", "API error", 1),
-                                           ("it still counts", "blocked", counting.replace("1:56", "0:30"), 0),
-                                           ("it works again, the status is behind", "blocked", busy, 0)):
+        older = "\u2736 Waiting\u2026 (47s \u00b7 esc to interrupt)"
+        busy = "\n".join(["\u273b Waiting\u2026 (3m 16s \u00b7 \u2193 2.9k tokens)", "", RULE, "\u276f ", RULE,
+                          "  \u23f5\u23f5 accept edits on \u00b7 esc to interrupt"])
+        form = "Token:\nEnter to submit"
+        for name, status, screens, told in (("a form", "blocked", [form], 1), ("an error", "error", ["API error"], 1),
+                                           ("it still counts", "blocked", [counting.replace("1:56", "0:30")], 0),
+                                           ("it works again, the status is behind", "blocked", [busy], 0),
+                                           ("the same in an older version", "blocked", [older], 0),
+                                           ("it worked, then a form", "blocked", [busy, form], 1),
+                                           ("it worked, then a prompt that waits", "blocked", [busy, prompt("rm y")], 1),
+                                           ("it worked, then an error", "error", [older, "API error"], 1)):
             with self.subTest(name):
                 self.stop_on(counting)
                 self.q.items[-1]["child"] = True
                 self.news.clear()
-                for now in (50.0, 80.0, 110.0):
-                    self.screens["t1"] = screen
+                for n, now in enumerate((50.0, 80.0, 110.0)):
+                    self.screens["t1"] = screens[min(n, len(screens) - 1)]
                     self.sync([boss] + self.term(status, parent="t0"), now)
                 self.assertEqual(self.news, ["blocked"] * told)
 

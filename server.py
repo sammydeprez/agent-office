@@ -1244,7 +1244,9 @@ def blocks_itself(screen):
 
 def works_on(screen):
     """Whether a screen without a menu says that the agent works: then the status "blocked" is only behind."""
-    return not asked(screen)[1] and any(SPINNER_RE.match(l) and "esc to interrupt" in l for l in screen.splitlines())
+    lines = [l for l in screen.splitlines() if l.strip()]
+    return not asked(screen)[1] and (any(SPINNER_RE.match(l) and "esc to interrupt" in l for l in lines)
+                                     or any("esc to interrupt" in l for l in lines[-3:]))      # Claude Code 2.1.358: at the bottom
 
 
 def without_cursor(lines, menu):
@@ -1538,8 +1540,10 @@ class Questions:
                     else:
                         # no push was sent for a prompt that blocks itself; what stands there now may wait for you
                         silent = i.get("child") and i["kind"] == "blocked" and blocks_itself(i["screen"])
+                        if silent and works_on(screen):
+                            continue           # it goes on; the next look still compares with the prompt that was silent
                         i["screen"] = screen
-                        if silent and on_new and not blocks_itself(screen) and not works_on(screen):
+                        if silent and on_new and not blocks_itself(screen):
                             on_new(i, sum(1 for q in self.items if q["status"] == "open"))
                     changed = True
         for old, screen in replaced:
