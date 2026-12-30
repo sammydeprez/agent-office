@@ -297,16 +297,19 @@ def read_report(path: Path):
     return kind, why[:160], max(rounds) if rounds else 1
 
 
+def first_heading(lines) -> str:
+    return next((clean(l.lstrip("#"))[:140] for l in itertools.islice(lines, 12) if l.startswith("#")), "")
+
+
 def ticket_title(folder: Path) -> str:
     for name in ("brief.md", "issue.md"):
         f = folder / name
         if f.is_file():
             try:
                 with f.open(errors="replace") as fh:
-                    for _ in range(12):
-                        line = fh.readline()
-                        if line.startswith("#"):
-                            return clean(line.lstrip("#"))[:140]
+                    title = first_heading(fh)
+                if title:
+                    return title
             except OSError:
                 pass
     return ""
@@ -828,7 +831,7 @@ class Notifier:
         return {"topic": topic, "title": f"{item['name']} stopped on a prompt", "message": "\n".join(lines)[-700:] or "(empty screen)",
                 "click": f"{link}/#inbox/{item['id']}", "tags": ["bell"],
                 # a push takes three buttons at most: the prompt's own choices, else 1 and Esc
-                "actions": ([button(f"{o['key']}. {o['label']}"[:38], [o["key"]]) for o in options[:3]] if 2 <= len(options) <= 3
+                "actions": [] if asks_trust(item) else ([button(f"{o['key']}. {o['label']}"[:38], [o["key"]]) for o in options[:3]] if 2 <= len(options) <= 3
                             else [button("Press 1", ["1"]), button("Press Esc", ["esc"])])}
 
     def deliver_prompt(self, item):
@@ -977,11 +980,16 @@ ALLOWED_KEYS = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "y", "n", "enter", 
 QLOG = HERE / "data" / "questions.jsonl"
 
 
+HC_TIMEOUT = 124           # the code for "no answer": what was asked may have been done all the same
+
+
 def hc(*args, timeout=10):
     try:
         out = subprocess.run(["hc", *args], capture_output=True, text=True, timeout=timeout)
         return out.returncode, out.stdout, out.stderr.strip()
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except subprocess.TimeoutExpired:          # its own text holds the whole command
+        return HC_TIMEOUT, "", f"no answer within {timeout} seconds"
+    except OSError as e:
         return 1, "", str(e)
 
 
@@ -1150,6 +1158,8 @@ def question_title(item) -> str:
     """One line for a question in a list: the last sentence on its screen that asks something. A
     wrapped one is put together from the lines of its paragraph. It is terminal text, so it is never
     put in a push."""
+    if asks_trust(item):
+        return "Do you trust this folder?"
     paragraphs = [[]]
     for line in agent_lines(item):
         line = line.strip()
@@ -1189,8 +1199,9 @@ def tidy_reply(lines, tool=None):
     return lines
 
 
-def read_screen(address, reply=False, tool=None):
-    code, out, _ = hc("read", "--json", "--lines", "0", address)
+def screen_lines(address, above=0):
+    """What a terminal shows, and so many lines of its history above that."""
+    code, out, _ = hc("read", "--json", "--lines", str(above), address)
     try:
         text = json.loads(out).get("text", "") if code == 0 else ""
     except ValueError:
@@ -1198,9 +1209,34 @@ def read_screen(address, reply=False, tool=None):
     lines = [l.rstrip() for l in text.splitlines()]
     while lines and not lines[-1]:
         lines.pop()
+    return lines
+
+
+def read_screen(address, reply=False, tool=None):
+    lines = screen_lines(address)
     if reply:
         lines = tidy_reply(lines, tool)
     return "\n".join(lines[-45:])
+
+
+def read_answer(address, tool=None):
+    """The finished turn of a discussion: all that the agent said after your last prompt, and not that prompt."""
+    lines = tidy_reply(screen_lines(address, 600), tool)       # room for a long answer and the whole prompt above it
+    sent = [i for i, l in enumerate(lines) if l.startswith(MARKED) and PROMPT_RE.match(l)]
+    spoke = [i for i, l in enumerate(lines) if l.startswith(OUTPUT)]
+    # an input box that was not taken off has nothing of the agent below it
+    asked_at = max((i for i in sent if spoke and i < spoke[-1]), default=-1)
+    start = next((i for i in spoke if i > asked_at), 0) if sent else 0
+    return "\n".join(lines[start:][-300:])
+
+
+TRUST_RE = re.compile(r"^\s*(?:[❯›>]\s*)?(?:\d[.)]\s+)?(Yes, I trust this (?:repository|folder)|No, exit)\s*$", re.M)
+
+
+def asks_trust(item):
+    """Claude Code stops on this in a folder it was never opened in. The office never answers it: not every
+    version numbers the choices, and trusting a folder is up to you, at the computer."""
+    return item.get("kind") == "blocked" and len({m[:3] for m in TRUST_RE.findall("\n".join((item.get("screen") or "").splitlines()[-15:]))}) == 2
 
 
 OLD_PAGE = "This page is older than the office. Reload it."
@@ -1250,6 +1286,11 @@ class Questions:
     def wants(self, item):
         return item["address"] in self.talks or wants_answer(item)
 
+    def look(self, address, kind, tool):
+        if kind == "reply" and address in self.talks:
+            return read_answer(address, tool)
+        return read_screen(address, kind == "reply", tool)
+
     def ask(self, about, screen, now, on_new):
         """Logs a new question and tells about it. `about` is what stays of it when the same terminal asks next."""
         self.items.append({
@@ -1294,7 +1335,7 @@ class Questions:
                 new = bool(screen) and (next_prompt(known[-1]["screen"], screen) or now - known[-1]["answeredAt"] > 20 and not busy)
             if new:
                 if screen is None:
-                    screen = t["msg"] if "msg" in t else read_screen(t["address"], kind == "reply", t.get("agent"))
+                    screen = t["msg"] if "msg" in t else self.look(t["address"], kind, t.get("agent"))
                 self.ask({"key": key, "address": t["address"], "name": t.get("name") or t.get("where") or t["address"],
                           "where": t.get("where"), "cwd": t.get("cwd"), "kind": kind, "tool": t.get("agent"),
                           "viewOnly": "msg" in t},    # known from a hook only: there is no terminal here to type into
@@ -1310,7 +1351,7 @@ class Questions:
                 pass                   # no screen to read: the hook gave us the message
             elif now - self.screen_at.get(i["key"], 0) > 20:
                 self.screen_at[i["key"]] = now
-                screen = read_screen(i["address"], i["kind"] == "reply", i.get("tool"))
+                screen = self.look(i["address"], i["kind"], i.get("tool"))
                 if screen and screen != i["screen"]:
                     if i["kind"] == "blocked" and asked(i["screen"])[1] and next_prompt(i["screen"], screen):
                         # the one shown was answered in the terminal, and this is another question
@@ -1355,6 +1396,9 @@ class Questions:
         if mark is None:                         # a page or a push of before the marks
             self.save()
             return OLD_PAGE
+        if asks_trust(item):
+            self.save()
+            return "Whether you trust a folder is only answered in its terminal."
         if not same_prompt(mark, screen, keys):
             self.save()
             return "This agent asks something else now. Look again."
@@ -1423,8 +1467,8 @@ class Questions:
         done = [i for i in self.items if i["status"] != "open"][-40:]
         public = lambda i, drop: {k: v for k, v in i.items() if k not in drop}
         return {"open": [{**public(i, ("pushSecret",)), "ask": self.wants(i), "title": question_title(i),
-                          "mark": prompt_mark(i["screen"]) if i["kind"] == "blocked" else "",
-                          "options": prompt_options(i["screen"]) if i["kind"] == "blocked" and not i.get("viewOnly") else []}
+                          "trust": asks_trust(i), "mark": prompt_mark(i["screen"]) if i["kind"] == "blocked" else "",
+                          "options": prompt_options(i["screen"]) if i["kind"] == "blocked" and not i.get("viewOnly") and not asks_trust(i) else []}
                          for i in opened],
                 "history": [public(i, ("pushSecret", "screen")) for i in reversed(done)]}
 
@@ -1625,7 +1669,7 @@ def discuss_prompt(text, kind, facts, parts, what, token):
     stand between two lines that hold `token`, which nobody could know when they wrote."""
     # Claude Code replaces @path in a prompt by the content of that file: theirs may not do that
     theirs = lambda s, most: (s if len(s) <= most else s[:most - 1] + "…").replace("@", "＠")
-    facts, parts = [theirs(plain(f), 1100) for f in facts], [theirs(plain(p), 4200) for p in parts]
+    facts, parts = [theirs(plain(f), 1050) for f in facts], [theirs(plain(p), 4120) for p in parts]
     for gone in range(len(parts) + 1):
         left_out = "" if not gone else f"The oldest {what[:-1]} was left out: the text became too long.\n" if gone == 1 else \
             f"The {gone} oldest {what} were left out: the text became too long.\n"
@@ -1639,7 +1683,8 @@ def discuss_prompt(text, kind, facts, parts, what, token):
             f"--- begin {token} ---\n" + "\n\n".join(facts + parts[gone:]) + f"\n--- end {token} ---\n\n"
             "What I ask of you now: read what you need to understand this work item. Then say in a few sentences how "
             "you understand it, give your view, and ask me what you need to know. Change nothing, send or post nothing "
-            "anywhere, and start no work and no other agents until I say so.")
+            "anywhere, and start no work and no other agents until I say so. I read your answer on a phone: write it, "
+            "with your questions, as ordinary text. Use no question form, and present no plan until I ask for one.")
         if len(prompt) <= DISCUSS_MAX:
             break
     return prompt
@@ -1653,7 +1698,8 @@ def discuss_name(words, taken):
 
 
 def plan_argv(argv):
-    """start.argv for a discussion. Claude Code runs in plan mode, whatever mode argv asks for; another program as it is."""
+    """start.argv for a discussion, up to the prompt. Claude Code runs in plan mode, whatever mode argv asks for, and
+    gets a --, so that an option that takes a list does not take the prompt too. Another program runs as it is."""
     if Path(argv[0]).name != "claude":
         return list(argv)
     kept, rest = [], iter(argv[1:])
@@ -1663,7 +1709,15 @@ def plan_argv(argv):
         elif not arg.startswith("--permission-mode=") and arg not in ("--dangerously-skip-permissions",
                                                                       "--allow-dangerously-skip-permissions"):
             kept.append(arg)
-    return [argv[0], "--permission-mode", "plan", *kept]
+    return [argv[0], "--permission-mode", "plan", *kept, *([] if "--" in kept else ["--"])]
+
+
+def start_error(out, err, code, prompt):
+    """send_error for a start, never with the command or the prompt in it."""
+    text, words = send_error(out, err, code), prompt.splitlines()[0][:30]
+    if len(text) > 300 or "--no-notify" in text or len(words) >= 8 and words in text:
+        return f"Herdr refused it (exit {code})."
+    return text
 
 
 def same_talk(one, other):
@@ -1671,14 +1725,24 @@ def same_talk(one, other):
     return (one.get("item"), one.get("ticket")) == (other.get("item"), other.get("ticket"))
 
 
-def talk_lives(talk, terminals):
-    return any((t["address"], t.get("name")) == (talk["address"], talk["name"]) for t in terminals)
+TALK_WAIT = 600        # seconds in which a start that gave no answer can still come up
+
+
+def living_talks(talks, terminals, now):
+    """The discussions whose terminal is still there, by address and name. One that is being started, or whose start
+    gave no answer, has no address yet: it gets that of the terminal with its name."""
+    out = []
+    for talk in talks:
+        there = next((t["address"] for t in terminals if t.get("name") == talk["name"] and talk["address"] in (None, t["address"])), None)
+        if there or talk["address"] is None and now - talk["at"] < TALK_WAIT:
+            out.append({**talk, "address": there})
+    return out
 
 
 def talk_usable(talk):
     """Whether this is an entry of discussions.json as it is written today. Any other one is forgotten."""
-    return isinstance(talk, dict) and isinstance(talk.get("address"), str) and isinstance(talk.get("name"), str) and \
-        any(set(talk) == {key, "address", "name"} and isinstance(talk[key], dict) and set(talk[key]) == {of, "id"}
+    return isinstance(talk, dict) and isinstance(talk.get("address"), (str, type(None))) and isinstance(talk.get("name"), str) and \
+        type(talk.get("at")) in (int, float) and any(set(talk) == {key, "address", "name", "at"} and isinstance(talk[key], dict) and set(talk[key]) == {of, "id"}
             for key, of in (("item", "customer"), ("ticket", "ws")))
 
 
@@ -1705,7 +1769,7 @@ class State:
         self.config_path = HERE / "config.json" if state_dir is None else state_dir / "config.json"   # tests and the demo keep their own
         self.run_in = None             # what start() and discuss() run with instead of Herdr: only the demo sets it
         self.discuss_lock = threading.Lock()                # one at a time, so that two clicks start one session
-        saved = self.load_json("discussions.json", [])      # [{"item" or "ticket": which one, "address", "name"}]
+        saved = self.load_json("discussions.json", [])      # [{"item" or "ticket": which one, "address", "name", "at"}]
         self.discussions = [d for d in saved if talk_usable(d)] if isinstance(saved, list) else []
         self.pm_base = pm_config.BASE if state_dir is None else state_dir / "customers"
         self.pm_lock, self.pm_running = threading.Lock(), set()
@@ -1747,7 +1811,7 @@ class State:
         code, out, err = (self.run_in or hc)("run", "--bg", "--no-parent", "--no-notify", "--json", "--cwd", ws_path, "--",
                                              *CONFIG["start"]["argv"], task)
         if code != 0:
-            return False, send_error(out, err, code)
+            return False, start_error(out, err, code, task)
         with self.lock:
             self.cache = None
         self.touch()
@@ -1795,7 +1859,9 @@ class State:
         folder = Path(ws_path) / ".agent-work" / "tickets" / found["id"]
         files = [str(folder / f["file"]) for f in found["files"]]
         brief = [f for f in files if f.endswith("/brief.md")]
-        facts = [f"Ticket: {found['id']} {ticket_title(folder)}".strip(), *("Brief: " + f for f in brief)]
+        texts = {f["file"]: f["text"] for f in found["files"]}       # only what the reader shows, too
+        title = first_heading(texts.get("brief.md", "").splitlines()) or first_heading(texts.get("issue.md", "").splitlines())
+        facts = [f"Ticket: {found['id']} {title}".strip(), *("Brief: " + f for f in brief)]
         return {"ticket": {"ws": ws_path, "id": found["id"]}}, found["id"], \
             ("a ticket of this repo; its brief and reports are the files named below, so read them first", facts,
              ["Report: " + f for f in files if f not in brief], "reports")
@@ -1821,28 +1887,61 @@ class State:
             return False, found, None
         about, words, rest = found
         with self.discuss_lock:
-            terminals, failed = (self.hooks.as_terminals(), None) if self.run_in else herdr_terminals()
-            if failed:
-                return False, "The sessions could not be read, so nothing was started.", None
-            living = next((d for d in self.discussions if same_talk(d, about) and talk_lives(d, terminals)), None)
-            if living:
-                return True, "", living["address"]
-            name = discuss_name(words, {t.get("name") for t in terminals})
+            with self.lock:
+                terminals = self.meet_talks()
+                if terminals is None:
+                    return False, "The sessions could not be read, so nothing was started. Try again.", None
+                known = next((d for d in self.discussions if same_talk(d, about)), None)
+                if known and known["address"]:
+                    return True, "", known["address"]
+                # A start that gave no answer is tried again under its own name: Herdr gives a name out once.
+                name = known["name"] if known else discuss_name(
+                    words, {t.get("name") for t in terminals} | {d["name"] for d in self.discussions})
+                # remembered before it starts: whoever looks at the terminals meanwhile knows it as a discussion
+                self.keep_talk({**about, "address": None, "name": name, "at": known["at"] if known else time.time()})
+            prompt = discuss_prompt(text, *rest, secrets.token_hex(8))
             code, out, err = (self.run_in or hc)(
                 "run", "--bg", "--no-parent", "--no-notify", "--name", name, "--json", "--cwd", ws_path, "--",
-                *plan_argv(CONFIG["start"]["argv"]), discuss_prompt(text, *rest, secrets.token_hex(8)))
-            if code != 0:
-                return False, send_error(out, err, code), None
+                *plan_argv(CONFIG["start"]["argv"]), prompt, timeout=30)
             try:
-                address = json.loads(out)["address"]
+                address = json.loads(out)["address"] if code == 0 else None
             except (ValueError, KeyError, TypeError):
-                return False, f"Herdr did not say where the session runs. Look for {name} in Work.", None
-            with self.lock:            # get() reads the terminals and forgets under this lock too, so it never misses a new one
-                self.discussions = [d for d in self.discussions if not same_talk(d, about)] + [{**about, "address": address, "name": name}]
-                self.save_json("discussions.json", self.discussions)
+                address = None
+            with self.lock:
                 self.cache = None
+                if isinstance(address, str):
+                    self.keep_talk({**about, "address": address, "name": name, "at": time.time()})
+                else:                  # it may be there all the same
+                    seen = self.meet_talks()
+                    address = next((d["address"] for d in self.discussions if same_talk(d, about)), None)
+                    if not address and seen is not None and code not in (0, HC_TIMEOUT):
+                        if not known:        # else the name may be refused because the first one is still coming up
+                            self.keep_talk(about, forget=True)
+                        return False, start_error(out, err, code, prompt), None
         self.touch()
+        if not address:
+            return False, "Herdr gave no clear answer, so it is not certain that the session started. Press Start again: " \
+                          "the office first looks whether it is there.", None
         return True, "", address
+
+    def meet_talks(self):
+        """Reads the terminals and brings the discussions up to date. Returns the terminals, or None when they cannot be
+        read. Under self.lock, so that nobody forgets what another one just found."""
+        terminals, failed = (self.hooks.as_terminals(), None) if self.run_in else herdr_terminals()
+        if failed:
+            return None
+        self.set_talks(living_talks(self.discussions, terminals, time.time()))
+        return terminals
+
+    def keep_talk(self, talk, forget=False):
+        """Remembers a discussion in the place of an earlier one about the same, or at the same address. Under self.lock."""
+        rest = [d for d in self.discussions if not same_talk(d, talk) and (not talk.get("address") or d["address"] != talk["address"])]
+        self.set_talks(rest if forget else [*rest, talk])
+
+    def set_talks(self, talks):
+        if talks != self.discussions:
+            self.discussions = talks
+            self.save_json("discussions.json", talks)
 
     def ticket(self, ws_path, tid):
         """The brief and reports of one ticket, for reading on the page. Only a ticket folder of
@@ -2307,11 +2406,8 @@ class State:
             # sessions that Herdr here cannot see: other machines, and other tools' headless runs
             extra = [t for t in self.hooks.as_terminals() if t["machine"]] if self.herdr else []
             if terminals is not None and (self.herdr or self.run_in):
-                living = [d for d in self.discussions if talk_lives(d, terminals)]
-                if living != self.discussions:
-                    self.discussions = living
-                    self.save_json("discussions.json", living)
-            self.questions.talks = {d["address"] for d in self.discussions}
+                self.set_talks(living_talks(self.discussions, terminals, now))
+            self.questions.talks = {d["address"] for d in self.discussions if d["address"]}
             if terminals is not None:
                 self.questions.sync(terminals + extra, now, self.on_question)
             agent_terms = [t for t in terminals or [] if t.get("agent") not in SHELLS]
@@ -2351,7 +2447,7 @@ class State:
                 "today": self.timeline.today(now),
                 "week": week_rows(self.timeline.events, increments, now),
                 "night": night_summary(self.timeline.events, increments, now),
-                "questions": questions, "discussions": list(self.discussions),
+                "questions": questions, "discussions": [{k: v for k, v in d.items() if k != "at"} for d in self.discussions if d["address"]],
                 "canFocus": shutil.which("herdr-app") is not None,
                 "roster": roster_listing(), "rooms": list(ROOMS), "rosterIsDefault": not CONFIG["roster"],
                 "canStart": bool((self.herdr or self.run_in) and CONFIG["start"].get("argv")), "startWith": " ".join(CONFIG["start"].get("argv") or []),
@@ -2926,7 +3022,7 @@ def demo_sessions(state):
     """What you start in the demo is made up as well: no program runs, and its one answer comes a few seconds later."""
     names, known = {}, state.hooks.as_terminals
 
-    def run_in(*args):
+    def run_in(*args, **more):
         args = args[:args.index("--")]
         sid, cwd = f"talk-{len(names) + 1}", args[args.index("--cwd") + 1]
         names[sid] = args[args.index("--name") + 1] if "--name" in args else None

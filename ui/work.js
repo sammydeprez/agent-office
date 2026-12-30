@@ -290,6 +290,13 @@ export function createWork(ctx) {
     return true;
   }
 
+  // for "About" at a discussion: opens the ticket's reader; false when it is not there
+  function openTicket({ ws, id }) {
+    const at = ctx.state().workspaces.find(x => x.path === ws), t = at?.tickets.find(x => x.id === id);
+    if (t) reader.open(at, t);
+    return !!t;
+  }
+
   /* ---------- tickets ---------- */
   const select = h("select", { "aria-label": "Repo", onchange: () => { filter = select.value; drawTickets(); } });
   const ticketList = h("div", {}), noTickets = h("p", { class: "mid" }, "No tickets in the last 7 days.");
@@ -466,7 +473,7 @@ export function createWork(ctx) {
 
   return {
     el,
-    openSession,
+    openSession, openTicket,
     update(next) {
       all = next;
       const customer = all.customers.find(c => c.id === ctx.customer());

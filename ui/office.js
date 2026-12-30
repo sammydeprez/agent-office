@@ -6,15 +6,19 @@
 import { h, age, ago, once, prefs } from "./dom.js";
 import { forCustomer } from "../followups.js";
 import { where } from "./history.js";
+import { aboutOf } from "./discuss.js";
 
 const STATE_TEXT = { working: "Working", blocked: "Needs you", recent: "Just wrote a report", present: "Terminal open", away: "On a break" };
 const tickets = a => [...new Set(a.now.map(e => e.ticket))].join(", ");
 
 /* Stopped: every question that waits for an answer, under the name the Inbox gives it, and whoever else the
    room shows as stopped. */
-export function panel(d) {
+export function panel(d, lists) {
   const asked = d.questions.open.filter(q => q.ask).sort((a, b) => a.askedAt - b.askedAt);
-  const stopped = asked.map(q => ({ name: q.name, text: q.title, id: q.id, ts: q.askedAt }));
+  const stopped = asked.map(q => {
+    const about = aboutOf(d, lists, q.address);
+    return { name: about ? about.who : q.name, text: about ? "Discussion: " + about.text : q.title, id: q.id, ts: q.askedAt };
+  });
   const waits = new Set(asked.map(q => q.address));
   for (const a of d.agents) if (a.state === "blocked" && !a.now.some(e => waits.has(e.address))) stopped.push({ name: a.name, agent: a.name, text: tickets(a) });
   return { stopped, working: d.agents.filter(a => a.state === "working").map(a => ({ name: a.name, text: tickets(a) })) };
@@ -87,7 +91,7 @@ export function createOfficeView(ctx) {
 
   function draw() {
     if (!d) return;
-    const got = panel(d), a = d.agents.find(x => x.name === selected);
+    const got = panel(d, ctx.lists), a = d.agents.find(x => x.name === selected);
     detail.hidden = !a;
     if (a) details(a);
     stoppedHead.textContent = `Stopped (${got.stopped.length})`;

@@ -83,8 +83,11 @@ An open item in the Inbox and the reader of a ticket have a **Discuss** button. 
 in the repo you pick (a ticket has its own) that gets your message, the item with its link and newest
 messages, or the paths of the ticket's brief and reports. It is asked to read up, say how it
 understands the item, give its view and ask what it needs, and to change nothing until you say so.
-Every answer it gives waits for you in the Inbox, also one that asks nothing. While the session
-lives the button is **Open discussion**, and a second one about the same item is not started.
+Every answer it gives waits for you in the Inbox, also one that asks nothing, under the ticket or
+the person it is about and with a way back to it. It is asked to write its questions as ordinary
+text, without a form. While the session lives the button is **Open discussion**, and a second one
+about the same item is not started. When Herdr gives no clear answer to a start, the office looks for
+the session by its name before it starts one again.
 
 - The program is that of `start.argv`. When that is `claude` it runs in plan mode, whatever
   permission flags `start.argv` has. **For any other program, also a script that starts Claude
@@ -95,6 +98,8 @@ lives the button is **Open discussion**, and a second one about the same item is
 - Those messages go to that program, and so to the model behind it. They are in its command line,
   which other programs on this computer can read, and in the transcript it keeps.
 - The session is named after the ticket or the item's summary.
+- In a folder where Claude Code was never opened it first asks whether you trust that folder. The
+  office shows that this waits, but never answers it: do that in Herdr.
 
 ## Start
 

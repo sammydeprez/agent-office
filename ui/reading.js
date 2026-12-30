@@ -5,6 +5,7 @@ import { h, age, ago, dayClock, once, midnight, date } from "./dom.js";
 import { SOURCES, ONLY_HERE } from "../followups.js";
 
 const LINES = 12;          // of a terminal screen, until you ask for all of it
+const TRUST = "Claude asks once whether you trust this folder, before it does anything in it. Answer that in Herdr on your Mac: this page does not answer it for you.";
 const PLAIN_KEYS = [["1", "1"], ["2", "2"], ["3", "3"], ["Enter", "enter"], ["Esc", "esc"]];
 const safe = link => typeof link === "string" && link.startsWith("https://");
 const set = (node, value) => { if (node.textContent !== value) node.textContent = value; };
@@ -46,7 +47,9 @@ export function createReading(ctx, on) {
     const meta = h("p", { class: "meta" }), title = h("h2", { tabindex: "-1" }), screen = h("pre", { class: "screen" }), more = h("button", { type: "button", class: "link" });
     const note = h("p", { class: "mid" }), pick = h("div", { class: "pick" }), err = h("p", { class: "err", role: "alert" });
     const area = h("textarea", { "aria-label": "Your reply to " + row.who });
-    const label = h("label", {}, "Your reply. It is typed into this terminal and sent with Enter.", area);
+    const words = h("span", {}), label = h("label", {}, words, area);
+    const link = h("button", { type: "button", class: "link", onclick: () => ctx.open(pane.row.about.item ? "inbox" : "work", pane.row.about) });
+    const about = h("p", { class: "about" }, "About: ", link);
     const sendBtn = button("Send answer", "main"), focus = button("Show in Herdr", "free"), dismiss = button("Dismiss", "soft"), mute = button("", "soft");
     const keeps = h("p", { class: "mid why", id: "dismiss-does" }), wait = h("p", { class: "mid wait", role: "status" });
     dismiss.setAttribute("aria-describedby", keeps.id);
@@ -55,26 +58,29 @@ export function createReading(ctx, on) {
     area.oninput = () => { answers.set(id, area.value); errors.delete(row.key); set(err, ""); };
     area.onkeydown = e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.repeat) sendBtn.click(); };
     more.onclick = () => { if (!full.delete(id)) full.add(id); on.redraw(); };
-    const node = h("article", {}, back(), h("div", {}, meta, title), h("div", { class: "term" }, screen, more), note, pick, label,
+    const node = h("article", {}, back(), h("div", {}, meta, title, about), h("div", { class: "term" }, screen, more), note, pick, label,
       h("div", { class: "do" }, sendBtn, focus, dismiss, mute, keeps, wait, err));
     let mark;                                  // of the prompt that the choices are for
     return { node, update(row, d) {
-      const q = row.q, blocked = q.kind === "blocked";
+      const q = row.q, blocked = q.kind === "blocked", talk = (d.discussions || []).some(t => t.address === q.address);
       if (mark !== undefined && mark !== q.mark) on.changed(row.key);
       mark = q.mark;
-      const ticket = (d.agents || []).flatMap(a => a.now).find(e => e.via === "terminal" && e.address === q.address && e.ticket !== q.address && e.ticket !== row.who);
+      const ticket = (d.agents || []).flatMap(a => a.now).find(e => e.via === "terminal" && e.address === q.address && ![q.address, q.name, row.who].includes(e.ticket));
       set(meta, [[row.who, row.customerName].filter(Boolean).join(", "), [ticket && ticket.ticket, "terminal " + q.address].filter(Boolean).join(", "),
                  `${q.ask ? "waiting" : "finished"} ${age(q.askedAt, d.now)}`].join(" · "));
       set(title, q.title);
-      const lines = (q.screen || "").replace(/\s+$/, "").split("\n"), all = full.has(id);
+      about.hidden = !row.about; set(link, row.about ? row.about.text : "");
+      set(words, talk ? "Your reply" : "Your reply. It is typed into this terminal and sent with Enter.");
+      // the answer in a discussion is what you came for, so all of it shows until you fold it
+      const lines = (q.screen || "").replace(/\s+$/, "").split("\n"), all = full.has(id) !== (talk && !blocked);
       set(screen, (all ? lines : lines.slice(-LINES)).join("\n") || "(screen is empty)");
       more.hidden = lines.length <= LINES; set(more, all ? "Show less" : `Show all ${lines.length} lines`);
-      note.hidden = !q.viewOnly;
-      set(note, d.mode.herdr ? "Answer it in its own terminal: this session is not in a Herdr terminal on this computer."
+      note.hidden = !q.viewOnly && !q.trust;
+      set(note, q.trust ? TRUST : d.mode.herdr ? "Answer it in its own terminal: this session is not in a Herdr terminal on this computer."
         : "Answer it in its own terminal: without Herdr this page can show questions, not answer them.");
       // the prompt's own choices when the screen shows them, else plain keys; text into a prompt could choose something by accident
       const own = (q.options || []).length ? [...q.options.map(o => [`${o.key}. ${o.label}`, o.key]), ["Esc (cancel)", "esc"]] : null;
-      const choices = q.viewOnly || !blocked ? [] : own || PLAIN_KEYS;
+      const choices = q.viewOnly || q.trust || !blocked ? [] : own || PLAIN_KEYS;
       pick.hidden = !choices.length; pick.classList.toggle("keys", !own);
       // another prompt has new buttons, so a press that began on the old ones is void
       once(pick, [choices, row.who, q.mark], () => [own || !choices.length ? null : h("span", { class: "mid" }, "Press:"),

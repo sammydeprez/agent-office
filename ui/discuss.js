@@ -2,11 +2,27 @@
 // Inbox and in the ticket reader. Only your own words go to the server: it reads the item or the ticket itself.
 
 import { h, once } from "./dom.js";
+import { SOURCES } from "../followups.js";
+import { titleOf } from "./history.js";
 
 const FIRST = "Let's discuss this.";
 const same = (a, b) => (a.item ? !!b.item && a.item.customer === b.item.customer && a.item.id === b.item.id
   : !!b.ticket && a.ticket.ws === b.ticket.ws && a.ticket.id === b.ticket.id);
 const set = (node, value) => { if (node.textContent !== value) node.textContent = value; };
+const PARTS = ["waiting_on_you", "to_do", "waiting_on_them", "news"];
+const talkAt = (d, address) => (d.discussions || []).find(t => t.address === address);
+
+/* What the discussion at this address is about: { item } or { ticket }, who (the ticket or the person) and its summary.
+   null when it is none, or about something that is not on a list any more. */
+export function aboutOf(d, lists, address) {
+  const { item, ticket } = talkAt(d, address) || {};
+  if (ticket) {
+    const t = d.workspaces.find(ws => ws.path === ticket.ws)?.tickets.find(x => x.id === ticket.id);
+    return t ? { ticket, who: t.id, text: titleOf(t) || t.id } : null;
+  }
+  const found = item && PARTS.flatMap(p => lists.items(p, item.customer)).find(i => i.id === item.id);
+  return found ? { item, who: found.author || SOURCES[found.source] || found.source, text: found.summary } : null;
+}
 
 export function createDiscuss(ctx) {
   const forms = new Map();                   // item or ticket -> what its form holds, kept while the page is open
@@ -16,7 +32,7 @@ export function createDiscuss(ctx) {
   const answer = t => t && ctx.state().questions.open.find(q => q.address === t.address);
   // text: null until you change what stands there
   const written = f => (f && f.text && f.text.trim() ? f.text : "");
-  const listed = ({ customer, id }) => ["waiting_on_you", "to_do", "waiting_on_them", "news"].some(p => ctx.lists.items(p, customer).some(i => i.id === id));
+  const listed = ({ customer, id }) => PARTS.some(p => ctx.lists.items(p, customer).some(i => i.id === id));
 
   /* The button and the form of one item or ticket.
      about: { item: { customer, id } } or { ticket: { ws, id } }; title: how a failure names it; repos(): [[path, name]] to choose from;
@@ -52,7 +68,9 @@ export function createDiscuss(ctx) {
       start.disabled = f.starting || busy;
       cancel.disabled = repo.disabled = area.disabled = f.starting;
       set(err, f.error);
-      set(note, f.started && t ? "Started. The answer comes to your Inbox." : "");
+      const works = t && (ctx.state().terminals || []).some(x => x.address === t.address && x.status === "working");
+      set(note, !t || f.starting ? "" : q ? (q.kind === "blocked" ? "The agent waits for you." : "An answer waits for you.")
+        : f.started ? "Started. The answer comes to your Inbox." : works ? "The agent is working." : "");
       box.hidden = !open && !f.error && !note.textContent;
     }
     function close() {
@@ -73,14 +91,15 @@ export function createDiscuss(ctx) {
       f.open = true; f.error = "";
       draw();
       box.scrollIntoView({ block: "nearest" });
-      area.focus({ preventScroll: true });
+      (repoLabel.hidden || repo.value ? area : repo).focus({ preventScroll: true });
     };
     // Esc puts the form away with what you typed in it, Cancel drops that
     form.onkeydown = e => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (!f.starting) close(); } };
     cancel.onclick = () => { ctx.hold(); f.text = null; f.repo = ""; area.value = FIRST; close(); };
     area.oninput = () => { f.text = area.value === FIRST ? null : area.value; f.error = ""; set(err, ""); };
     repo.onchange = () => { f.repo = repo.value; f.error = ""; draw(); };
-    const refuse = (why, field) => { f.error = why; draw(); field.focus(); };
+    const tell = () => { if (f.error) err.scrollIntoView({ block: "nearest" }); };        // on a phone it can be under the bar
+    const refuse = (why, field) => { f.error = why; draw(); field.focus(); tell(); };
     start.onclick = async () => {
       if (f.starting || locked()) return;
       const ws = repo.value, text = area.value;
@@ -90,7 +109,7 @@ export function createDiscuss(ctx) {
       moved(); draw();
       const r = await ctx.post("/api/discuss", { ws, text, ...about });
       if (r.ok) {
-        ctx.prefs.set("discuss.repo." + customer, ws);
+        if (about.item) ctx.prefs.set("discuss.repo." + customer, ws);      // a ticket has its own: that was no choice
         Object.assign(f, { open: false, text: null, repo: "", started: true });
         await ctx.tick();                      // now the page knows the discussion
       }
@@ -104,13 +123,18 @@ export function createDiscuss(ctx) {
     draw();
     f.part = {
       button, box,
-      update(flag = false) { busy = flag; draw(); },
+      update(flag = false) {
+        const was = box.hidden;
+        busy = flag; draw();
+        if (was !== box.hidden) moved();       // the line about the agent came or went
+      },
       seen: () => box.isConnected && !!button.offsetParent && shown(),
       ended(ok) {
         if (ok) area.value = FIRST;
         draw();
         // Start was off while it waited, so the focus fell to the page
         if (this.seen() && (document.activeElement === document.body || box.contains(document.activeElement))) (ok ? button : start).focus({ preventScroll: true });
+        if (this.seen()) tell();
       },
     };
     return f.part;

@@ -163,6 +163,8 @@ textarea { width: 100%; min-height: 104px; resize: vertical; background: var(--u
 .discuss .form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .discuss select { height: 44px; color: var(--ink); font-weight: 400; }
 .read .discuss .do { position: static; margin: 0; padding: 0; }
+.read .discuss .err { scroll-margin-bottom: 24px; }
+.about .link { text-align: left; overflow-wrap: anywhere; }
 
 #toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 9; width: max-content; max-width: calc(100vw - 32px);
   display: flex; align-items: center; gap: 12px; padding: 6px 8px 6px 18px; min-height: 52px; border-radius: 12px; background: var(--ink);

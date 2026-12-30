@@ -4,6 +4,7 @@
 import { h, age, dayClock, place, once } from "./dom.js";
 import { SOURCES, GROUPS } from "../followups.js";
 import { createReading } from "./reading.js";
+import { aboutOf } from "./discuss.js";
 import { createDrafts } from "./drafts.js";
 import { guard } from "./guard.js";
 
@@ -44,9 +45,13 @@ export function opening(d, customer, id) {
 export function rows(d, lists, part, customer, search) {
   const nameOf = id => (d.customers.find(c => c.id === id) || {}).name || "";
   const words = (search || "").toLowerCase().split(/\s+/).filter(Boolean);
-  const found = r => words.every(w => [r.who, r.text, r.q ? "terminal " + r.q.address : SOURCES[r.item.source] || r.item.source, r.customerName].join(" ").toLowerCase().includes(w));
-  const asked = q => ({ key: "q:" + q.id, kind: q.ask ? "agent" : "told", who: q.name, text: q.title, ts: q.askedAt,
-                        customer: q.customer || "", customerName: nameOf(q.customer), q });
+  const found = r => words.every(w => [r.who, r.text, r.q ? `${r.q.name} ${r.q.title}` : "", r.q ? "terminal " + r.q.address : SOURCES[r.item.source] || r.item.source, r.customerName].join(" ").toLowerCase().includes(w));
+  // a discussion goes by what it is about: its session's name is cut off, and its question says little next to another one
+  const asked = q => {
+    const about = aboutOf(d, lists, q.address);
+    return { key: "q:" + q.id, kind: q.ask ? "agent" : "told", who: about ? about.who : q.name, text: about ? "Discussion: " + about.text : q.title,
+             ts: q.askedAt, customer: q.customer || "", customerName: nameOf(q.customer), q, about };
+  };
   const of = (kind, item, what) => ({ key: `i:${item.customer}:${item.id}`, kind, who: item.author || SOURCES[item.source] || item.source,
     text: item.summary, ts: item.since ?? item.at, customer: item.customer, customerName: item.customerName, item, what });
   const newest = (a, b) => b.ts - a.ts;
@@ -454,6 +459,25 @@ export function createInbox(ctx) {
   if (message) new MutationObserver(() => { if (phone.matches && !el.hidden && el.classList.contains("open")) slide(); })
     .observe(message, { attributes: true, attributeFilter: ["hidden"] });
 
+  // For "About": the item that a discussion is about, in whatever part it is by now; false when it is not on a list
+  function openItem({ customer, id }) {
+    d = ctx.state() || d;
+    const key = `i:${customer}:${id}`;
+    for (const [p] of INBOX_PARTS) for (const g of rows(d, lists, p, customer, "").groups) {
+      const row = g.rows.find(r => r.key === key && r.kind === "item");
+      if (!row) continue;
+      slide(true);
+      if (ctx.customer() && ctx.customer() !== customer) ctx.choose("");
+      box.value = search = "";
+      part = p;
+      unfolded.add(p + ":" + g.id);
+      select(row, true);
+      queueMicrotask(() => { rowEls.get(key)?.scrollIntoView({ block: "nearest" }); reading.focusTitle(); });
+      return true;
+    }
+    return false;
+  }
+
   // For a button of another view ("Answer in Inbox"): shows exactly this question, or nothing at all and says false.
   // Its buttons were never seen and a double click lands on them, so everything waits the full second.
   function openQuestion(id) {
@@ -481,7 +505,7 @@ export function createInbox(ctx) {
 
   return {
     el,
-    openQuestion,
+    openQuestion, openItem,
     update(next) { d = next; render(); },
     show() { render(); },
     // the question you look at; on a phone only when it is open

@@ -601,7 +601,7 @@ test("discuss_an_item_with_the_words_that_stand_there", async () => {
   const page = await itemPage(), inbox = page.view("inbox");
   assert.equal(box(page).hidden, true);
   const discuss = await press(page, inbox, "Discuss");
-  assert.equal(document.activeElement.tagName, "TEXTAREA");
+  assert.equal(document.activeElement.tagName, "SELECT", "no repo is chosen yet");
   shut(page, "the form opens");
   later(page);
   const repo = box(page).querySelector("select"), area = box(page).querySelector("textarea");
@@ -609,6 +609,7 @@ test("discuss_an_item_with_the_words_that_stand_there", async () => {
   await press(page, box(page), "Start");
   assert.deepEqual(page.posted, []);
   assert.match(box(page).textContent, /Pick a repo first/);
+  assert.equal(box(page).querySelector(".err").scrolledTo, true, "on a phone it can be under the bar");
   later(page);
   repo.value = WEB.path; repo.onchange();
   // a slow start, pressed twice
@@ -642,18 +643,29 @@ test("discuss_an_item_with_the_words_that_stand_there", async () => {
   chosen(page, "Item 2");
   await press(page, inbox, "Discuss");
   assert.equal(box(page).querySelector("select").value, WEB.path);
+  assert.equal(document.activeElement.tagName, "TEXTAREA");
 });
 
 test("open_discussion_leads_to_its_question", async () => {
   const asked = talking(ABOUT, "t2", d => ({ ...d, questions: { open: [question("q2", "t2", "beta", { kind: "reply", options: [], screen: "I read it.", title: "Waits for your reply" })], history: [] } }));
   for (const phone of [false, true]) {
     const page = await itemPage({ state: calm(asked), phone });
-    chosen(page, "Item 1"); later(page);
+    page.click(page.view("inbox").querySelectorAll(".row").find(r => r.textContent.includes("Item 1") && !r.textContent.includes("Discussion"))); later(page);
+    assert.match(box(page).textContent, /An answer waits for you\./);
     await press(page, page.view("inbox"), "Open discussion");
     assert.equal(page.shown(), "inbox");
-    assert.equal(page.view("inbox").querySelector(".meta").textContent.split(",")[0], "beta");
+    assert.match(page.view("inbox").querySelector(".meta").textContent, /^Ann, Acme · terminal t2/);
     shut(page, "Open discussion");
+    // and back to what it is about
+    later(page);
+    await press(page, page.view("inbox").querySelector(".about"), "Item 1");
+    assert.equal(page.view("inbox").querySelector("h2[tabindex]").textContent, "Item 1");
+    assert.equal(page.buttons(page.view("inbox"), "Open discussion").length, 1);
+    shut(page, "About");
   }
+  const busy = await itemPage({ state: calm(talking(ABOUT, "t2")) });
+  chosen(busy, "Item 1");
+  assert.match(box(busy).textContent, /The agent is working\./);
   // in the ticket reader: it closes first, or nothing under it could be used
   const page = await open("work", { state: calm(talking({ ticket: { ws: WS, id: "A-1" } }, "t3")) }), dialog = page.view("work").querySelector("dialog");
   page.click(page.view("work").querySelectorAll(".ticket").find(t => t.textContent.includes("A-1")));
@@ -661,6 +673,43 @@ test("open_discussion_leads_to_its_question", async () => {
   await press(page, dialog, "Open discussion");
   assert.equal(dialog.open, false);
   assert.equal(panel(line(page, "gamma")).hidden, false, "also when it was folded away as idle");
+});
+
+test("a_discussion_goes_by_what_it_is_about", async () => {
+  const talks = [[ABOUT, "t2"], [{ item: { customer: "acme", id: 2 } }, "t3"], [{ ticket: { ws: WS, id: "A-1" } }, "t4"], [{ item: { customer: "acme", id: 99 } }, "t5"]];
+  const long = Array.from({ length: 40 }, (_, i) => "line " + i).join("\n");
+  const asked = d => ({ ...d, discussions: talks.map(([about, address]) => ({ ...about, address, name: "discuss-" + address })),
+    questions: { history: [], open: ["t2", "t3", "t4", "t5", "t6"].map((t, n) => question("q" + t, t, "discuss-" + t, { kind: "reply", options: [], screen: long, title: "Waits for your reply", askedAt: NOW - 100 + n })) } });
+  const page = await itemPage({ state: calm(asked) }), inbox = page.view("inbox");
+  assert.deepEqual(inbox.querySelectorAll(".row").slice(0, 5).map(r => [r.querySelector("strong").textContent, r.querySelector("span").textContent]), [
+    ["Ann", "Discussion: Item 1"], ["Ann", "Discussion: Item 2"], ["A-1", "Discussion: Ticket A-1"],
+    ["discuss-t5", "Waits for your reply"], ["discuss-t6", "Waits for your reply"]]);
+  chosen(page, "Discussion: Item 2");
+  const read = inbox.querySelector(".read");
+  assert.equal(read.querySelector(".about").textContent, "About: Item 2");
+  assert.equal(read.querySelector(".screen").textContent, long, "the whole answer");
+  assert.match(read.textContent, /Your reply(?!\. It is typed)/);
+  await press(page, read, "Show less");
+  assert.equal(read.querySelector(".screen").textContent.split("\n").length, 12);
+  chosen(page, "discuss-t6");
+  assert.equal(read.querySelector(".about").hidden, true);
+  assert.equal(read.querySelector(".screen").textContent.split("\n").length, 12, "another session as before");
+  assert.match(read.textContent, /typed into this terminal/);
+  later(page);
+  chosen(page, "Discussion: Ticket A-1"); later(page);
+  await press(page, read.querySelector(".about"), "Ticket A-1");
+  assert.equal(page.shown(), "work");
+  assert.equal(page.view("work").querySelector("dialog").open, true);
+});
+
+test("trust_in_a_folder_is_not_given_here", async () => {
+  const page = await open("inbox", { state: made(d => ({ ...d, canFocus: true, questions: { history: [], open: [question("q1", "t1", "alpha", { trust: true, options: [] })] } })) });
+  const read = page.view("inbox").querySelector(".read");
+  assert.match(read.textContent, /Claude asks once whether you trust this folder.*Answer that in Herdr on your Mac/);
+  assert.equal(read.querySelector("textarea").offsetParent, null);
+  assert.equal(read.querySelector(".pick").offsetParent, null);
+  assert.equal(page.buttons(read, "Send answer").length, 0);
+  assert.equal(page.buttons(read, "Show in Herdr").length, 1);
 });
 
 test("a_ticket_is_discussed_in_its_own_repo", async () => {
@@ -677,6 +726,7 @@ test("a_ticket_is_discussed_in_its_own_repo", async () => {
   page.down = false; later(page);
   await press(page, form, "Start");
   assert.deepEqual(page.posted, [["/api/discuss", { ws: WS, text: "Let's discuss this.", ticket: { ws: WS, id: "A-1" } }]]);
+  assert.equal(localStorage.getItem("office.discuss.repo.acme"), null, "that was no choice");
   later(page);
   // a failure when he has left the reader
   page.down = true;

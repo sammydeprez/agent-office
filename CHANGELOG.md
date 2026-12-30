@@ -29,7 +29,9 @@
   the update presses nothing any more: you get a new one, and a tap on it opens that question.
 - Discuss, on every open item in the Inbox and in the ticket reader: starts a session that has read the
   item or the ticket, says how it understands it and changes nothing until you say so (Claude Code runs in
-  plan mode). Each of its answers waits for you in the Inbox.
+  plan mode). Each of its answers waits for you in the Inbox, under the item or the ticket it is about.
+- Claude's question whether you trust a folder is shown as what it is: answer it in Herdr, not on the page.
+- An error of a start that takes too long no longer shows the whole command.
 - An error of Herdr instead of its list of terminals no longer counts as "no terminals".
 - A Reload button in the header when the page is installed as an app, on an iPhone for example.
 - The first Slack check of a customer in a busy workspace asks far less of Slack, and when its time

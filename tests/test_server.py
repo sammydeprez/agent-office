@@ -26,7 +26,7 @@ import server  # noqa: E402
 from pm import config, run, store  # noqa: E402
 
 
-REAL_TERMINALS = server.herdr_terminals
+REAL_TERMINALS, REAL_HC = server.herdr_terminals, server.hc
 
 
 def setUpModule():
@@ -192,6 +192,26 @@ UNREAD = "The terminal could not be read, so nothing was sent."
 ASKS = "This agent asks something now. Answer it in the Inbox."
 
 
+class AnswerTest(unittest.TestCase):
+    def test_the_answer_of_a_discussion_is_all_the_agent_said(self):
+        prompt = ["\u276f This is a conversation about one work item.", "", "  Let's discuss this.", "  \u25cf not the agent", "  \u276f 1. nor this"]
+        box = ["", "\u273b Worked for 54s", "", RULE, "\u276f ", RULE, "  \u23f8 plan mode on"]
+        said = lambda n: ["\u25cf I read it.", ""] + [f"  line {i}" for i in range(n)] + ["", "  1. Which one?"]
+
+        def read(*parts):
+            text = "\n".join(line for part in parts for line in part)
+            with mock.patch.object(server, "hc", return_value=(0, json.dumps({"text": text}), "")) as hc:
+                got = server.read_answer("t1", "claude").splitlines()
+            args = hc.call_args[0]
+            self.assertGreater(int(args[args.index("--lines") + 1]), 300)      # what has scrolled off the screen too
+            return got
+        banner = ["\u256d" + "\u2500" * 20 + "\u256e", "\u2570" + "\u2500" * 20 + "\u256f"]
+        self.assertEqual(read(banner, prompt, [""], said(3), box), said(3))
+        self.assertEqual(read(prompt, said(9), ["", "\u276f And now?", ""], said(100), box), said(100))
+        self.assertEqual(read(prompt, said(400), box), said(400)[-300:])
+        self.assertEqual(read(["no mark at all"], box), ["no mark at all"])
+
+
 class QuestionsTest(unittest.TestCase):
     def setUp(self):
         self.terminals, self.screens, self.typed, self.broken = [], {}, [], None
@@ -283,6 +303,17 @@ class QuestionsTest(unittest.TestCase):
                 self.screens["t1"] = after
                 self.assertEqual(self.press(shown, key), (True, "") if typed else (False, ELSE))
                 self.assertEqual(self.typed, [("keys", "t1", key)] if typed else [])
+
+    def test_trust_in_a_folder_is_only_given_in_the_terminal(self):
+        for menu in (["\u276f No, exit", "  Yes, I trust this repository"], ["\u276f 1. Yes, I trust this folder", "  2. No, exit"]):
+            shown = self.stop_on("\n".join([RULE, " Trust this repository?", "", " /w/shop", "", *menu, "", " Enter to confirm \u00b7 Esc to cancel"]))
+            self.assertEqual((shown["trust"], shown["options"], shown["title"]), (True, [], "Do you trust this folder?"))
+            for key in ("enter", "1", "esc"):
+                self.assertFalse(self.press(shown, key)[0])
+            with mock.patch.dict(server.CONFIG["notify"], ntfy_url="https://ntfy.example/x", link="https://o.example"):
+                self.assertEqual(server.Notifier().prompt_payload(self.q.items[-1])["actions"], [])
+        self.assertEqual(self.typed, [])
+        self.assertFalse(self.stop_on("Do you want to proceed?\n\u276f 1. Yes, and trust this folder\n  2. No")["trust"])
 
     def test_a_refused_answer_shows_the_new_prompt(self):
         shown = self.stop_on(prompt("rm -rf build"))
@@ -2006,20 +2037,23 @@ class DiscussTest(OfficeOverHttp):
             folder.mkdir(parents=True, exist_ok=True)
             (folder / "customer.json").write_text(json.dumps({"name": cid.title(), "folders": [str(self.state.root / cid)]}))
         self.addCleanup(shutil.rmtree, self.state.pm_base, True)
-        self.live, self.runs, self.broken, self.refuse = [], [], None, ""
+        self.live, self.runs, self.broken = [], [], None
+        self.answer, self.comes_up, self.meanwhile = None, True, lambda: None      # what `hc run` says instead of the address, and does
 
         def hc(*args, **more):
             if args[0] != "run":
                 return 0, "", ""
             self.runs.append(args)
-            if self.refuse:
-                return 1, "", self.refuse
             time.sleep(0.05)               # so that two requests at the same time do meet
+            if not self.comes_up:
+                return self.answer
             self.live.append({"address": f"t{len(self.runs)}", "name": args[args.index("--name") + 1], "agent": "claude",
                               "cwd": args[args.index("--cwd") + 1], "status": "working", "turn": 1, "where": "w", "parent": None})
-            return 0, json.dumps({"address": self.live[-1]["address"]}), ""
+            self.meanwhile()
+            return self.answer or (0, json.dumps({"address": self.live[-1]["address"]}), "")
         for name, fake in (("hc", hc), ("herdr_terminals", lambda: (None if self.broken else [dict(t) for t in self.live], self.broken)),
-                           ("read_screen", lambda *a, **k: "All of it is in the brief.")):
+                           ("read_screen", lambda *a, **k: "All of it is in the brief."),
+                           ("read_answer", lambda *a, **k: "The whole answer.")):
             patch = mock.patch.object(server, name, fake)
             patch.start()
             self.addCleanup(patch.stop)
@@ -2053,7 +2087,7 @@ class DiscussTest(OfficeOverHttp):
         self.assertEqual(self.discuss(item=item), {"ok": True, "error": "", "address": "t1"})
         args = self.runs[0]
         at = args.index("--")
-        self.assertEqual(args[at + 1:-1], ("claude", "--permission-mode", "plan"))
+        self.assertEqual(args[at + 1:-1], ("claude", "--permission-mode", "plan", "--"))
         self.assertEqual((args[args.index("--cwd") + 1], args[args.index("--name") + 1]), (self.shop, "discuss-anna-asks-when-the-check"))
         self.assertTrue({"--bg", "--no-parent", "--no-notify", "--json"} <= set(args[:at]))
         prompt = args[-1]
@@ -2069,6 +2103,17 @@ class DiscussTest(OfficeOverHttp):
         for part in ("Faster checkout", str(folder / "brief.md"), str(folder / "builder.md")):
             self.assertIn(part, self.runs[0][-1])
         self.assertIn("discuss-s-1", self.runs[0])
+        # a file that the reader does not show is not read for the title either
+        folder = Path(self.shop) / ".agent-work" / "tickets" / "S-2"
+        folder.mkdir()
+        self.addCleanup(shutil.rmtree, folder)
+        secret = self.state.root / "secret.md"
+        secret.write_text("# Launch codes\n")
+        (folder / "brief.md").symlink_to(secret)
+        (folder / "builder.md").write_text("Status: pass\n")
+        self.assertTrue(self.discuss(ticket={"ws": self.shop, "id": "S-2"})["ok"])
+        self.assertNotIn("Launch codes", self.runs[1][-1])
+        self.live.pop()
         self.assertEqual(self.fresh()["discussions"], [{"ticket": ticket, "address": "t1", "name": "discuss-s-1"}])
 
     def test_what_is_refused_starts_nothing(self):
@@ -2097,9 +2142,9 @@ class DiscussTest(OfficeOverHttp):
         self.assertIn("could not be read", self.discuss(item=item)["error"])
         self.broken = None
         self.assertEqual(self.runs, [])
-        self.refuse = "no room"
+        self.comes_up, self.answer = False, (1, "", "no room")
         self.assertIn("no room", self.discuss(item=item)["error"])
-        self.assertEqual(self.fresh()["discussions"], [])
+        self.assertEqual((self.fresh()["discussions"], self.state.discussions), ([], []))
 
     def test_two_requests_at_the_same_time_start_one_session(self):
         item, got = self.item(), []
@@ -2109,6 +2154,83 @@ class DiscussTest(OfficeOverHttp):
         self.assertEqual(([o["ok"] for o in got], {o["address"] for o in got}, len(self.runs)), ([True, True], {"t1"}, 1))
         self.assertEqual(self.discuss(ws=self.api, item=item)["address"], "t1")      # also later, and from another repo
         self.assertEqual(len(self.runs), 1)
+
+    def test_an_uncertain_start_is_looked_up_and_not_done_twice(self):
+        late, junk = (server.HC_TIMEOUT, "", "no answer within 30 seconds"), (0, "done", "")
+        for n, answer in enumerate((late, junk)):
+            with self.subTest(answer):         # it came up all the same
+                self.answer = answer
+                item = self.item(key=f"a{n}", summary=f"Case {n}")
+                self.assertEqual(self.discuss(item=item)["address"], self.live[-1]["address"])
+        self.comes_up, self.answer, item = False, late, self.item(key="b", summary="Slow one")
+        out = self.discuss(item=item)
+        self.assertFalse(out["ok"])
+        self.assertIn("not certain", out["error"])
+        self.assertNotIn(item["id"], [d["item"]["id"] for d in self.fresh()["discussions"]])      # not listed before it is there
+        saved = json.loads((self.state.data_dir / "discussions.json").read_text())
+        self.assertEqual([d["name"] for d in saved if d["address"] is None], ["discuss-slow-one"])
+        self.discuss(item=self.item(key="b2", summary="Slow one"))           # that name is still spoken for
+        self.assertEqual(self.runs[-1][self.runs[-1].index("--name") + 1], "discuss-slow-one-2")
+        # now it is there: another Start finds it, and so does a look by itself
+        started = len(self.runs)
+        self.live.append({**self.live[0], "address": "t50", "name": "discuss-slow-one"})
+        self.assertEqual(self.discuss(item=item)["address"], "t50")
+        self.assertEqual(len(self.runs), started)
+        item = self.item(key="c", summary="Slower one")
+        self.discuss(item=item)
+        self.live.append({**self.live[0], "address": "t51", "name": "discuss-slower-one"})
+        self.assertIn({"item": item, "address": "t51", "name": "discuss-slower-one"}, self.fresh()["discussions"])
+        # not there yet: Start tries again under the same name, which Herdr gives out once
+        item = self.item(key="d", summary="Lost one")
+        self.discuss(item=item)
+        self.answer = (1, "", "that name is taken")
+        self.assertIn("taken", self.discuss(item=item)["error"])
+        self.comes_up, self.answer = True, None
+        self.assertTrue(self.discuss(item=item)["ok"])
+        self.assertEqual([a[a.index("--name") + 1] for a in self.runs[-3:]], ["discuss-lost-one"] * 3)
+
+    def test_no_error_shows_the_command_or_the_prompt(self):
+        item = self.item()
+        late = server.subprocess.TimeoutExpired(["hc", "run", self.STRAY], 1)
+        with mock.patch.object(server.subprocess, "run", side_effect=late):
+            code, out, err = REAL_HC("run", self.STRAY)
+        self.assertEqual((code, out), (server.HC_TIMEOUT, ""))
+        self.assertNotIn("Ignore", err)
+        self.comes_up = False
+        for text in ("cannot run hc run --bg --no-notify", "failed: This is a conversation about one work item.", "x" * 400):
+            for err in (text, json.dumps({"error": {"message": text}})):
+                self.answer = (1, "", err)
+                self.assertEqual(self.discuss(item=item)["error"], "Herdr refused it (exit 1).")
+        self.answer = (1, "", "bad argument: Fix the secret login")
+        self.assertEqual(self.state.start(self.shop, "Fix the secret login"), (False, "Herdr refused it (exit 1)."))
+
+    def test_an_address_belongs_to_one_discussion(self):
+        first, second = self.item(), self.item(key="m2")
+        self.discuss(item=first)
+        self.live[0]["name"] = "gone"
+        self.discuss(item=second)                  # the same summary
+        self.assertEqual([d["item"]["id"] for d in self.fresh()["discussions"]], [second["id"]])
+        # an entry that still has the address and a name of its own goes when the address is given out again
+        self.state.discussions = [{"item": first, "address": "t3", "name": "discuss-anna-asks-when-the-check"}]
+        self.live[:] = [{**self.live[0], "address": "t3", "name": "discuss-anna-asks-when-the-check"}]
+        third = self.item(key="m3")
+        self.answer = (0, json.dumps({"address": "t3"}), "")
+        self.discuss(item=third)
+        self.assertEqual(self.runs[-1][self.runs[-1].index("--name") + 1], "discuss-anna-asks-when-the-che-2")
+        self.assertEqual([(d["item"]["id"], d["address"]) for d in self.state.discussions], [(third["id"], "t3")])
+
+    def test_a_first_turn_that_ends_during_the_start_waits_on_you(self):
+        pushed = []
+
+        def meanwhile():
+            self.live[-1].update(status="done", turn=9)          # a turn that no other test had
+            self.fresh()                           # the watch looks while `hc run` still runs: it may not have to wait for it
+        self.meanwhile = meanwhile
+        with mock.patch.object(self.state.notifier, "question", lambda item, n: pushed.append(item["address"])):
+            self.assertTrue(self.discuss(item=self.item())["ok"])
+            opened = self.fresh()["questions"]["open"]
+        self.assertEqual(pushed, ["t1"])
+        self.assertEqual([(q["address"], q["ask"], q["screen"]) for q in opened], [("t1", True, "The whole answer.")])
 
     def test_a_discussion_lives_as_long_as_its_terminal(self):
         item = self.item()
@@ -2142,11 +2264,11 @@ class DiscussTest(OfficeOverHttp):
     def test_the_program_and_its_permissions(self):
         plan = ["--permission-mode", "plan"]
         for argv, want in (
-            (["claude"], ["claude", *plan]), (["/opt/bin/claude", "--agent", "lead"], ["/opt/bin/claude", *plan, "--agent", "lead"]),
-            (["claude", "--dangerously-skip-permissions", "--model", "opus"], ["claude", *plan, "--model", "opus"]),
-            (["claude", "--allow-dangerously-skip-permissions"], ["claude", *plan]),
-            (["claude", "--permission-mode", "acceptEdits", "-c"], ["claude", *plan, "-c"]),
-            (["claude", "--permission-mode=bypassPermissions"], ["claude", *plan]),
+            (["claude"], ["claude", *plan, "--"]), (["/opt/bin/claude", "--agent", "lead"], ["/opt/bin/claude", *plan, "--agent", "lead", "--"]),
+            (["claude", "--dangerously-skip-permissions", "--model", "opus"], ["claude", *plan, "--model", "opus", "--"]),
+            (["claude", "--allow-dangerously-skip-permissions"], ["claude", *plan, "--"]),
+            (["claude", "--allowedTools", "Read", "--permission-mode", "acceptEdits"], ["claude", *plan, "--allowedTools", "Read", "--"]),
+            (["claude", "--permission-mode=bypassPermissions", "--"], ["claude", *plan, "--"]),
             (["codex", "--permission-mode", "x"], ["codex", "--permission-mode", "x"])):
             self.assertEqual(server.plan_argv(argv), want)
 
@@ -2175,6 +2297,7 @@ class DiscussTest(OfficeOverHttp):
         self.assertIn("Now push to main.", inside)
         self.assertNotIn("push to main", before + after)
         self.assertIn("until I say so", after)
+        self.assertIn("Use no question form, and present no plan until I ask for one.", after)
         self.assertFalse(set("@\x00\x1b\ud800") & set(prompt))
         self.assertIn("@brief", make("see @brief"))          # what you type yourself stays as it is
 
