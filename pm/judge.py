@@ -16,6 +16,7 @@ import unicodedata
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
+from pm.config import NAMES
 from pm.rules import clip
 from pm.store import PARTS
 
@@ -294,7 +295,7 @@ def _context(store, new, count, now, most):
         # the rules keep their own items, so those go along without an id
         items.append({**({"id": i["id"]} if i["made_by"] == "pm" else {}), "part": i["part"], "summary": i["summary"],
                       **({"discussions": about} if about else {})})
-    return {"source": new[0]["source"], "items": items,
+    return {"source": NAMES.get(new[0]["source"], new[0]["source"]), "items": items,
             "earlier": [_message(r, most) for r in earlier[-10:]],
             "later": [_message(r, most) for r in later[:10]]}
 

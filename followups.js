@@ -3,11 +3,11 @@
 
 import { clock, date, day, dayClock } from "./ui/dom.js";
 
-export const SOURCES = { boards: "Boards", jira: "Jira", gitlab: "GitLab", github: "GitHub", slack: "Slack" };
+export const SOURCES = { boards: "Boards", jira: "Jira", gitlab: "GitLab", azure: "Azure DevOps", github: "GitHub", slack: "Slack" };
 export const GROUPS = [["in_progress", "In progress", true], ["sprint", "Current sprint", true],
                 ["assigned", "Other tickets", false], ["created", "Created by you, with someone else", false]];
 // what a source that refused the login leaves out
-const MISSING = { boards: "Board lines", jira: "Tickets", gitlab: "Merge requests", github: "Pull requests", slack: "Messages" };
+const MISSING = { boards: "Board lines", jira: "Tickets", gitlab: "Merge requests", azure: "Pull requests", github: "Pull requests", slack: "Messages" };
 export const ONLY_HERE = "Only takes it off this list: nothing changes in Jira.";
 const UNDO_FOR = 3600 * 1000;        // how long a line with Undo stays
 const OTHERS_AFTER = 60 * 1000;      // how old the list gets of a customer that is not on the page, because another one is chosen
@@ -230,6 +230,9 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
   function sourceAdvice(s) {
     const until = `New items from ${nameOf(s.name)} are missing until`;
     if (/customer\.json/.test(s.error)) return `${until} that is corrected. Then press Refresh.`;
+    // it has no token in the Keychain: the Azure command line signs it in
+    if (s.name === "azure" && /az login/.test(s.error)) return `${until} that is done. Then press Refresh.`;
+    if (s.name === "azure" && /\(403\)/.test(s.error)) return `${MISSING.azure} may be missing or out of date. Check that the account of az login may read the project, then Refresh.`;
     if (/\((401|403)\)|Keychain/.test(s.error)) return `${MISSING[s.name] || "Items"} may be missing or out of date. Renew the token in the Keychain, then Refresh.`;
     return `${until} it works again. The next check tries again.`;
   }

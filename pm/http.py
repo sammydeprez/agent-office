@@ -43,6 +43,10 @@ class NoAnswer(SourceError):
     """A timeout, a connection that failed or a server that is not there: it can work the next time."""
 
 
+class WebPage(SourceError):
+    """A web page where data was asked, or status 203: that is how a sign-in page arrives."""
+
+
 class NotThere(SourceError):
     """Slack does not know this user or thread."""
 
@@ -121,7 +125,10 @@ def _ask(url, headers, body, parse, timeout):
         request = urllib.request.Request(url, body, {"Accept": "application/json", **headers},
                                          method="GET" if body is None else "POST")
         with urllib.request.build_opener(*handlers).open(request, timeout=timeout) as answer:
-            return parse(answer.read().decode("utf-8")), answer.headers
+            status, text = answer.status, answer.read().decode("utf-8")
+            if status != 203 and not text.lstrip().startswith("<"):
+                return parse(text), answer.headers
+        failed = WebPage("sent an answer that cannot be read", status)
     except urllib.error.HTTPError as e:
         e.close()
         status = e.code

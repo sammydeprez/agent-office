@@ -18,11 +18,12 @@ from pathlib import Path
 
 from pm import config, judge, rules
 from pm.http import SourceError
-from pm.sources import boards, gitlab, jira, slack
+from pm.sources import azure, boards, gitlab, jira, slack
 from pm.store import Store
 
 LIMIT = 30 * 60         # seconds; a run that takes longer is killed, and everything it saved stays
-SOURCES = {"boards": boards.collect, "jira": jira.collect, "gitlab": gitlab.collect, "slack": slack.collect}
+SOURCES = {"boards": boards.collect, "jira": jira.collect, "gitlab": gitlab.collect, "azure": azure.collect,
+           "slack": slack.collect}
 # launchd starts the office with a short PATH, and these are where `claude` gets installed
 PROGRAMS = (str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin")
 
@@ -105,11 +106,11 @@ def _run(customer, store, now, sources, ask, result):
                 result["incomplete"].append(name)
         except Exception as e:              # its position stays, so what it returned comes back in the next run
             del collected[name]
-            _failed(store, now, name, "%s could not be saved (%s)" % (name, type(e).__name__), result)
+            _failed(store, now, name, "%s could not be saved (%s)" % (config.NAMES.get(name, name), type(e).__name__), result)
     # the boards are on this computer, so they say nothing about the others
     configured = [n for n in names if n != "boards"] or names
     result["no_source"] = all(n in result["failed"] for n in configured)
-    rules.own_replies(store, now, gitlab_read="gitlab" in collected)
+    rules.own_replies(store, now, read=collected)
     # without the tickets of today a board that is right could look wrong
     if "boards" in collected and "jira" in collected:
         _board_items(store, now, *collected["boards"][::2])
@@ -172,7 +173,7 @@ def _collect(customer, store, now, sources, names, result):
         except SourceError as e:
             wrong, learned = str(e), e.position
         except Exception as e:              # only its type: the text could quote a message
-            wrong = "%s failed (%s)" % (name, type(e).__name__)
+            wrong = "%s failed (%s)" % (config.NAMES.get(name, name), type(e).__name__)
         _failed(store, now, name, wrong, result, learned)
     return collected
 

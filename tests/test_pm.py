@@ -24,7 +24,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from pm import config, http, judge, rules, run, store  # noqa: E402
-from pm.sources import boards, gitlab, jira, slack  # noqa: E402
+from pm.sources import azure, boards, gitlab, jira, slack  # noqa: E402
 
 DAY = 86400
 
@@ -51,6 +51,16 @@ class CustomerTest(unittest.TestCase):
         s = store.Store(config.load(cid, self.base))
         self.addCleanup(s.close)
         return s
+
+
+def fake_command(test, name, script):
+    """A command of this name, first on the PATH."""
+    cmd = test.base / name
+    cmd.write_text("#!/bin/sh\n" + script + "\n")
+    cmd.chmod(0o700)
+    patch = mock.patch.dict(os.environ, {"PATH": str(test.base) + os.pathsep + "/usr/bin:/bin"})
+    patch.start()
+    test.addCleanup(patch.stop)
 
 
 class ConfigTest(CustomerTest):
@@ -107,13 +117,7 @@ class ConfigTest(CustomerTest):
 
 class SecretTest(CustomerTest):
     def security(self, script):
-        """A fake `security` command, first on the PATH."""
-        cmd = self.base / "security"
-        cmd.write_text("#!/bin/sh\n" + script + "\n")
-        cmd.chmod(0o700)
-        patch = mock.patch.dict(os.environ, {"PATH": str(self.base) + os.pathsep + "/usr/bin:/bin"})
-        patch.start()
-        self.addCleanup(patch.stop)
+        fake_command(self, "security", script)
 
     def test_secret_asks_for_this_customer_and_name(self):
         self.security('echo "$*"')
@@ -797,6 +801,10 @@ class RulesTest(CustomerTest):
         for data, part, group in (({"mine": False, "reviewer_me": True}, "waiting_on_you", ""),
                                   ({"open_notes_for_me": True}, "waiting_on_you", ""),
                                   ({}, "waiting_on_them", ""),
+                                  ({"vote_against": -5}, "waiting_on_you", ""),
+                                  ({"vote_against": -10}, "waiting_on_you", ""),
+                                  ({"approved": True}, "to_do", "in_progress"),
+                                  ({"approved": True, "open_notes_for_me": True}, "waiting_on_you", ""),
                                   ({"has_reviewer": False}, "to_do", "in_progress")):
             rules.merge_requests(self.s, [mr(**data)], 1000.0)
             item, = self.live()       # the item of the state before is closed
@@ -934,6 +942,42 @@ def note(nid, author=2, ts=NOW - DAY, system=False, resolvable=True, resolved=Fa
             "system": system, "resolvable": resolvable, "resolved": resolved}
 
 
+ME = "00000000-0000-4000-8000-000000000001"
+ANNA = "00000000-0000-4000-8000-0000000000aa"
+BEN = "00000000-0000-4000-8000-0000000000bb"
+STRANGER = "00000000-0000-4000-8000-0000000000ff"
+
+
+def azure_time(ts, digits=7):
+    fraction = ".%s" % "1234567"[:digits] if digits else ""
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ts)) + fraction + "Z"
+
+
+def voter(uid=ANNA, vote=0, **more):
+    return {"id": uid, "displayName": {ME: "Me", ANNA: "Anna Smith", BEN: "Ben"}.get(uid, "Web team"), "vote": vote, **more}
+
+
+def pull(number=7, status="active", author=ME, reviewers=None, repository="web.app", project="Web Shop", **more):
+    return {"pullRequestId": number, "status": status, "title": "Add the basket", "isDraft": False,
+            "createdBy": {"id": author, "displayName": "Me" if author == ME else "Anna Smith"},
+            "creationDate": azure_time(NOW - 5 * DAY), "reviewers": [voter()] if reviewers is None else reviewers,
+            "repository": {"id": "repo-1", "name": repository, "project": {"name": project}}, **more}
+
+
+def azure_comment(cid=1, author=ANNA, ts=NOW - DAY, body="please rename this", kind="text", **more):
+    return {"id": cid, "parentCommentId": 0, "author": {"id": author, "displayName": "Me" if author == ME else "Anna Smith"},
+            "content": body, "publishedDate": azure_time(ts), "commentType": kind, **more}
+
+
+def azure_thread(tid, *comments, status="active", **more):
+    return {"id": tid, "isDeleted": False, "comments": list(comments), **({"status": status} if status else {}), **more}
+
+
+def system_thread(tid, what, author, ts):
+    return azure_thread(tid, azure_comment(1, author, ts, "a system text", "system"), status=None,
+                        properties={"CodeReviewThreadType": {"$type": "System.String", "$value": what}})
+
+
 class SourceTest(CustomerTest):
     def setUp(self):
         super().setUp()
@@ -948,6 +992,31 @@ class SourceTest(CustomerTest):
 
     def gitlab_customer(self, fake):
         return {"id": "acme", "me": {"gitlab": 1}, "folders": [], "sources": {"gitlab": {"url": fake.url}}}
+
+    def az(self, script="printf '%%s\\n' %s" % TOKEN):
+        """A stand-in for the Azure command line. The real one is never started by a test."""
+        fake_command(self, "az", script)
+
+    def azure_customer(self, fake, project="Web Shop", **more):
+        self.az()
+        return {"id": "acme", "me": {"azure": ME}, "folders": [], "sources": {"azure": {
+            "url": fake.url, **({"project": project} if project else {}), **more}}}
+
+    def azure_fake(self, author=(), reviewer=(), threads=(), single=None):
+        def answer(path, query):
+            if path.endswith("/_apis/git/pullrequests"):
+                found = list(author if "searchCriteria.creatorId" in query else reviewer)
+                skip = int(query["$skip"])
+                return 200, {"value": found[skip:skip + int(query["$top"])]}, {}
+            if path.endswith("/threads"):
+                return 200, {"value": list(threads)}, {}
+            number = int(path.rsplit("/", 1)[1])
+            if number in (single or {}):
+                return 200, single[number], {}
+            return 404, {"message": "not found"}, {}
+        fake = Fake(self, answer)
+        fake.who["/_apis/connectionData"] = (200, {"authenticatedUser": {"id": ME.upper()}}, {})
+        return fake
 
     def jira_fake(self, mine=(), team=(), involved=(), comments=None, single=None):
         """Answers for the three searches, the comments of a ticket and one ticket on its own."""
@@ -996,10 +1065,14 @@ class SourceTest(CustomerTest):
     def test_error_text_has_no_token(self):
         fake = Fake(self, lambda path, query: (401, {"message": "bad token " + TOKEN}, {}))
         for source, customer, name in ((jira, self.jira_customer(fake), "Jira"),
-                                       (gitlab, self.gitlab_customer(fake), "GitLab")):
+                                       (gitlab, self.gitlab_customer(fake), "GitLab"),
+                                       (azure, self.azure_customer(fake), "Azure DevOps")):
             with self.assertRaises(http.SourceError) as caught:
                 source.collect(customer, "", NOW)
-            self.assertEqual(str(caught.exception), name + " refused the login (401)")
+            said = " is not signed in: run az login in a terminal" if source is azure else " refused the login (401)"
+            self.assertEqual(str(caught.exception), name + said)
+            self.assertNotIn(TOKEN, "".join(traceback.format_exception(type(caught.exception), caught.exception,
+                                                                       caught.exception.__traceback__)))
         for bad in (TOKEN + "\n", TOKEN + "\u20ac"):      # http.client would quote the value in its own error
             try:
                 http.get_json(fake.url, "/x", {}, {"PRIVATE-TOKEN": bad})
@@ -1011,14 +1084,16 @@ class SourceTest(CustomerTest):
     def test_a_login_that_is_not_mine_fails_the_source(self):
         for source, make, path, answers in (
                 (jira, self.jira_customer, "/rest/api/3/myself", ((200, {"accountId": "anna-1"}), (200, {}), (401, {}))),
-                (gitlab, self.gitlab_customer, "/api/v4/user", ((200, {"id": 2}), (200, {}), (401, {})))):
+                (gitlab, self.gitlab_customer, "/api/v4/user", ((200, {"id": 2}), (200, {}), (401, {}))),
+                (azure, self.azure_customer, "/_apis/connectionData",
+                 ((200, {"authenticatedUser": {"id": ANNA}}), (200, {}), (401, {})))):
             # what an anonymous visitor gets: no error, and nothing there
             fake = Fake(self, lambda path, query: (200, {"issues": [], "isLast": True} if "jql" in query else [],
                                                    {"X-Next-Page": ""}))
             for status, data in answers:
                 fake.who[path] = (status, data, {})
                 del fake.seen[:]
-                with self.assertRaisesRegex(http.SourceError, "login|token"):
+                with self.assertRaisesRegex(http.SourceError, "login|token|signed in|az login"):
                     source.collect(make(fake), "", NOW)
                 self.assertEqual(fake.paths(), [path])
 
@@ -1607,6 +1682,221 @@ class SourceTest(CustomerTest):
                          [("acme/web/shop!7", "opened"), ("acme/web/shop!8", "merged")])
         self.assertEqual([p.split("%2Fshop/")[1] for p in fake.paths() if "/projects/" in p],
                          ["merge_requests/8", "merge_requests/9", "merge_requests/7/discussions"])
+
+    def test_azure_gets_its_token_from_az(self):
+        fake, asked = self.azure_fake(), self.base / "asked"
+        for tenant, more in ((None, ""), ("acme.example", " --tenant acme.example")):
+            customer = self.azure_customer(fake, **({"tenant": tenant} if tenant else {}))
+            # what it is asked, and that nothing can be typed to it
+            self.az('echo "$*" >> %s; cat >> %s; echo %s' % (asked, asked, TOKEN))
+            azure.collect(customer, "", NOW)
+            self.assertEqual(asked.read_text(), "account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798"
+                                                " --query accessToken --output tsv%s\n" % more)
+            self.assertEqual(fake.seen[-1][2]["Authorization"], "Bearer " + TOKEN)
+            asked.unlink()
+
+    def test_azure_says_what_is_wrong_before_it_asks_anything(self):
+        fake = self.azure_fake()
+        customer = self.azure_customer(fake)
+
+        def said(customer=customer):
+            with self.assertRaises(http.SourceError) as caught:
+                azure.collect(customer, "", NOW)
+            shown = "".join(traceback.format_exception(type(caught.exception), caught.exception,
+                                                       caught.exception.__traceback__))
+            self.assertNotIn("hunter2", shown)
+            self.assertEqual(fake.seen, [])
+            return str(caught.exception)
+        for script in ("echo hunter2; echo hunter2 >&2; exit 1", "exit 0", "echo 'hunter2 and more'"):
+            self.az(script)
+            self.assertEqual(said(), "Azure DevOps is not signed in: run az login in a terminal", script)
+        for broken, text in ((FileNotFoundError("az"), "Azure DevOps needs the Azure command line, and az was not found: "
+                                                      "install it, then run az login"),
+                             (subprocess.TimeoutExpired("az", 60, output="hunter2"),
+                              "Azure DevOps got no token: the Azure command line (az) took too long")):
+            with mock.patch.object(azure.subprocess, "run", side_effect=broken):
+                self.assertEqual(said(), text)
+        settings = customer["sources"]["azure"]
+        for wrong, more in (("sources.azure.url", {"url": ""}), ("sources.azure.project", {"project": ".."}),
+                            ("sources.azure.project", {"project": 5}), ("sources.azure.tenant", {"tenant": "--debug"}),
+                            ("sources.azure.skip_users", {"skip_users": ANNA})):
+            self.assertIn(wrong, said({**customer, "sources": {"azure": {**settings, **more}}}))
+        self.assertIn("me.azure", said({**customer, "me": {}}))
+
+    def test_azure_a_sign_in_page_means_not_signed_in(self):
+        fake = self.azure_fake()
+        customer = self.azure_customer(fake)
+        page = b"<!DOCTYPE html><title>Sign In</title>"
+        for answer in ((203, page, {"Content-Type": "text/html"}), (200, page, {"Content-Type": "text/html"}),
+                       (203, {}, {}), (302, {}, {"Location": "https://login.example/"})):
+            fake.who["/_apis/connectionData"] = answer
+            with self.assertRaises(http.SourceError) as caught:
+                azure.collect(customer, "", NOW)
+            self.assertEqual(str(caught.exception), "Azure DevOps is not signed in: run az login in a terminal", answer)
+
+    def test_azure_follows_every_page(self):
+        mine = [pull(n) for n in range(1, 102)]
+        fake = self.azure_fake(author=mine, reviewer=[pull(1), pull(200, author=ANNA)])
+        records = azure.collect(self.azure_customer(fake), "", NOW)[0]
+        self.assertEqual(sorted(int(r["key"].split("!")[1]) for r in records), list(range(1, 102)) + [200])
+        first = records[0]
+        self.assertEqual((first["key"], first["thread"], first["link"], first["text"], first["author"]), (
+            "web.app!1", "web.app!1", fake.url + "/Web%20Shop/_git/web.app/pullrequest/1", "Add the basket", "Me"))
+        lists = [(path, q["$skip"]) for path, q, _ in fake.seen if path.endswith("/pullrequests")]
+        self.assertEqual(lists, [("/Web%20Shop/_apis/git/pullrequests", skip) for skip in ("0", "100", "0")])
+        self.assertEqual({(q.get("searchCriteria.status"), q.get("api-version")) for path, q, _ in fake.seen
+                          if path.endswith("/pullrequests")}, {("active", "7.1")})
+        self.assertIn("/Web%20Shop/_apis/git/repositories/repo-1/pullRequests/1/threads", fake.paths())
+        # without a project: all of them, and the project is part of the key
+        fake = self.azure_fake(author=[pull(repository="web app")])
+        record, = azure.collect(self.azure_customer(fake, project=None), "", NOW)[0]
+        self.assertEqual((record["key"], record["link"]), (
+            "Web Shop/web app!7", fake.url + "/Web%20Shop/_git/web%20app/pullrequest/7"))
+        self.assertIn("/_apis/git/pullrequests", fake.paths())
+        merged = azure.collect(self.azure_customer(self.azure_fake(single={7: pull(status="completed", repository="web app")}),
+                                                   project=None), "", NOW, (record["key"],))[0]
+        self.assertEqual([(r["key"], r["data"]["state"]) for r in merged], [("Web Shop/web app!7", "merged")])
+
+    def test_azure_threads_and_their_comments(self):
+        threads = [
+            azure_thread(1, azure_comment(1, ts=NOW - 3 * DAY, body="@<%s> and @<%s>, ask @<%s> or @<%s>"
+                                          % (ME.upper(), ANNA, BEN, STRANGER.replace("ff", "ee"))),
+                         azure_comment(2, ME, NOW - 2 * DAY, "done")),
+            azure_thread(2, azure_comment(1, ts=NOW - 60), status="fixed"),
+            azure_thread(3, azure_comment(1, ts=NOW - 50), isDeleted=True),
+            azure_thread(4, azure_comment(1, ts=NOW - 40, isDeleted=True), status="pending"),
+            system_thread(5, "RefUpdate", ANNA, NOW - 30),
+            azure_thread(6, azure_comment(1, ME, NOW - 20, "ping"), status=None),
+            azure_thread(7, azure_comment(1, STRANGER, NOW - 10, "build failed")),
+            azure_thread(8, azure_comment(1, ME, NOW - 5, "I did"), status="wontFix"),
+            azure_thread(9, azure_comment(1, ts=NOW - 4 * DAY, kind="codeChange"), status="byDesign")]
+        for digits, thread in ((0, threads[0]), (3, threads[1])):
+            thread["comments"][0]["publishedDate"] = azure_time(NOW - (3 * DAY if digits == 0 else 60), digits)
+        fake = self.azure_fake(author=[pull(reviewers=[voter(BEN)])], threads=threads)
+        records = azure.collect(self.azure_customer(fake, skip_users=[STRANGER.upper()]), "", NOW)[0]
+        record, messages = records[0], records[1:]
+        self.assertEqual(record["data"]["open_discussions"], ["1", "6"])
+        self.assertFalse(record["data"]["open_notes_for_me"])          # the last word in every open one is mine
+        self.assertEqual(record["ts"], int(NOW - 60) + 0.123)          # not moved by my own or by a system text
+        self.assertEqual([(r["key"], r["kind"], r["mine"], r["data"]["discussion"]) for r in messages], [
+            ("web.app!7/note/1.1", "message", False, "1"), ("web.app!7/note/1.2", "message", True, "1"),
+            ("web.app!7/note/6.1", "message", True, "6"), ("web.app!7/note/8.1", "reply", True, "8")])
+        self.assertEqual((messages[0]["text"], messages[0]["ts"], messages[0]["author"], messages[0]["link"]), (
+            "@you and @Anna Smith, ask @Ben or @someone", NOW - 3 * DAY, "Anna Smith", record["link"] + "?discussionId=1"))
+        self.assertAlmostEqual(messages[1]["ts"], NOW - 2 * DAY + 0.123456)
+        threads[0]["comments"].pop()
+        record = azure.collect(self.azure_customer(fake), "", NOW)[0][0]
+        self.assertTrue(record["data"]["open_notes_for_me"])
+
+    def run_azure(self, s, fake):
+        """One run with the real Azure DevOps source and the rules: the live items of the rules."""
+        records = azure.collect(self.azure_customer(fake), "", NOW, self.known(s))[0]
+        self.run_rules(s, records)
+        return [(i["part"], i["group"], i["summary"].split(": ", 1)[1].rsplit(".", 1)[0]) for i in self.live(s)
+                if i["state"] != "closed"]
+
+    def test_azure_votes_on_my_pull_request(self):
+        s, waiting = self.open(), [("waiting_on_them", "", "waiting for the review")]
+        approved = [("to_do", "in_progress", "approved, not completed yet")]
+        for reviewers, expected in (
+                ([voter(ANNA), voter(BEN, 10)], waiting),
+                ([voter(ANNA, 10), voter(BEN, 5)], approved),
+                ([voter(ANNA, -5), voter(BEN, 10)], [("waiting_on_you", "", "a reviewer waits for your changes")]),
+                ([voter(ANNA, -10), voter(BEN, -5)], [("waiting_on_you", "", "a reviewer rejected it")]),
+                ([voter(ANNA, 5), voter(BEN, 0, hasDeclined=True), voter(ME, 0)], approved),
+                ([voter(STRANGER, 0, isContainer=True), voter(ANNA, 10)], waiting),
+                ([voter(ME, 0)], [("to_do", "in_progress", "no reviewer yet")])):
+            fake = self.azure_fake(author=[pull(reviewers=reviewers)])
+            self.assertEqual(self.run_azure(s, fake), expected, reviewers)
+        # asked for changes: what I write does not take that away, only the vote
+        fake = self.azure_fake(author=[pull(reviewers=[voter(ANNA, -5)])],
+                               threads=[azure_thread(1, azure_comment(1, ME, NOW - 60), status=None)])
+        for _ in range(2):
+            self.assertEqual(self.run_azure(s, fake), [("waiting_on_you", "", "a reviewer waits for your changes")])
+
+    def test_azure_review_asked_of_me(self):
+        asked = [("waiting_on_you", "", "review asked")]
+        for reviewers, more in (([voter(ME, 0, hasDeclined=True)], {}), ([voter(ME)], {"isDraft": True}),
+                                ([voter(ME, 0, isContainer=True)], {}), ([voter(ME, 5)], {}), ([voter(BEN)], {})):
+            fake = self.azure_fake(reviewer=[pull(author=ANNA, reviewers=reviewers, **more)])
+            self.assertEqual(self.run_azure(self.open(), fake), [], (reviewers, more))
+        # my comment, my vote, and new changes that reset it: seen by a run in between, or not
+        comment = azure_thread(1, azure_comment(1, ME, NOW - 900), status=None)
+        voted, reset = system_thread(2, "VoteUpdate", ME, NOW - 800), system_thread(3, "ResetMultipleVotes", BEN, NOW - 700)
+        for seen in (True, False):
+            with self.subTest(seen=seen):
+                s = self.open("seen" if seen else "unseen")
+                mine, threads = voter(ME), []
+                fake = self.azure_fake(reviewer=[pull(author=ANNA, reviewers=[mine])], threads=threads)
+                self.assertEqual(self.run_azure(s, fake), asked)
+                threads.append(comment)
+                self.assertEqual(self.run_azure(s, fake), [])          # a comment answers, as in GitLab
+                threads.append(voted)
+                if seen:
+                    mine["vote"] = 10
+                    self.assertEqual(self.run_azure(s, fake), [])
+                    mine["vote"] = 0
+                threads.append(reset)
+                for _ in range(3):                                     # it comes back, and only once
+                    self.assertEqual(self.run_azure(s, fake), asked)
+                item, = [i for i in self.live(s) if i["state"] != "closed"]
+                s.act(item["id"], "done")
+                for _ in range(2):
+                    self.assertEqual(self.run_azure(s, fake), [])
+        # my vote answers it, without a comment
+        s, mine = self.open("vote"), voter(ME)
+        fake = self.azure_fake(reviewer=[pull(author=ANNA, reviewers=[mine])])
+        self.assertEqual(self.run_azure(s, fake), asked)
+        mine["vote"] = -5
+        self.assertEqual(self.run_azure(s, fake), [])
+        mine["vote"] = 0        # reset, and Azure DevOps says nothing about it in a thread
+        for _ in range(2):
+            self.assertEqual(self.run_azure(s, fake), asked)
+
+    def test_azure_finished_and_renamed_pull_requests(self):
+        for status, state in (("completed", "merged"), ("abandoned", "closed")):
+            s = self.open(status)
+            self.assertEqual(len(self.run_azure(s, self.azure_fake(author=[pull()]))), 1)
+            fake = self.azure_fake(single={7: pull(status=status)})
+            self.assertEqual(self.run_azure(s, fake), [])
+            self.assertEqual(s.record("azure", "web.app!7")["data"]["state"], state)
+            self.assertIn("/_apis/git/pullrequests/7", fake.paths())
+        s = self.open("renamed")
+        self.run_azure(s, self.azure_fake(author=[pull()]))
+        renamed = pull(repository="shop.web")
+        self.assertEqual(len(self.run_azure(s, self.azure_fake(author=[renamed]))), 1)
+        self.assertEqual({i["thread"] for i in self.live(s) if i["state"] != "closed"}, {"shop.web!7"})
+        # "project" taken out of the settings: the keys get the project in front
+        records = azure.collect(self.azure_customer(self.azure_fake(author=[renamed]), project=None), "", NOW, ("shop.web!7",))[0]
+        self.assertEqual([(r["key"], r["data"]["state"]) for r in records],
+                         [("shop.web!7", "closed"), ("Web Shop/shop.web!7", "opened")])
+        # a key that is not a pull request number here is left alone
+        fake = self.azure_fake()
+        self.assertEqual(azure.collect(self.azure_customer(fake), "", NOW, ("SHOP-1", "a/../b!1", "..!2"))[0], [])
+        self.assertEqual([p for p in fake.paths() if "pullrequests/" in p], [])
+
+    def test_resolved_counts_only_for_a_source_that_was_read(self):
+        def sources(cid, down=()):
+            def broken(*args):
+                raise http.SourceError("could not be reached")
+            found = {"gitlab": gitlab.collect, "azure": azure.collect}
+            result = run.run(cid, self.base, NOW, {n: broken if n in down else f for n, f in found.items()}, self.listing())
+            s = store.Store(config.load(cid, self.base))
+            self.addCleanup(s.close)
+            return result["failed"], sorted(i["summary"] for i in s.items(math.inf)
+                                            if i["state"] != "closed" and i["made_by"] == "pm")
+        notes, comments = [note(1, body="in GitLab?")], [azure_comment(1, body="in Azure?")]
+        lab = self.gitlab_fake(author=[merge()], discussions=[{"notes": notes}])
+        ops = self.azure_fake(author=[pull()], threads=[azure_thread(1, *comments)])
+        self.az()
+        self.customer(me={"gitlab": 1, "azure": ME},
+                      sources={"gitlab": {"url": lab.url}, "azure": {"url": ops.url, "project": "Web Shop"}})
+        self.assertEqual(sources("acme"), ([], ["in Azure?", "in GitLab?"]))
+        # resolved in both, but only one of the two is read: that one's question goes, then the other's
+        notes[0]["resolved"], comments[0] = True, azure_comment(1, body="in Azure?")
+        ops.answer = self.azure_fake(author=[pull()], threads=[azure_thread(1, *comments, status="fixed")]).answer
+        self.assertEqual(sources("acme", down=("gitlab",)), (["gitlab"], ["in GitLab?"]))
+        self.assertEqual(sources("acme"), ([], []))
 
     def board(self, folder, text):
         path = self.base / folder / ".agent-work" / "board.md"
@@ -3231,7 +3521,8 @@ class RunTest(CustomerTest):
         self.assertEqual(self.seen["gitlab"][1], ["shop!7"])
 
     # one thread in each source, and what all its messages have
-    THREADS = (("slack", "D1", {}), ("jira", "SHOP-142", {}), ("gitlab", "shop!7", {"data": {"discussion": "d0"}}))
+    THREADS = (("slack", "D1", {}), ("jira", "SHOP-142", {}), ("gitlab", "shop!7", {"data": {"discussion": "d0"}}),
+               ("azure", "web!7", {"data": {"discussion": "1"}}))
 
     def talk(self, source, thread, more, **settings):
         """A new customer with this source only. Returns a function that adds a message to what it collects."""

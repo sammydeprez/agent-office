@@ -225,6 +225,15 @@ test("what_was_not_checked_is_said_and_the_desk_agrees", async () => {
   page.server.lists.acme.notJudged = "budget_usd ran out";
   await page.update();
   assert.match(page.followups.problems("acme")[1].join(" "), /Raise the budget in Settings, then Refresh\.$/);
+  // Azure DevOps has no token in the Keychain to renew
+  Object.assign(page.server.lists.acme, { left: 0, notJudged: "", boardProblems: [], sources: [
+    source("azure", "Azure DevOps is not signed in: run az login in a terminal")] });
+  await page.update();
+  assert.deepEqual(page.followups.problems("acme").map(p => p.join(" ")), [
+    "Azure DevOps failed Azure DevOps is not signed in: run az login in a terminal. New items from Azure DevOps are missing until that is done. Then press Refresh."]);
+  page.server.lists.acme.sources = [source("azure", "Azure DevOps refused access (403)")];
+  await page.update();
+  assert.match(page.followups.problems("acme")[0].join(" "), /Pull requests may be missing.*the account of az login may read the project/);
 });
 
 test("a_channel_switch_that_fails_goes_back", async () => {

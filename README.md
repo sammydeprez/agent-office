@@ -237,7 +237,7 @@ The page is light or dark as your device is, unless you choose one on the Settin
 ## Customers and follow-ups
 
 Do you work for several customers? Give each one a project manager. It reads that customer's
-tickets, merge requests, Slack messages and boards every weekday morning and keeps its list,
+tickets, merge requests, pull requests, Slack messages and boards every weekday morning and keeps its list,
 shown in the Inbox: **Waiting on you**, **To do**, **Waiting on others** and **News**. Without
 customers the Inbox holds only your agents. `python3 server.py demo` shows two made-up ones.
 
@@ -260,8 +260,8 @@ or anywhere else. A changed draft stays in your browser until an hour after its 
 an hour under **Closed by you**, with **Undo**. What a rule closed (you answered, or the ticket
 is finished) stays under **Closed for you** for 7 days. One new reply of yours in a chat closes
 all open questions there, so have a look at that list. A reply that the project manager had
-already read when it listed the question closes nothing. A question in a GitLab discussion also
-leaves the list when that discussion is resolved, unless you brought it back with **Undo**. The
+already read when it listed the question closes nothing. A question in a GitLab discussion or an
+Azure DevOps thread also leaves the list when that is resolved, unless you brought it back with **Undo**. The
 end of the list says when each customer was checked, with **Refresh**. A line above the list
 says what went wrong: a source that failed, a check that stopped, messages that are not judged
 yet, and what to do about it. "All clear" shows only when everything was checked since the
@@ -312,6 +312,35 @@ printf 'add-generic-password -U -a "%s" -s agent-office-acme-jira -w "%s"\n' "$U
 
 For Jira Cloud, make an API token without scopes: one with scopes needs another address.
 
+**Azure DevOps** (pull requests only: no work items, pipelines or boards) has no token in the
+Keychain. Each check asks the Azure command line for a short-lived one
+(`az account get-access-token`), keeps it in memory and never stores it. Install
+[the Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli), run `az login` once, and
+add:
+
+```json
+"me": { "azure": "<your id>" },
+"sources": { "azure": { "url": "https://dev.azure.com/<organisation>", "project": "<project>" } }
+```
+
+- Your id is the one the check compares with. This prints it
+  ([`az rest`](https://learn.microsoft.com/cli/azure/reference-index#az-rest) needs no extension):
+
+  ```sh
+  az rest --resource 499b84ac-1321-427f-aa17-267ca6975798 --url https://dev.azure.com/<organisation>/_apis/connectionData --query authenticatedUser.id --output tsv
+  ```
+
+- `project`: leave it out to read all projects.
+- `tenant` (optional): passed to `az` as `--tenant`, for an organisation in another tenant than
+  your usual one.
+- `skip_users` (optional): ids of accounts, such as a build service, whose comments are left out.
+- It reads the active pull requests that you created and those that have you as a reviewer. Your
+  review is asked until you vote or decline, not on a draft, and again when your vote is reset. A
+  group that you are in as reviewer is not seen: only you yourself count.
+- On your own pull request, open comments and a vote "waiting for the author" or "rejected" wait on
+  you, a reviewer without a vote means you wait on them, and when all have approved it is on your
+  to-do list until it is completed.
+
 **Slack** is read through [Composio](https://composio.dev). Put your Slack member id in `me` as
 `slack`, and this in `sources`:
 
@@ -349,6 +378,8 @@ in the file. A new time does not start a second morning check on a day that had 
   that address instead. After an update of Claude Code, run `python3 tests/check_isolation.py`: it
   checks, without a call to Claude, that a message cannot pull in a file, and should print `isolated`.
 - Slack text also passes through Composio.
+- The token of `az` goes only to the `url` of `sources.azure`. It can do in Azure DevOps what you
+  can; this code only reads.
 - The push after the morning check holds counts only, also of sources that failed. When both
   tries of a morning failed, or a `customer.json` cannot be read, it says that the check did not
   work.

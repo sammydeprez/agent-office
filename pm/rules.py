@@ -57,7 +57,7 @@ def _discussions(store, item):
 
 def _resolved(store, item, discussions):
     """Those of these discussions that the stored merge request no longer has among its open ones. Nothing
-    for an item that the user brought back: GitLab does not say whether that was before or after."""
+    for an item that the user brought back: the tracker does not say whether that was before or after."""
     request = store.record(item["source"], item["thread"])
     still_open = request["data"].get("open_discussions") if request else None
     if still_open is None or item["reopened_at"]:
@@ -65,11 +65,11 @@ def _resolved(store, item, discussions):
     return set(discussions) - set(still_open)
 
 
-def _answered(store, item, gitlab_read):
+def _answered(store, item, read):
     if item["part"] not in ("waiting_on_you", "waiting_on_them") or item["ts"] is None:
         return False
     about = _discussions(store, item)
-    resolved = _resolved(store, item, about) if gitlab_read else set()
+    resolved = _resolved(store, item, about) if read is None or item["source"] in read else set()
     if item["part"] == "waiting_on_them":
         return bool(about) and resolved == set(about)
     records = store.records(thread=item["thread"], source=item["source"])
@@ -85,8 +85,9 @@ def _answered(store, item, gitlab_read):
         asked = [d for d, notes in about.items() if not all(n["mine"] for n in notes)] or about
         return all(d in resolved or any(r["data"].get("discussion") == d and r["ts"] > max(about[d][-1]["ts"], reopened)
                                         for r in replies) for d in asked)
-    # open discussions on my merge request: the tracker says when those are answered, see merge_requests
-    if any(r["kind"] == "mr" and r["data"]["mine"] and r["data"]["open_notes_for_me"]
+    # open discussions on my merge request, or a vote against it: the tracker says when those are answered,
+    # see merge_requests
+    if any(r["kind"] == "mr" and r["data"]["mine"] and (r["data"]["open_notes_for_me"] or r["data"].get("vote_against"))
            and r["data"]["state"] not in FINISHED for r in records):
         return False
     # a review is answered by a comment after the request, also when the author wrote something after that
@@ -96,11 +97,11 @@ def _answered(store, item, gitlab_read):
     return any(r["ts"] > max(max(filter(None, requests), default=item["ts"]), reopened) for r in replies)
 
 
-def own_replies(store, now, gitlab_read=True) -> list:
+def own_replies(store, now, read=None) -> list:
     """Take out of "waiting_on_you" what the user has answered since, and out of both waiting parts what was
-    resolved. Returns the ids. gitlab_read: whether this run saved what GitLab says; without that nothing
-    counts as resolved."""
-    return _close(store, [i for i in _live(store) if _answered(store, i, gitlab_read)])
+    resolved. Returns the ids. read: the sources whose answer this run saved, None for all; discussions of
+    another source do not count as resolved."""
+    return _close(store, [i for i in _live(store) if _answered(store, i, read)])
 
 
 def _merge_outcome(data):
@@ -111,6 +112,10 @@ def _merge_outcome(data):
         return ("waiting_on_you", "", "review asked") if data["reviewer_me"] else None
     if data["open_notes_for_me"]:
         return "waiting_on_you", "", "answer the open comments"
+    if data.get("vote_against"):        # Azure DevOps: -5 waiting for the author, -10 rejected
+        return "waiting_on_you", "", "a reviewer rejected it" if data["vote_against"] <= -10 else "a reviewer waits for your changes"
+    if data.get("approved"):
+        return "to_do", "in_progress", "approved, not completed yet"
     if data["has_reviewer"]:
         return "waiting_on_them", "", "waiting for the review"
     return "to_do", "in_progress", "no reviewer yet"
@@ -126,11 +131,22 @@ def merge_requests(store, records, now) -> None:
     one does not hold back a new one, so offering it every run would bring it back every run."""
     for r in records:
         with store.transaction():
-            _merge_request(store, r)
+            _merge_request(store, r, now)
 
 
-def _merge_request(store, r):
+def _vote_reset(old, new, now):
+    """Azure DevOps: a vote of mine that is gone again asks for my review anew. A thread does not always say
+    when, so it is kept here; the time stays, and the item comes back once."""
+    if new.get("my_vote") == 0 and new["reviewer_me"]:
+        at = now if old.get("my_vote") else old.get("review_asked_at")
+        if at and at > (new["review_asked_at"] or 0):
+            new["review_asked_at"] = at
+
+
+def _merge_request(store, r, now):
     old = store.record(r["source"], r["key"])
+    if old:
+        _vote_reset(old["data"], r["data"], now)
     store.put(r)
     before = _merge_outcome(old["data"]) if old else None
     after = _merge_outcome(r["data"])

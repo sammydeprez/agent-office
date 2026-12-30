@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Azure DevOps as a source of follow-ups, beside GitLab: your active pull requests, those that wait
+  for your review and their open comments. It signs in with `az login`, so there is no key to keep.
+  Setup is in the README.
 - Notifications from the app itself, on an iPhone from the Home Screen and in other browsers, beside ntfy
   or without it: `python3 server.py install-push` once, then Settings, Notifications, Turn on. They are
   encrypted, show the question, and a tap opens the app at that question without losing what you typed.

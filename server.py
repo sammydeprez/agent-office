@@ -1980,7 +1980,7 @@ class State:
         messages = [f"[{when(m['at'])}] {'me' if m['mine'] else ' '.join((m['author'] or 'unknown').split())[:100]}: {m['text']}" for m in said]
         facts = ["Summary: " + found["summary"], "Link: " + (https_only(found["link"]) or "none")]
         return {"item": {"customer": customer, "id": number}}, found["summary"], \
-            (f"an item of my follow-up list (source: {found['source'] or 'unknown'})", facts, messages, "messages")
+            (f"an item of my follow-up list (source: {pm_config.NAMES.get(found['source'], found['source']) or 'unknown'})", facts, messages, "messages")
 
     def ticket_to_discuss(self, ws_path, ticket):
         """The same for a ticket."""
@@ -2302,7 +2302,7 @@ class State:
             sources.append({**source, "key": key, "keyName": name})
         return {**{k: cfg[k] for k in ("name", "folders", "level", "run_at", "budget_usd")},
                 **{k: shown[k] for k in ("customer", "checkedAt", "lastError", "boardProblems")},
-                "sources": sources, "notSetUp": [n for n in pm_config.SECRETS if n not in cfg["sources"]]}
+                "sources": sources, "notSetUp": [n for n in pm_config.KNOWN if n not in cfg["sources"]]}
 
     def pm_set(self, customer, changes):
         """Changes one of level, run_at and budget_usd in customer.json: (ok, message). Raises ConfigError."""
@@ -3200,6 +3200,12 @@ DEMO_FOLLOWUPS = [
     ("waiting_on_you", "", "pm", "slack", "m4", "Dana", 24 * 20, "Dana asks who writes the returns page", ""),
 ]
 
+# (part, group, key, hours ago, summary) of Globex, from Azure DevOps
+DEMO_PULL_REQUESTS = [
+    ("waiting_on_them", "", "shop.web!12", 5, "shop.web!12: waiting for the review. Show prices with tax"),
+    ("to_do", "in_progress", "shop.web!9", 30, "shop.web!9: approved, not completed yet. New order overview"),
+]
+
 # Items about more than one short message: (summary, draft, thread, [(author, mine, hours ago, text)])
 DEMO_THREADS = [
     ("Chris asks whether the delivery day can also show in the order email",
@@ -3222,7 +3228,7 @@ def demo_customers(state):
     if morning > now:
         morning = before(morning, 30)
     for cid, name, level, sources in (("acme", "Acme", "draft", {"jira": {}, "gitlab": {}, "slack": {"off": ["C2"]}}),
-                                      ("globex", "Globex", "read", {"jira": {}})):
+                                      ("globex", "Globex", "read", {"jira": {}, "azure": {}})):
         folder = state.pm_base / cid
         folder.mkdir(parents=True)
         (folder / "customer.json").write_text(json.dumps(
@@ -3232,6 +3238,12 @@ def demo_customers(state):
                 store.source_ok(source, "", morning)
             if cid == "globex":
                 store.add_run(morning, left=0, judge_error="")
+                for part, group, key, ago, summary in DEMO_PULL_REQUESTS:
+                    record = {"source": "azure", "key": key, "thread": key, "kind": "message", "author": "Erin",
+                              "mine": False, "ts": now - ago * 3600, "text": summary, "data": {},
+                              "link": "https://azure.example/" + urllib.parse.quote(key)}
+                    store.put(record)
+                    store.add_item(part, summary, key, [record], by="rule", group=group)
                 continue
             store.source_ok("gitlab", "", before(before(morning, 30), 30))
             store.source_failed("gitlab", "cannot read agent-office-acme-gitlab from the Keychain", before(morning, 31))
