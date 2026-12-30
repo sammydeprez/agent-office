@@ -70,7 +70,7 @@ export function createApp(token, { loadRoom = url => import(url), build = "" } =
 
   /* The one way a click changes view. The page holds first, then the view changes, with an entry of its own so that
      Back returns; then what was asked for, if anything was: a question in the Inbox, the address of a session in Work,
-     or the { item } or { ticket } that a discussion is about. */
+     the id of a customer in Settings, or the { item } or { ticket } that a discussion is about. */
   function open(view, what) {
     hold();
     if (view !== current) history.pushState(null, "", "#" + view);
@@ -80,7 +80,8 @@ export function createApp(token, { loadRoom = url => import(url), build = "" } =
       if (!(what.item ? views.inbox.openItem(what.item) : views.work.openTicket(what.ticket))) say("That is not on the list any more.");
       return;
     }
-    if (view !== "work") openQuestion(what);
+    if (view === "settings") views.settings.focus(what);      // the id of a customer
+    else if (view !== "work") openQuestion(what);
     else if (!views.work.openSession(what)) say("That session has ended.");
   }
   function openQuestion(id) { if (!views.inbox.openQuestion(id)) say("That question is answered or closed already."); }

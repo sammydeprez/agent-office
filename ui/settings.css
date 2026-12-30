@@ -39,6 +39,8 @@
 .settings th { color: var(--mid); font-weight: 600; border-top: 0; }
 
 /* a customer: what it is set up to do, one fact per line */
+/* what is there for a screen reader only is placed inside the part that scrolls, else the page grows past the window */
+.settings .wrap, .settings .card { position: relative; }
 .settings .card { background: var(--up); border: 1px solid var(--line); border-radius: 12px; padding: 0 16px 4px; margin-top: 12px; }
 .settings .card .top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 12px; padding: 12px 0 8px; font-size: 14px; }
 .settings .card h3 { font-size: 16px; color: var(--ink); padding: 0; overflow-wrap: anywhere; }
@@ -53,8 +55,9 @@
 .settings .val .link { flex: none; min-width: 44px; text-align: right; }
 .settings .edit { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .settings .edit input, .settings .edit select { width: 150px; }
+.settings .edit p { width: 100%; font-size: 14px; }
 .settings .status .err, .settings .status .good { font-weight: 600; }
-.settings .channels { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding-top: 8px; font-size: 14px; }
+.settings .fact dd.channels { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding-top: 8px; font-size: 14px; }
 
 @media (max-width: 820px) {
   .settings .wrap { padding-inline: 16px; }

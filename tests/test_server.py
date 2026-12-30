@@ -1720,24 +1720,84 @@ class CustomerRunTest(unittest.TestCase):
         self.ran(self.at(0, "07:12"))
         self.assertEqual(self.due("07:13"), [False])
 
-    def test_a_new_time_does_not_call_a_checked_list_old(self):
-        for now, ran in ((self.at(1, "08:00"), self.at(1, "07:31")), (self.at(1, "07:00"), self.at(0, "07:31"))):
-            change = self.move(now, "09:00")
-            self.ran(ran)
+    def start_check(self, at):
+        """A morning check that has started at `at` and not ended. Returns what ends it."""
+        release = threading.Event()
+        self.addCleanup(release.set)
+        office = self.state
+        office.pm_process = lambda customer: release.wait(30) and self.result
+        office.pm_refresh("acme", at)
+
+        def end():
+            release.set()
+            deadline = time.monotonic() + 30
+            while office.pm_running and time.monotonic() < deadline:
+                time.sleep(0.01)
+        return end
+
+    def old(self, clock, day=0):
+        """Whether the page would say at that time that a check has not run."""
+        with mock.patch.object(server.time, "time", return_value=self.at(day, clock)):
+            got = self.state.pm_followups("acme")
+        return (got["checkedAt"] or 0) < got["plannedAt"]
+
+    def test_a_new_time_during_a_check_gives_no_second_one(self):
+        for run_at in ("07:00", "09:00"):
+            change = self.move(self.at(0, "07:35"), run_at)
+            end = self.start_check(self.at(0, "07:31"))
             change()
-            with mock.patch.object(server.time, "time", return_value=now):
-                got = self.state.pm_followups("acme")
-            self.assertGreaterEqual(got["checkedAt"], got["plannedAt"])
+            self.ran(self.at(0, "07:31"))
+            end()
+            self.assertEqual(self.due("07:50", "09:01"), [False, False], run_at)
+            self.assertFalse(self.old("10:00"), run_at)
+        # the office is restarted before the check ends, so nobody sees it end: it counts all the same
+        for run_at in ("07:00", "09:00"):
+            for restart_first in (False, True):
+                change = self.move(self.at(0, "07:35"), run_at)
+                end = self.start_check(self.at(0, "07:31"))
+                if restart_first:
+                    self.state = self.office()
+                    change()
+                else:
+                    change()
+                    self.state = self.office()
+                self.ran(self.at(0, "07:31"))
+                self.assertEqual(self.due("07:50", "09:01"), [False, False], (run_at, restart_first))
+                self.assertFalse(self.old("10:00"), (run_at, restart_first))
+                end()
+        # the second try of a morning: nobody is told that the morning did not work
+        change = self.move(self.at(0, "07:46"), "09:00")
+        worked, self.result = self.result, {"error": "the run failed (KeyError)"}
+        self.tick(self.at(0, "07:30"))
+        self.result = worked
+        end = self.start_check(self.at(0, "07:45"))
+        change()
+        self.state = self.office()
+        self.ran(self.at(0, "07:45"))
+        with mock.patch.object(self.state.notifier, "queue", side_effect=AssertionError("a push")):
+            self.tick(self.at(0, "09:01"))
+        end()
+
+    def test_a_new_time_does_not_call_a_checked_list_old(self):
+        # changed after the check of today, and before it: then yesterday's check is the last one
+        for now, checked, run_at in ((self.at(1, "08:00"), 1, "09:00"), (self.at(1, "07:00"), 0, "09:00"),
+                                     (self.at(1, "08:00"), 1, "06:00")):
+            change = self.move(now, run_at)
+            self.tick(self.at(checked, "07:31"))
+            self.ran(self.at(checked, "07:31"))
+            change()
+            self.assertFalse(self.old(time.strftime("%H:%M", time.localtime(now)), 1), (run_at, checked))
             with mock.patch.object(server.time, "time", return_value=self.at(2, "09:01")):
                 got = self.state.pm_followups("acme")
-            self.assertEqual(got["plannedAt"], self.at(2, "09:00"), "the next day counts from the new time")
+            self.assertEqual(got["plannedAt"], self.at(2, run_at), "the next day counts from the new time")
+            self.assertTrue(self.old("09:01", 2), "a check that did not run is still said")
 
     def test_old_or_damaged_schedule_file_blocks_nothing(self):
         later = self.at(42, "07:30")
         good = [["2024-01-01", 1.0]]
         for content in ("{", "[1]", "null", *(json.dumps({"acme": entry}) for entry in (
                 {"tries": [later, later], "done": later}, 5, {"tries": 5}, {"tries": [["2024-01-01", None]]},
-                {"tries": [["2024-01-01"]]}, {"tries": good * 2, "error": 5}, {"tries": good * 2, "error": {"at": 1}}, {"since": "x"}, {"kept": []}))):
+                {"tries": [["2024-01-01"]]}, {"tries": good * 2, "error": 5}, {"tries": good * 2, "error": {"at": 1}}, {"since": "x"}))):
             (self.tmp / "data").mkdir(exist_ok=True)
             (self.tmp / "data" / "pm-runs.json").write_text(content)
             self.state = self.office()
@@ -2796,7 +2856,7 @@ class FollowupsTest(OfficeOverHttp):
         for key, good, bad in (
                 ("level", ("read", "draft"), ("act", "", None, 1, True, ["read"], {"read": 1})),
                 ("run_at", ("00:00", "23:59"), ("24:00", "7:30", "07:60", "07:30\n", "\u0660\u0667:30", "", 730, None, True)),
-                ("budget_usd", (0.01, 10, 1.5), (0, -1, 10.01, 11, float("nan"), float("inf"), True, False, "1", None, [1]))):
+                ("budget_usd", (0.01, 10, 1.5), (0, -1, 0.001, 0.009, 10.01, 11, float("nan"), float("inf"), True, False, "1", None, [1]))):
             for value in good:
                 self.assertEqual(self.post("setting", **{key: value}), (200, {"ok": True, "error": ""}), (key, value))
                 self.assertEqual(json.loads(path.read_text()), {**before, key: value})

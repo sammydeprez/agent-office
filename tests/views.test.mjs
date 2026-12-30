@@ -804,7 +804,8 @@ const CARDS = {
     sources: [source("boards"), source("gitlab", { okAt: null, key: "unknown", keyName: "agent-office-globex-gitlab" })], notSetUp: ["jira", "slack"] },
 };
 const cardOf = id => ({ customer: id, checkedAt: NOW - 3600, lastError: null, boardProblems: [], ...structuredClone(CARDS[id]) });
-const cardList = id => ({ ...emptyList(id), checkedAt: NOW - 3600, sources: CARDS[id].sources,
+// the list says nothing about keys: only the settings do
+const cardList = id => ({ ...emptyList(id), checkedAt: NOW - 3600, sources: CARDS[id].sources.map(({ key, keyName, ...s }) => s),
   channels: id === "acme" ? [{ id: "C1", name: "webshop", on: true }, { id: "C2", name: "<b>alerts</b>", on: false }] : [] });
 const rooted = made(d => ({ ...d, root: "/w", brokenCustomers: [{ id: "acme-old", error: "customer.json of acme-old: name is missing" }] }));
 const cards = (more = {}) => open("settings", { state: rooted, list: cardList, settings: cardOf, ...more });
@@ -822,18 +823,25 @@ test("a_card_says_per_customer_what_is_set_up_and_whether_it_works", async () =>
   assert.deepEqual(folders.children.map(f => [f.getAttribute("title"), f.children[0].textContent]),
     [["/w/acme", "acme"], ["/srv/worktrees/acme", "worktrees/acme"]]);
   assert.equal(folders.children[0].querySelector(".sr").textContent, "/w/acme");
-  for (const [label, value] of [["Replies", "Drafts"], ["Daily check", "07:30"], ["Budget", "$0.50"]])
-    assert.equal(factOf(page, label).querySelector("dd").querySelector("span").textContent, value);
+  for (const [label, value] of [["Replies", "Drafts"], ["Daily check", "07:30 on weekdays"], ["Budget", "$0.50 per check"]]) {
+    const shown = factOf(page, label).querySelector("dd").querySelector("span");
+    assert.equal(shown.textContent, value);
+    assert.equal(page.buttons(factOf(page, label), "Change")[0].getAttribute("aria-describedby"), shown.getAttribute("id"));
+  }
+  assert.equal(factOf(page, "Replies", 1).querySelector("dd").querySelector("span").textContent, "No drafts, list only");
   assert.match(said(page, "Jira").join(), /^failed since .*\d\d:00: Jira refused the login \(401\)$/);
   assert.deepEqual(said(page, "Boards"), ["Not compared: Jira failed."]);
-  assert.deepEqual(said(page, "GitLab"), ["The key is missing in the Keychain: agent-office-acme-gitlab"]);
-  assert.deepEqual(said(page, "Slack"), ["working, 2 channels, 1 off"]);
+  assert.deepEqual(said(page, "GitLab"), ["The key is missing in the Keychain: agent-office-acme-gitlab",
+    "Add it as in the README under Setup."]);
+  assert.deepEqual(said(page, "Slack"), ["working, 1 of 2 channels read"]);
+  assert.equal(page.buttons(factOf(page, "Slack"), "Check again").length, 0);
   assert.equal(factOf(page, "Not set up"), undefined);
   assert.deepEqual(said(page, "GitLab", 1), ["never read yet", "The Keychain could not be checked for agent-office-globex-gitlab."]);
   assert.deepEqual(said(page, "Boards", 1), ["Not compared: that needs Jira."]);
   assert.equal(factOf(page, "Not set up", 1).querySelector("dd").textContent, "Jira, Slack");
   assert.equal(factOf(page, "Folders", 1).querySelector("dd").textContent, "None listed");
-  assert.equal(card(page, 2).textContent, "acme-oldThese settings cannot be used: customer.json of acme-old: name is missing");
+  assert.equal(card(page, 2).textContent,
+    "acme-oldThese settings cannot be used: customer.json of acme-old: name is missing. Correct it in customer.json.");
 
   // asked when Settings opens, not with every update
   assert.equal(settingsReads(page), 2);
@@ -851,6 +859,10 @@ test("a_change_of_a_setting_is_kept_until_it_is_saved_or_cancelled", async () =>
   let edit = await open("Budget");
   const input = edit.querySelector("input");
   assert.equal(input.value, "0.5");
+  const hint = edit.querySelector("p");
+  assert.equal(hint.textContent, "From $0.01 to $10.");
+  assert.equal(input.getAttribute("aria-describedby"), hint.getAttribute("id"));
+  assert.deepEqual(edit.querySelectorAll("button").map(b => b.getAttribute("aria-label")), ["Save Budget of Acme", "Cancel Budget of Acme"]);
   assert.ok(document.activeElement === input);
   input.value = "3";
   await page.next();                                // an update leaves it alone
@@ -866,11 +878,12 @@ test("a_change_of_a_setting_is_kept_until_it_is_saved_or_cancelled", async () =>
 
   // a failure stays in the card with what was typed
   edit = await open("Daily check");
+  assert.equal(edit.querySelector("p").textContent, "A day that had its check gets no second one.");
   edit.querySelector("input").value = "08:00";
   page.answer = { ok: false, error: "Disk full" };
   await press(page, edit, "Save");
   assert.deepEqual(page.posted, [["/api/followups/setting", { customer: "acme", run_at: "08:00" }]]);
-  assert.deepEqual(said(page, "Daily check"), ["Not saved: Disk full"]);
+  assert.deepEqual(said(page, "Daily check").slice(-1), ["Not saved: Disk full"]);
   assert.equal(edit.querySelector("input").value, "08:00");
   // and goes under the header when he has left
   let done;
@@ -887,6 +900,7 @@ test("a_change_of_a_setting_is_kept_until_it_is_saved_or_cancelled", async () =>
   later(page); await press(page, edit, "Save");
   assert.equal(factOf(page, "Daily check").querySelector(".edit"), null);
   assert.equal(settingsReads(page), reads + 1, "asked again after a change");
+  assert.equal(page.view("settings").querySelector(".sr[role=\"status\"]").textContent, "Saved: Daily check of Acme, 08:00 on weekdays");
   edit = await open("Replies");
   edit.querySelector("select").value = "read";
   key(edit.querySelector("select"), "Enter"); await page.settle();
@@ -919,18 +933,63 @@ test("the_channel_switches_and_their_search_are_behind_show", async () => {
 
 test("a_customer_without_a_source_is_not_called_all_clear", async () => {
   const quiet = made(d => ({ ...d, questions: { open: [], history: [] } }));
-  const list = id => ({ ...emptyList(id), sources: id === "globex" ? [source("boards")] : [source("boards"), source("jira")] });
-  const page = await open("inbox", { state: quiet, list, customer: "globex" });
+  const only = ids => id => ({ ...emptyList(id), sources: ids.includes(id) ? [source("boards")] : [source("boards"), source("jira")] });
+  const page = await open("inbox", { state: quiet, list: only(["globex"]), customer: "globex", settings: cardOf });
   const inbox = () => page.view("inbox"), none = () => inbox().querySelector(".none").textContent;
-  assert.equal(none(), "Only your agents: no source is connected for Globex.See Settings");
+  const checked = () => inbox().querySelector(".checked").textContent;
+  assert.equal(none(), "Only your agentsNo source is connected for Globex.See Settings");
+  assert.equal(inbox().querySelector(".none b").textContent, "Only your agents");
+  assert.equal(checked(), "");
   later(page);
   await press(page, inbox(), "See Settings");
   assert.equal(page.shown(), "settings");
+  assert.equal(document.activeElement.textContent, "Globex <img>", "the focus is on the customer's card");
   page.ctx.open("inbox");
   page.ctx.choose(""); await page.settle();
   assert.match(none(), /^All clear/);
-  assert.match(inbox().querySelector(".checked").textContent, /Acme/);
-  assert.doesNotMatch(inbox().querySelector(".checked").textContent, /Globex/);
+  assert.match(checked(), /Acme/);
+  assert.doesNotMatch(checked(), /Globex/);
   page.ctx.choose("acme"); await page.settle();
   assert.match(none(), /^All clear/);
+  const nobody = await open("inbox", { state: quiet, list: only(["acme", "globex"]) });
+  assert.equal(nobody.view("inbox").querySelector(".none b").textContent, "Only your agents");
+  assert.match(nobody.view("inbox").querySelector(".none").textContent, /No source is connected for your customers\./);
+});
+
+test("a_card_can_be_asked_again_and_outlives_a_file_that_is_broken_for_a_moment", async () => {
+  let missing = true, down = true;
+  const settings = id => {
+    if (down) return null;
+    const got = cardOf(id);
+    if (!missing) got.sources.forEach(s => { if (s.key === "missing") s.key = "there"; });
+    return got;
+  };
+  const list = id => ({ ...cardList(id), lastError: { at: NOW - 100, text: "It stopped" },
+    sources: [source("boards", { error: "cannot read the folder" }), ...cardList(id).sources.slice(1).filter(s => s.name !== "jira"),
+      source("jira", { okAt: null })] });
+  const page = await cards({ settings, list });
+  assert.match(card(page).textContent, /The settings could not be read/);
+  down = false; later(page);
+  await press(page, card(page), "Try again");
+  assert.ok(document.activeElement === card(page).querySelector("h3"), "the focus stays in the card");
+  assert.match(card(page).querySelector(".top").textContent, /last finished check /);
+  const stopped = card(page).querySelectorAll("p").find(p => p.textContent.startsWith("The last check stopped"));
+  assert.equal(stopped.className, "err");
+  assert.match(said(page, "Boards").join(), /cannot read the folder/, "an error of the boards shows without Jira's word too");
+  missing = false; later(page);
+  const reads = settingsReads(page);
+  await press(page, factOf(page, "GitLab"), "Check again");
+  assert.equal(settingsReads(page), reads + 1);
+  assert.ok(!said(page, "GitLab").join().includes("missing"));
+  assert.equal(page.buttons(factOf(page, "GitLab"), "Check again").length, 0);
+  assert.ok(document.activeElement === card(page).querySelector("h3"));
+  // the channel panel is a part of the list of facts
+  assert.equal(factOf(page, "Slack").querySelector(".channels").tagName, "DD");
+
+  later(page); await press(page, factOf(page, "Budget"), "Change");
+  factOf(page, "Budget").querySelector("input").value = "4";
+  const acme = rooted.customers[0];
+  await page.next(d => ({ ...d, customers: d.customers.slice(1), brokenCustomers: [{ id: "acme", error: "half a file" }] }));
+  await page.next(d => ({ ...d, customers: [acme, ...d.customers], brokenCustomers: [] }));
+  assert.equal(factOf(page, "Budget").querySelector("input").value, "4");
 });

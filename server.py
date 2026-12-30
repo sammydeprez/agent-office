@@ -1620,7 +1620,7 @@ def pm_usable(known):
     if not isinstance(known, dict) or not isinstance(known.get("tries", []), list):
         return False
     error = known.get("error", {"at": 0, "text": ""})
-    if not number(known.get("since", 0)) or not number(known.get("kept", 0)):
+    if not number(known.get("since", 0)):
         return False
     return all(isinstance(t, list) and len(t) == 2 and number(t[1]) for t in known.get("tries", [])) and \
         isinstance(error, dict) and number(error.get("at")) and isinstance(error.get("text"), str)
@@ -1790,8 +1790,8 @@ class State:
         self.pm_seen, self.pm_known = None, ([], [])        # see pm_customers
         self.has_secret = None                              # only the demo sets this: it asks no Keychain
         # customer -> {"tries": [[local date, start], ...] of scheduled runs, "done": local date of the last
-        # good run, "error": {"at", "text"} of the last run that broke, until one works; after a new run_at
-        # "since": only a later run can count as a morning run, "kept": the check that made the list fresh then}
+        # good run, "error": {"at", "text"} of the last run that broke, until one works, "since": when run_at
+        # changed before today had its check, so that an earlier run does not become it}
         saved = self.load_json("pm-runs.json", {})
         self.pm_runs = {c: known for c, known in saved.items() if pm_usable(known)} if isinstance(saved, dict) else {}
         # One stable token: the page gets it embedded, hook.sh reads it from this file.
@@ -2097,7 +2097,7 @@ class State:
         now = time.time()
         with self.pm_lock:
             known = self.pm_runs.get(customer, {})
-            running, error, kept = customer in self.pm_running, known.get("error"), known.get("kept")
+            running, error, done = customer in self.pm_running, known.get("error"), known.get("done")
         # also one this office did not start; before the list is read, so that a run that ends now is not missed
         running = running or pm_run.going_on(cfg)
         with contextlib.closing(Store(cfg)) as store:
@@ -2111,9 +2111,9 @@ class State:
             error = None
         listed = [i for i in items if i["state"] != "closed"]
         planned = pm_planned(cfg, now)
-        # the day that was checked before run_at changed is not missed because of the new time
-        if kept and time.localtime(kept)[:3] == time.localtime(planned)[:3]:
-            planned = min(planned, kept)
+        # a day that had its check is not missed, also when run_at was moved past that check since
+        if worked and done == time.strftime("%Y-%m-%d", time.localtime(planned)):
+            planned = min(planned, worked["at"])
         names = ["boards"] + [n for n in cfg["sources"] if n != "boards"]
         return {"customer": customer, "level": cfg["level"], "checkedAt": last.get("at"), "running": running,
                 "workedAt": worked.get("at"), "plannedAt": planned,
@@ -2153,8 +2153,8 @@ class State:
             return False, "Only one of level, run_at or budget_usd can be changed at a time."
         (key, value), = changes.items()
         wrong = pm_config.problem({**cfg, key: value})
-        if key == "budget_usd" and (wrong or value > 10):
-            return False, "The budget must be a number above 0 and at most 10."
+        if key == "budget_usd" and (wrong or not 0.01 <= value <= 10):
+            return False, "The budget must be a number from 0.01 to 10."
         if key == "run_at" and (wrong or not value.isascii()):
             return False, "The time must be one such as 07:30."
         if wrong:
@@ -2163,16 +2163,12 @@ class State:
         if moved:       # what today had is settled with the old time, before the new one counts
             now = time.time()
             counted = self.pm_worked(cfg, now)
-            with contextlib.closing(Store(cfg)) as store:
-                last = store.last_run(worked=True)
         with self.pm_lock:             # two changes at the same time are both kept
             cfg = pm_config.load(customer, self.pm_base)
             if moved:
                 known = self.pm_runs.setdefault(customer, {})
                 if not counted and known.get("done") != pm_day(cfg, now)[0]:
                     known["since"] = now
-                if last and last["at"] >= pm_planned(cfg, now):
-                    known["kept"] = last["at"]
                 self.save_json("pm-runs.json", self.pm_runs)
             ok, msg = write_config((cfg["dir"] / "customer.json").resolve(), lambda data: data.update({key: value}))
         if ok:
@@ -2236,9 +2232,13 @@ class State:
         except (OSError, ValueError, sqlite3.Error):       # the run says what is wrong
             return False
         today = pm_day(cfg, now)[0]
+        if not last or pm_day(cfg, last["at"])[0] != today:
+            return False
         with self.pm_lock:
-            since = self.pm_runs.get(cfg["id"], {}).get("since", 0)
-        if not last or last["at"] < since or pm_day(cfg, last["at"]) != (today, True):
+            known = self.pm_runs.get(cfg["id"], {})
+            tries = [at for day, at in known.get("tries", []) if day == today]
+        # one that started as a morning run counts, whatever run_at says by now; any other one only from run_at on
+        if not (tries and last["at"] >= min(tries)) and (last["at"] < known.get("since", 0) or not pm_day(cfg, last["at"])[1]):
             return False
         with self.pm_lock:
             self.pm_runs.setdefault(cfg["id"], {})["done"] = today

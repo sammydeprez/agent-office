@@ -77,7 +77,8 @@ class ConfigTest(CustomerTest):
 
     def test_wrong_values_are_refused(self):
         for bad in ({"name": ""}, {"folders": ["w/acme"]}, {"folders": "/w"}, {"me": []}, {"sources": []},
-                    {"run_at": "25:00"}, {"model": ""}, {"budget_usd": "1"}, {"budget_usd": 0}):
+                    {"run_at": "25:00"}, {"model": ""}, {"budget_usd": "1"}, {"budget_usd": 0},
+                    {"budget_usd": float("inf")}):
             self.customer(**bad)
             with self.assertRaises(config.ConfigError, msg=str(bad)):
                 config.load("acme", self.base)

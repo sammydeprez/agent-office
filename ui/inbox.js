@@ -331,10 +331,10 @@ export function createInbox(ctx) {
     return !!(l && l.data) && l.data.sources.every(s => s.name === "boards");
   }
   function empty(got) {
-    const chosen = ctx.customer();
-    if (!search.trim() && !got.count && chosen && unconnected(chosen))
-      return h("div", { class: "none" }, `Only your agents: no source is connected for ${lists.list(chosen).name}.`,
-        h("p", {}, h("button", { type: "button", class: "link", onclick: () => ctx.open("settings") }, "See Settings")));
+    const chosen = ctx.customer(), asked = chosen ? [chosen] : d.customers.map(c => c.id);
+    if (!search.trim() && !got.count && asked.length && asked.every(unconnected))
+      return h("div", { class: "none" }, h("b", {}, "Only your agents"), `No source is connected for ${chosen ? lists.list(chosen).name : "your customers"}.`,
+        h("p", {}, h("button", { type: "button", class: "link", onclick: () => ctx.open("settings", chosen) }, "See Settings")));
     const here = standing(d, lists, ctx.customer());
     let title = "All clear", more = "Nothing here needs you.";
     if (search.trim()) { if (got.groups.length) return null; title = "Nothing found"; more = "Try another word."; }
@@ -358,8 +358,8 @@ export function createInbox(ctx) {
   }
   // one line per customer: when it was last checked, and Refresh
   function drawChecked() {
-    // under all customers one without a source is not named as checked
-    const chosen = ctx.customer(), mine = d.customers.filter(c => (chosen ? c.id === chosen : !unconnected(c.id)));
+    // one without a source is not named as checked
+    const chosen = ctx.customer(), mine = d.customers.filter(c => (!chosen || c.id === chosen) && !unconnected(c.id));
     place(checked, mine.map(c => {
       let e = checks.get(c.id);
       if (!e) {

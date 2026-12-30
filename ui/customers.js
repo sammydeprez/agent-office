@@ -4,15 +4,16 @@
 import { h, once, place, day, clock, dayClock } from "./dom.js";
 import { SOURCES } from "../followups.js";
 
-const LEVELS = [["read", "List only"], ["draft", "Drafts"]];
+const LEVELS = [["read", "No drafts, list only"], ["draft", "Drafts"]];
 const money = n => "$" + (Number(n.toFixed(2)) === n ? n.toFixed(2) : n);
 // what can be changed: how it reads, the control to change it with, and what goes to the server
 const FIELDS = [
   { key: "level", label: "Replies", show: v => (LEVELS.find(l => l[0] === v) || [v, v])[1],
     control: () => h("select", {}, ...LEVELS.map(([value, text]) => h("option", { value }, text))), read: v => v },
-  { key: "run_at", label: "Daily check", show: v => v, control: () => h("input", { type: "time" }), read: v => v },
-  { key: "budget_usd", label: "Budget", show: money, control: () => h("input", { type: "number", min: "0.01", max: "10", step: "0.01" }),
-    read: v => (v.trim() ? Number(v) : "") },
+  { key: "run_at", label: "Daily check", show: v => `${v} on weekdays`, control: () => h("input", { type: "time" }), read: v => v,
+    hint: "A day that had its check gets no second one." },
+  { key: "budget_usd", label: "Budget", show: v => `${money(v)} per check`, control: () => h("input", { type: "number", min: "0.01", max: "10", step: "0.01" }),
+    read: v => (v.trim() ? Number(v) : ""), hint: "From $0.01 to $10." },
 ];
 const lower = text => text.charAt(0).toLowerCase() + text.slice(1);
 // below the work root a path goes without it, elsewhere its last two parts will do
@@ -25,15 +26,18 @@ export function createCustomers(ctx) {
   const visible = node => node.isConnected && !!node.offsetParent;
 
   const cards = new Map(), broken = new Map(), all = h("div", {});
-  const el = h("section", {}, h("h2", {}, "Customers"),
-    h("p", { class: "mid" }, "How the follow-ups of each customer are set up. The rest is changed in its customer.json."), all);
+  const saved = h("p", { class: "sr", role: "status" });      // says what was saved to a screen reader
+  const heading = h("h2", { tabindex: "-1" }, "Customers");
+  const el = h("section", {}, heading,
+    h("p", { class: "mid" }, "How the follow-ups of each customer are set up. The rest is changed in its customer.json."), all, saved);
 
   const fact = (label, ...value) => h("div", { class: "fact" }, h("dt", {}, label), h("dd", {}, ...value));
 
   /* ---------- a value that can be changed in place ---------- */
   function editable(card, f) {
-    const value = h("span", {}), why = h("p", { class: "err", role: "alert" });
-    const change = h("button", { type: "button", class: "link" }, "Change"), view = h("div", { class: "val" }, value, change);
+    const id = `card-${card.id}-${f.key}`;
+    const value = h("span", { id }), why = h("p", { class: "err", role: "alert" });
+    const change = h("button", { type: "button", class: "link", "aria-describedby": id }, "Change"), view = h("div", { class: "val" }, value, change);
     const row = fact(f.label, view, why), one = { el: row, value, change, edit: null };
     function close(focus) {
       one.edit.box.remove();
@@ -45,13 +49,14 @@ export function createCustomers(ctx) {
       if (!edit || edit.busy) return;
       const busy = on => { edit.busy = on; edit.ok.disabled = edit.no.disabled = edit.control.disabled = on; };
       const sent = f.read(edit.control.value);
-      busy(true); why.textContent = "";
+      busy(true); why.textContent = saved.textContent = "";
       const r = await ctx.post("/api/followups/setting", { customer: card.id, [f.key]: sent });
       busy(false);
       // a button that goes off drops the focus: it comes back only when it is not somewhere else by now
       const here = visible(edit.box) && (document.activeElement === document.body || edit.box.contains(document.activeElement));
       if (r.ok) {
         card.got[f.key] = sent;
+        saved.textContent = `Saved: ${f.label} of ${card.got.name}, ${f.show(sent)}`;
         close(here);
         draw(card);
         return load(card);
@@ -65,9 +70,12 @@ export function createCustomers(ctx) {
       const control = f.control();
       control.value = String(card.got[f.key]);
       control.setAttribute("aria-label", `${f.label} of ${card.got.name}`);
-      const ok = h("button", { type: "button", class: "b main", onclick: save }, "Save");
-      const no = h("button", { type: "button", class: "b soft", onclick: () => close(true) }, "Cancel");
-      const box = h("div", { class: "edit" }, control, ok, no);
+      const of = `${f.label} of ${card.got.name}`;
+      const ok = h("button", { type: "button", class: "b main", "aria-label": `Save ${of}`, onclick: save }, "Save");
+      const no = h("button", { type: "button", class: "b soft", "aria-label": `Cancel ${of}`, onclick: () => close(true) }, "Cancel");
+      const hint = f.hint && h("p", { class: "mid", id: id + "-hint" }, f.hint);
+      if (hint) control.setAttribute("aria-describedby", id + "-hint");
+      const box = h("div", { class: "edit" }, control, ok, no, hint);
       box.onkeydown = e => {
         if (e.key === "Escape") { e.preventDefault(); if (!one.edit.busy) close(true); }
         else if (e.key === "Enter" && e.target === control) { e.preventDefault(); save(); }
@@ -100,7 +108,7 @@ export function createCustomers(ctx) {
     const toggle = h("button", { type: "button", class: "link", "aria-expanded": "false" }, "Show");
     const search = h("input", { type: "search", placeholder: "Search channels", "aria-label": "Search channels", oninput: () => draw(card) });
     const note = h("p", { class: "mid" }), list = h("div", {});
-    const panel = h("div", { class: "channels", hidden: "" },
+    const panel = h("dd", { class: "channels", hidden: "" },
       h("p", { class: "mid" }, "A channel that is switched off is not read from the next check on. What is already on the list stays."),
       search, note, list);
     toggle.onclick = () => {
@@ -134,33 +142,37 @@ export function createCustomers(ctx) {
   // [[how it reads, its colour]] of one source, from what the last check said and what the Keychain has
   function standing(s, live, sources) {
     const jira = sources.find(x => x.name === "jira");
-    if (s.name === "boards") {
+    if (s.name === "boards" && !s.error) {      // what is wrong with the boards themselves is said either way
       if (!jira) return [["Not compared: that needs Jira.", "mid"]];
       if (jira.error && !jira.incomplete) return [["Not compared: Jira failed.", "mid"]];
+      if (jira.okAt == null) return [["Not compared: Jira was not read yet.", "mid"]];
     }
     let run = s.error ? [s.incomplete ? `not read completely: ${s.error}` : failed(s), "err"] : s.okAt == null ? ["never read yet", "mid"] : ["working", "good"];
     const unread = s.name === "boards" ? live.boardProblems.length : 0;
     if (unread && !s.error) run = [`${unread} ${unread === 1 ? "board was" : "boards were"} not read. The Inbox says why.`, "err"];
     if (s.name === "slack" && !s.error && s.okAt != null && live.channels) {
       const off = live.channels.filter(c => !c.on).length;
-      run = [`working, ${live.channels.length} ${live.channels.length === 1 ? "channel" : "channels"}${off ? `, ${off} off` : ""}`, "good"];
+      const n = live.channels.length;
+      run = [`working, ${off ? `${n - off} of ${n}` : n} ${n === 1 ? "channel" : "channels"}${off ? " read" : ""}`, "good"];
     }
-    if (s.key === "missing") return [[`The key is missing in the Keychain: ${s.keyName}`, "err"],
+    if (s.key === "missing") return [[`The key is missing in the Keychain: ${s.keyName}`, "err"], ["Add it as in the README under Setup.", "mid"],
       ...(run[1] === "good" || s.error ? [[`Last check: ${run[0]}`, "mid"]] : [])];
     if (s.key === "unknown") return [run, [`The Keychain could not be checked for ${s.keyName}.`, "mid"]];
     return [run];
   }
   function sourceRow(card, name) {
     const status = h("div", { class: "status" }), slack = name === "slack" ? channels(card) : null;
-    const row = fact(SOURCES[name] || name, h("div", { class: "val" }, status, slack && slack.toggle));
+    const check = h("button", { type: "button", class: "link", hidden: "", "aria-label": `Check the Keychain again for ${SOURCES[name] || name}`,
+      onclick: () => load(card, check) }, "Check again");
+    const row = fact(SOURCES[name] || name, h("div", { class: "val" }, status, slack && slack.toggle), check);
     if (slack) row.append(slack.panel);
-    return { el: row, status, slack };
+    return { el: row, status, slack, check };
   }
 
   /* ---------- a card ---------- */
   function make(id) {
-    const heading = h("h3", { id: "card-" + id }), checked = h("span", { class: "mid" }), note = h("p", { class: "mid" });
-    const again = h("button", { type: "button", class: "link", onclick: () => load(card) }, "Try again");
+    const heading = h("h3", { id: "card-" + id, tabindex: "-1" }), checked = h("span", { class: "mid" }), note = h("p", { class: "mid" });
+    const again = h("button", { type: "button", class: "link", onclick: () => load(card, again) }, "Try again");
     const facts = h("dl", {}), folders = h("dd", {}), notSetUp = h("dd", {});
     const card = { id, got: null, failed: "", asked: false, reads: 0, heading, checked, note, again, facts, folders, rows: new Map(),
       el: h("section", { class: "card", "aria-labelledby": "card-" + id }, h("div", { class: "top" }, heading, checked), note, again, facts) };
@@ -171,7 +183,8 @@ export function createCustomers(ctx) {
     return card;
   }
   // asked when Settings opens and after a change, not on every update of the page
-  async function load(card) {
+  // from: the button that asked; when it goes with the answer, the focus stays in the card
+  async function load(card, from) {
     const n = ++card.reads;
     card.asked = true;
     let got = null, why = "";
@@ -183,6 +196,7 @@ export function createCustomers(ctx) {
     if (got) card.got = got;
     card.failed = why;
     draw(card);
+    if (from && !visible(from) && (document.activeElement === from || document.activeElement === document.body)) card.heading.focus();
   }
   function draw(card) {
     const got = card.got, l = lists.list(card.id), data = l && l.data;
@@ -195,10 +209,12 @@ export function createCustomers(ctx) {
     // what the lists read every few seconds is newer than what was asked when Settings opened
     const live = data || got;
     const at = live.checkedAt;
-    card.checked.textContent = at == null ? "not checked yet" : `last check ${day(at) === "today" ? clock(at) : dayClock(at)}`;
+    const last = live.lastError ? "last finished check" : "last check";
+    card.checked.textContent = at == null ? "not checked yet" : `${last} ${day(at) === "today" ? clock(at) : dayClock(at)}`;
     const stopped = live.lastError ? `The last check stopped ${dayClock(live.lastError.at)}: ${lower(live.lastError.text)}` : "";
     if (stopped && !card.failed) card.note.textContent = stopped;
     card.note.hidden = !card.note.textContent;
+    card.note.className = stopped && !card.failed ? "err" : "mid";
 
     once(card.folders, [got.folders, d.root], () => (got.folders.length ? got.folders.flatMap((path, i) => [i ? ", " : null,
       h("span", { title: path }, h("span", { "aria-hidden": "true" }, short(path, d.root)), h("span", { class: "sr" }, path))]).filter(Boolean) : ["None listed"]));
@@ -212,6 +228,7 @@ export function createCustomers(ctx) {
       if (!card.rows.has(s.name)) card.rows.set(s.name, sourceRow(card, s.name));
       const row = card.rows.get(s.name), said = standing(s, { boardProblems: live.boardProblems, channels: data && data.channels }, sources);
       once(row.status, said, () => said.map(([text, look]) => h("p", { class: look }, text)));
+      row.check.hidden = s.key !== "missing";
       if (row.slack) drawChannels(card, row.slack);
       return row.el;
     });
@@ -225,7 +242,7 @@ export function createCustomers(ctx) {
         h("div", { class: "top" }, h("h3", { id: "card-" + b.id }, b.id)), why) });
     }
     const card = broken.get(b.id);
-    card.why.textContent = `These settings cannot be used: ${b.error}`;
+    card.why.textContent = `These settings cannot be used: ${b.error.replace(/\.$/, "")}. Correct it in customer.json.`;
     return card.el;
   }
 
@@ -234,7 +251,11 @@ export function createCustomers(ctx) {
     update(next) {
       d = next;
       const chosen = ctx.customer(), shown = [];
-      for (const id of cards.keys()) if (!d.customers.some(c => c.id === id)) cards.delete(id);
+      // a file that is broken for a moment, while it is edited, keeps its card and what was half changed in it
+      for (const [id, card] of cards) {
+        if (d.customers.some(c => c.id === id)) continue;
+        if ((d.brokenCustomers || []).some(b => b.id === id)) card.asked = false; else cards.delete(id);
+      }
       for (const c of d.customers.filter(c => !chosen || c.id === chosen)) {
         if (!cards.has(c.id)) cards.set(c.id, make(c.id));
         const card = cards.get(c.id);
@@ -245,6 +266,11 @@ export function createCustomers(ctx) {
       if (!chosen) shown.push(...(d.brokenCustomers || []).map(brokenCard));
       place(all, shown);
       el.hidden = !shown.length;
+    },
+    // for "See Settings" elsewhere: to that customer's card
+    focus(id) {
+      const card = cards.get(id);
+      (card && card.el.isConnected ? card.heading : heading).focus();
     },
     // the next time Settings opens, everything is asked again
     hide() { for (const card of cards.values()) card.asked = false; },

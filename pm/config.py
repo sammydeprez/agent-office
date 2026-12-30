@@ -41,7 +41,7 @@ def problem(cfg):
         return "run_at must be a time such as 07:30"
     if not isinstance(cfg["model"], str) or not cfg["model"]:
         return "model is missing"
-    if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not budget > 0:
+    if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not 0 < budget < float("inf"):
         return "budget_usd must be a number above 0"
     return ""
 

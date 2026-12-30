@@ -222,6 +222,9 @@ test("what_was_not_checked_is_said_and_the_desk_agrees", async () => {
   ]);
   assert.deepEqual(page.followups.unchecked("acme"), ["Jira was not checked", "not every message was judged", "not every board was read"]);
   assert.deepEqual(page.followups.desk("acme"), { id: "pm:acme", name: "Acme PM", state: "present", says: "1+ wait on you" });
+  page.server.lists.acme.notJudged = "budget_usd ran out";
+  await page.update();
+  assert.match(page.followups.problems("acme")[1].join(" "), /Raise the budget in Settings, then Refresh\.$/);
 });
 
 test("a_channel_switch_that_fails_goes_back", async () => {

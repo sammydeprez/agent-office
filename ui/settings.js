@@ -160,6 +160,7 @@ export function createSettings(ctx) {
       topic.textContent = notify.topic || "";
     },
     show() {},
+    focus: customers.focus,
     hide: customers.hide,
     typed: () => !unsaved.hidden || customers.typed(),        // a change of the team, or of a customer
   };
