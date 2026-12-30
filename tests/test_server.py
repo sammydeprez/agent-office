@@ -436,6 +436,29 @@ class QuestionsTest(unittest.TestCase):
         self.sync(self.term("blocked"), 130.0)
         self.assertEqual((self.shown()["id"] == first["id"], self.news), (False, ["blocked"]))
 
+    def test_a_countdown_on_a_prompt_is_no_other_question(self):
+        # Claude Code blocks a prompt of an unattended session by itself, and counts down on the screen
+        def counting(command, left, wrapped=False):
+            line = f"  \u26a0 Claude Code will automatically block this request in{chr(10) + '    ' if wrapped else ' '}{left}, to avoid holding up an unattended session\n\n"
+            return prompt(command).replace(" Do you want", line + " Do you want", 1)
+        self.assertIn("in 1:56,", counting("rm x", "1:56"))
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped):
+                first = self.stop_on(counting("rm x", "1:56", wrapped))
+                self.news.clear()
+                for n, left in enumerate(("1:34", "0:50", "0:05"), 1):
+                    self.screens["t1"] = counting("rm x", left, wrapped)
+                    self.sync(self.term("blocked"), 100.0 + n * 25)
+                now = self.shown()
+                self.assertEqual((now["id"], now["mark"], self.news), (first["id"], first["mark"], []))
+                self.assertIn("0:05", now["screen"])                       # what is shown is as new as the last look
+                self.screens["t1"] = counting("rm x", "0:04", wrapped)     # the button works though the time went on
+                self.assertEqual(self.press(first), (True, ""))
+                first = self.stop_on(counting("rm x", "1:56", wrapped))
+                self.screens["t1"] = counting("rm y", "1:55", wrapped)     # another command is another prompt
+                self.assertEqual(self.press(first), (False, ELSE))
+        self.assertNotEqual(server.prompt_mark(prompt("sleep 1:56")), server.prompt_mark(prompt("sleep 1:55")))
+
     def test_a_reply_reaches_only_the_turn_it_was_written_for(self):
         for name, now, why in (
                 ("unchanged", {}, ""), ("looked at in Herdr meanwhile", {"status": "idle"}, ""),
