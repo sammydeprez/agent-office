@@ -45,15 +45,17 @@ def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tup
         his, waited = was.get("his", ()), was.get("waits", ())
         follow = [t for t in dict.fromkeys((*his, *waited, *known)) if THREAD.fullmatch(t) and t not in items]
         there = center.by_id(follow)
+        items.update(there)
         # what waited on me and does not any more is asked once more: the service can fail to work that out,
         # and then answers as if nothing waits
-        there.update(center.by_id([t for t in waited if t in items and not center.off.get(t)]))
-        items.update(there)
+        items.update(center.by_id([t for t in waited if t in items and not center.off.get(t)]))
         records = [center.archived(t, now) for t in follow if t not in there]
         for thread, item in items.items():
             # one that was not mine in the last run: nobody has read what was said in it before
             records += center.records(thread, item, since if thread in his else min(since, now - FIRST))
         unsure = [t for t in center.doubt if t not in center.off]
+        if center.doubt:    # the service failed in this run, so that nothing waits is not believed of any of these
+            unsure += [t for t in waited if t in items and items[t]["status"] in OPEN and not center.off.get(t) and t not in unsure]
         if unsure:          # what waits on me can be among what was passed: the board is read again from there
             board = {key: was[key] for key in ("updated", "rest") if key in was}
         wrong = [text for text, so in ((UNSURE, unsure), (INCOMPLETE, "rest" in board)) if so]

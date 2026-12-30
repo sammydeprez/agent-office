@@ -5,6 +5,7 @@ and the Keychain command is a fake.
 """
 import base64
 import contextlib
+import fcntl
 import hashlib
 import itertools
 import json
@@ -2697,7 +2698,32 @@ class CenterTest(CustomerTest):
         self.center.blind = lambda asked: "" if asked["ids"] else "null"
         self.check(DAY)
         self.assertEqual((self.listed("waiting_on_you"), self.error), (waits[2:], ""))
-        self.center.items[0]["handOff"] = None
+        # one that is only followed as well: I created it, Ben has it, and it did not change
+        question = {**self.center.items[0], "assignedToPersonGuid": BEN, "createdBy": ME, "updatedAt": NOW - 5 * DAY}
+        self.center.items = [question, work(5, updated=self.now), work(6, assigned=BEN, updated=NOW - 4 * DAY)]
+        self.check(DAY)
+        followed = []
+        self.center.blind = lambda asked: "null" if asked["ids"] and not followed.append(1) and len(followed) == 1 else ""
+        with mock.patch.object(devcenter, "PAGE", 1):           # the board is read as far as #6
+            self.check(DAY)
+        self.assertEqual((self.listed("waiting_on_you"), self.error, len(followed)), (waits[2:], "", 2))
+        # any answer that shows the failure is enough, also when the one about this item does not
+        self.center.items = [question, work(5, kind="task", handOff=off("manual"))]
+        self.center.blind = lambda asked: ""
+        self.check(DAY)
+        for finished in (False, True):
+            if finished:
+                self.act(waits[2])
+            self.center.blind = lambda asked: "null"
+            self.check(DAY)
+            self.assertEqual((self.listed("waiting_on_you"), self.error), ([] if finished else waits[2:], devcenter.UNSURE))
+            self.center.blind = lambda asked: ""
+            self.check(DAY)
+            self.assertEqual((self.listed("waiting_on_you"), self.error), ([] if finished else waits[2:], ""))
+        self.center.rounds = {4: [ask_round(2)]}
+        self.check(DAY)
+        self.assertEqual(self.listed("waiting_on_you"), waits[2:])
+        question["handOff"] = None
         self.check(DAY)
         self.assertEqual((self.listed("waiting_on_you"), self.error), ([], ""))
 
@@ -2825,6 +2851,25 @@ class CenterTest(CustomerTest):
         self.assertEqual([p.wait(60) for p in both], [0, 0])
         data = json.loads(path.read_text())
         self.assertEqual((data["one"], data["two"], data["me"]), (list(range(60)), list(range(60)), {"devcenter": ME}))
+        # one that keeps the lock holds nobody up for long
+        change = lambda data: data.update(more=data.get("more", 0) + 1)
+        held = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with mock.patch.object(server, "LOCK_WAIT", 0.2):
+                ok, wrong = server.write_config(path, change)
+        finally:
+            os.close(held)
+        self.assertEqual((ok, "could not be saved" in wrong, json.loads(path.read_text())), (False, True, data))
+        # a folder that cannot be locked is no reason not to save; one that cannot be written is said
+        with mock.patch.object(server.fcntl, "flock", side_effect=OSError(45, "not supported")):
+            self.assertEqual(server.write_config(path, change), (True, ""))
+        self.addCleanup(path.parent.chmod, 0o700)
+        path.parent.chmod(0o300)
+        self.assertEqual(server.write_config(path, change), (True, ""))
+        path.parent.chmod(0o500)
+        ok, wrong = server.write_config(path, change)
+        self.assertEqual((ok, "could not be saved" in wrong, json.loads(path.read_text())["more"]), (False, True, 2))
 
     def test_no_secret_in_what_is_stored_or_shown(self):
         self.center.items, self.center.comments = [work()], {1: [remark("c1")]}

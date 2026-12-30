@@ -118,12 +118,26 @@ def roster_listing():
     return [{"file": r[0], "name": r[1], "role": r[2], "room": r[3], "robot": r[4], "tool": r[5], "match": r[6]} for r in ROSTER]
 
 
+LOCK_WAIT = 3       # seconds that write_config waits for another program that is saving the same file
+
+
 def write_config(path, change):
     """Applies `change` to the content of config.json and saves it, keeping every other key. The lock on its
     folder is for the sign-in, which is another process: what both change at the same time is kept."""
-    folder = os.open(str(path.parent), os.O_RDONLY)
+    folder, until = None, time.monotonic() + LOCK_WAIT
     try:
-        fcntl.flock(folder, fcntl.LOCK_EX)
+        try:
+            folder = os.open(str(path.parent), os.O_RDONLY)
+            while True:
+                try:
+                    fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > until:
+                        return False, f"{path.name} could not be saved: another program is changing it. Try again."
+                    time.sleep(0.02)
+        except OSError:
+            pass                    # a folder that cannot be locked can often still be written
         try:
             data = json.loads(path.read_text()) if path.is_file() else {}
         except ValueError:
@@ -134,8 +148,11 @@ def write_config(path, change):
         tmp.chmod(0o600)
         tmp.replace(path)
         return True, ""
+    except OSError as e:
+        return False, f"{path.name} could not be saved: {e.strerror}."
     finally:
-        os.close(folder)
+        if folder is not None:
+            os.close(folder)
 
 
 def save_templates(entries, path=None):
