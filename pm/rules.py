@@ -134,19 +134,26 @@ def merge_requests(store, records, now) -> None:
             _merge_request(store, r, now)
 
 
-def _vote_reset(old, new, now):
-    """Azure DevOps: a vote of mine that is gone again asks for my review anew. A thread does not always say
-    when, so it is kept here; the time stays, and the item comes back once."""
-    if new.get("my_vote") == 0 and new["reviewer_me"]:
-        at = now if old.get("my_vote") else old.get("review_asked_at")
-        if at and at > (new["review_asked_at"] or 0):
-            new["review_asked_at"] = at
+def _asked_anew(old, new, now):
+    """Azure DevOps: since when my review is asked, so that what I wrote before does not answer it. Its threads
+    tell most events, "asked_event" is the newest; when it is asked again and they tell nothing newer, it
+    happened between the last run and this one. The time stays, so that the item comes back once."""
+    if "asked_event" not in new:
+        return
+    if new["state"] in FINISHED:
+        new["asked_event"] = old.get("asked_event")     # its threads are not read
+    elif new["reviewer_me"]:
+        event = new["asked_event"]
+        if old["reviewer_me"] and old["state"] not in FINISHED:
+            new["review_asked_at"] = max(filter(None, (event, old.get("review_asked_at"))), default=None)
+        elif not (event or 0) > (old.get("asked_event") or 0):
+            new["review_asked_at"] = now
 
 
 def _merge_request(store, r, now):
     old = store.record(r["source"], r["key"])
     if old:
-        _vote_reset(old["data"], r["data"], now)
+        _asked_anew(old["data"], r["data"], now)
     store.put(r)
     before = _merge_outcome(old["data"]) if old else None
     after = _merge_outcome(r["data"])

@@ -973,9 +973,22 @@ def azure_thread(tid, *comments, status="active", **more):
     return {"id": tid, "isDeleted": False, "comments": list(comments), **({"status": status} if status else {}), **more}
 
 
-def system_thread(tid, what, author, ts):
+def system_thread(tid, what, author, ts, people=(), **values):
+    """As Azure DevOps writes them: a property names a person by a number in "identities"."""
     return azure_thread(tid, azure_comment(1, author, ts, "a system text", "system"), status=None,
-                        properties={"CodeReviewThreadType": {"$type": "System.String", "$value": what}})
+                        identities={str(n): {"id": who} for n, who in enumerate(people, 1)},
+                        properties={name: {"$type": "System.String", "$value": value}
+                                    for name, value in {"CodeReviewThreadType": what, **values}.items()})
+
+
+def voted(ts, who=ME, tid=20):
+    return system_thread(tid, "VoteUpdate", who, ts, (who,), CodeReviewVotedByIdentity="1")
+
+
+def votes_reset(ts, *who, voters=None, listed=list, tid=30):
+    numbers = [str(n) for n in range(1, len(who) + 1)]
+    return system_thread(tid, "ResetMultipleVotes", BEN, ts, who, CodeReviewResetMultipleVotesNumVoters=voters or len(who),
+                         CodeReviewResetMultipleVotesExampleVoterIdentities=listed(numbers))
 
 
 class SourceTest(CustomerTest):
@@ -1723,6 +1736,23 @@ class SourceTest(CustomerTest):
             self.assertIn(wrong, said({**customer, "sources": {"azure": {**settings, **more}}}))
         self.assertIn("me.azure", said({**customer, "me": {}}))
 
+    def test_azure_sends_its_token_to_azure_devops_only(self):
+        customer = self.azure_customer(self.azure_fake())
+
+        def said(url):
+            with mock.patch.object(azure.subprocess, "run", side_effect=FileNotFoundError("az")) as az:
+                with self.assertRaises(http.SourceError) as caught:
+                    azure.collect({**customer, "sources": {"azure": {"url": url}}}, "", NOW)
+            return str(caught.exception), az.called
+        for url in ("https://dev.azure.com/acme", "https://acme.visualstudio.com", "https://Acme.VisualStudio.com/"):
+            self.assertEqual(said(url)[1], True, url)
+        for url in ("https://example.test/acme", "http://dev.azure.com/acme", "https://dev.azure.com.example.test/acme",
+                    "https://visualstudio.com", "https://a.b.visualstudio.com", "https://acme.visualstudio.com.example.test",
+                    "https://dev.azure.com@example.test", "https://me@dev.azure.com/acme", "https://dev.azure.com:8443/acme",
+                    "https://dev.azure.com:x/acme", "https://[acme"):
+            self.assertEqual(said(url), ("Azure DevOps needs sources.azure.url in customer.json to be https://dev.azure.com/"
+                                         "<organisation> or https://<organisation>.visualstudio.com", False), url)
+
     def test_azure_a_sign_in_page_means_not_signed_in(self):
         fake = self.azure_fake()
         customer = self.azure_customer(fake)
@@ -1733,29 +1763,36 @@ class SourceTest(CustomerTest):
             with self.assertRaises(http.SourceError) as caught:
                 azure.collect(customer, "", NOW)
             self.assertEqual(str(caught.exception), "Azure DevOps is not signed in: run az login in a terminal", answer)
+        behind = self.gitlab_fake(author=[merge()])
+        behind.who["/api/v4/user"] = (203, {"id": 1, "username": "me"}, {})
+        self.assertEqual(len(gitlab.collect(self.gitlab_customer(behind), "", NOW)[0]), 1)
 
     def test_azure_follows_every_page(self):
         mine = [pull(n) for n in range(1, 102)]
         fake = self.azure_fake(author=mine, reviewer=[pull(1), pull(200, author=ANNA)])
         records = azure.collect(self.azure_customer(fake), "", NOW)[0]
-        self.assertEqual(sorted(int(r["key"].split("!")[1]) for r in records), list(range(1, 102)) + [200])
+        self.assertEqual(sorted(int(r["key"].rsplit(" ", 1)[1]) for r in records), list(range(1, 102)) + [200])
         first = records[0]
         self.assertEqual((first["key"], first["thread"], first["link"], first["text"], first["author"]), (
-            "web.app!1", "web.app!1", fake.url + "/Web%20Shop/_git/web.app/pullrequest/1", "Add the basket", "Me"))
+            "web.app PR 1", "web.app PR 1", fake.url + "/Web%20Shop/_git/web.app/pullrequest/1", "Add the basket", "Me"))
         lists = [(path, q["$skip"]) for path, q, _ in fake.seen if path.endswith("/pullrequests")]
         self.assertEqual(lists, [("/Web%20Shop/_apis/git/pullrequests", skip) for skip in ("0", "100", "0")])
         self.assertEqual({(q.get("searchCriteria.status"), q.get("api-version")) for path, q, _ in fake.seen
                           if path.endswith("/pullrequests")}, {("active", "7.1")})
         self.assertIn("/Web%20Shop/_apis/git/repositories/repo-1/pullRequests/1/threads", fake.paths())
+        later = self.azure_fake(author=mine[:100])
+        usual = later.answer
+        later.answer = lambda path, query: (200, {"value": [mine[99]]}, {}) if query.get("$skip") == "100" else usual(path, query)
+        self.assertEqual(len(azure.collect(self.azure_customer(later), "", NOW)[0]), 100)
         # without a project: all of them, and the project is part of the key
         fake = self.azure_fake(author=[pull(repository="web app")])
         record, = azure.collect(self.azure_customer(fake, project=None), "", NOW)[0]
         self.assertEqual((record["key"], record["link"]), (
-            "Web Shop/web app!7", fake.url + "/Web%20Shop/_git/web%20app/pullrequest/7"))
+            "Web Shop/web app PR 7", fake.url + "/Web%20Shop/_git/web%20app/pullrequest/7"))
         self.assertIn("/_apis/git/pullrequests", fake.paths())
         merged = azure.collect(self.azure_customer(self.azure_fake(single={7: pull(status="completed", repository="web app")}),
                                                    project=None), "", NOW, (record["key"],))[0]
-        self.assertEqual([(r["key"], r["data"]["state"]) for r in merged], [("Web Shop/web app!7", "merged")])
+        self.assertEqual([(r["key"], r["data"]["state"]) for r in merged], [("Web Shop/web app PR 7", "merged")])
 
     def test_azure_threads_and_their_comments(self):
         threads = [
@@ -1769,20 +1806,22 @@ class SourceTest(CustomerTest):
             azure_thread(6, azure_comment(1, ME, NOW - 20, "ping"), status=None),
             azure_thread(7, azure_comment(1, STRANGER, NOW - 10, "build failed")),
             azure_thread(8, azure_comment(1, ME, NOW - 5, "I did"), status="wontFix"),
-            azure_thread(9, azure_comment(1, ts=NOW - 4 * DAY, kind="codeChange"), status="byDesign")]
+            azure_thread(9, azure_comment(1, ts=NOW - 4 * DAY, kind="codeChange"), status="byDesign"),
+            azure_thread(10, azure_comment(1, ts=NOW - 5 * DAY, body="for your information"), status=None),
+            azure_thread(11, dict(azure_comment(1, ts=NOW - 6 * DAY), author=None), status="fixed")]
         for digits, thread in ((0, threads[0]), (3, threads[1])):
             thread["comments"][0]["publishedDate"] = azure_time(NOW - (3 * DAY if digits == 0 else 60), digits)
         fake = self.azure_fake(author=[pull(reviewers=[voter(BEN)])], threads=threads)
         records = azure.collect(self.azure_customer(fake, skip_users=[STRANGER.upper()]), "", NOW)[0]
         record, messages = records[0], records[1:]
-        self.assertEqual(record["data"]["open_discussions"], ["1", "6"])
+        self.assertEqual(record["data"]["open_discussions"], ["1", "10", "6"])
         self.assertFalse(record["data"]["open_notes_for_me"])          # the last word in every open one is mine
         self.assertEqual(record["ts"], int(NOW - 60) + 0.123)          # not moved by my own or by a system text
         self.assertEqual([(r["key"], r["kind"], r["mine"], r["data"]["discussion"]) for r in messages], [
-            ("web.app!7/note/1.1", "message", False, "1"), ("web.app!7/note/1.2", "message", True, "1"),
-            ("web.app!7/note/6.1", "message", True, "6"), ("web.app!7/note/8.1", "reply", True, "8")])
+            ("web.app PR 7/note/1.1", "message", False, "1"), ("web.app PR 7/note/1.2", "message", True, "1"),
+            ("web.app PR 7/note/6.1", "message", True, "6"), ("web.app PR 7/note/8.1", "reply", True, "8")])
         self.assertEqual((messages[0]["text"], messages[0]["ts"], messages[0]["author"], messages[0]["link"]), (
-            "@you and @Anna Smith, ask @Ben or @someone", NOW - 3 * DAY, "Anna Smith", record["link"] + "?discussionId=1"))
+            "@you and @someone, ask @someone or @someone", NOW - 3 * DAY, "Anna Smith", record["link"] + "?discussionId=1"))
         self.assertAlmostEqual(messages[1]["ts"], NOW - 2 * DAY + 0.123456)
         threads[0]["comments"].pop()
         record = azure.collect(self.azure_customer(fake), "", NOW)[0][0]
@@ -1820,29 +1859,6 @@ class SourceTest(CustomerTest):
                                 ([voter(ME, 0, isContainer=True)], {}), ([voter(ME, 5)], {}), ([voter(BEN)], {})):
             fake = self.azure_fake(reviewer=[pull(author=ANNA, reviewers=reviewers, **more)])
             self.assertEqual(self.run_azure(self.open(), fake), [], (reviewers, more))
-        # my comment, my vote, and new changes that reset it: seen by a run in between, or not
-        comment = azure_thread(1, azure_comment(1, ME, NOW - 900), status=None)
-        voted, reset = system_thread(2, "VoteUpdate", ME, NOW - 800), system_thread(3, "ResetMultipleVotes", BEN, NOW - 700)
-        for seen in (True, False):
-            with self.subTest(seen=seen):
-                s = self.open("seen" if seen else "unseen")
-                mine, threads = voter(ME), []
-                fake = self.azure_fake(reviewer=[pull(author=ANNA, reviewers=[mine])], threads=threads)
-                self.assertEqual(self.run_azure(s, fake), asked)
-                threads.append(comment)
-                self.assertEqual(self.run_azure(s, fake), [])          # a comment answers, as in GitLab
-                threads.append(voted)
-                if seen:
-                    mine["vote"] = 10
-                    self.assertEqual(self.run_azure(s, fake), [])
-                    mine["vote"] = 0
-                threads.append(reset)
-                for _ in range(3):                                     # it comes back, and only once
-                    self.assertEqual(self.run_azure(s, fake), asked)
-                item, = [i for i in self.live(s) if i["state"] != "closed"]
-                s.act(item["id"], "done")
-                for _ in range(2):
-                    self.assertEqual(self.run_azure(s, fake), [])
         # my vote answers it, without a comment
         s, mine = self.open("vote"), voter(ME)
         fake = self.azure_fake(reviewer=[pull(author=ANNA, reviewers=[mine])])
@@ -1853,26 +1869,131 @@ class SourceTest(CustomerTest):
         for _ in range(2):
             self.assertEqual(self.run_azure(s, fake), asked)
 
+    def review(self, cid):
+        """A pull request of Anna's on which I commented 900 seconds ago. Returns its parts, to change them."""
+        s, me = self.open(cid), voter(ME)
+        pr = pull(author=ANNA, reviewers=[me])
+        threads = [azure_thread(1, azure_comment(1, ME, NOW - 900), status=None)]
+        fake = self.azure_fake(reviewer=[pr], threads=threads, single={7: pr})
+        return s, fake, pr, me, threads
+
+    def comes_back_once(self, s, fake, threads, answered_at=None):
+        """The review is on the list, stays one item, and after "done" or a comment of mine it stays away."""
+        asked = [("waiting_on_you", "", "review asked")]
+        for _ in range(3):
+            self.assertEqual(self.run_azure(s, fake), asked)
+        if answered_at:
+            threads.append(azure_thread(2, azure_comment(1, ME, answered_at), status=None))
+        else:
+            item, = [i for i in self.live(s) if i["state"] != "closed"]
+            s.act(item["id"], "done")
+        for _ in range(2):
+            self.assertEqual(self.run_azure(s, fake), [])
+
+    def test_azure_review_asked_after_my_comment(self):
+        added = system_thread(10, "ReviewersUpdate", ANNA, NOW - 800, (ME, ANNA),
+                              CodeReviewReviewersUpdatedAddedIdentity="1", CodeReviewReviewersUpdatedByIdentity="2")
+        published = system_thread(11, "IsDraftUpdate", ANNA, NOW - 800, (ANNA,),
+                                  CodeReviewIsDraftNowSet=0, CodeReviewIsDraftUpdatedByIdentity="1")
+        reactivated = system_thread(12, "StatusUpdate", ANNA, NOW - 800, CodeReviewStatus="Active")
+        for name, event in (("added", added), ("published", published), ("reactivated", reactivated)):
+            with self.subTest(name):        # no run saw what was before
+                s, fake, pr, me, threads = self.review(name)
+                threads.append(event)
+                self.comes_back_once(s, fake, threads, answered_at=NOW - 700)
+        # a run saw the pull request while it did not ask; a thread tells when that ended, or none does
+        for name, before, event in (("draft", {"isDraft": True}, published), ("draft-silent", {"isDraft": True}, None),
+                                    ("abandoned", {"status": "abandoned"}, reactivated),
+                                    ("abandoned-silent", {"status": "abandoned"}, None)):
+            with self.subTest(name):
+                s, fake, pr, me, threads = self.review(name)
+                if "status" in before:      # I commented and saw it asked, then it was abandoned
+                    self.assertEqual(self.run_azure(s, fake), [])
+                was = dict(pr)
+                pr.update(before)
+                for _ in range(2):
+                    self.assertEqual(self.run_azure(s, fake), [])
+                pr.clear()
+                pr.update(was)
+                threads += [event] if event else []
+                self.comes_back_once(s, fake, threads, answered_at=NOW - 700 if event else None)
+        # my vote went while it was a draft, and no thread says so
+        s, fake, pr, me, threads = self.review("voted-draft")
+        me["vote"] = 10
+        self.assertEqual(self.run_azure(s, fake), [])
+        me["vote"], pr["isDraft"] = 0, True
+        self.assertEqual(self.run_azure(s, fake), [])
+        pr["isDraft"] = False
+        self.comes_back_once(s, fake, threads)
+        # a draft that is published, or a removed one, is none of these
+        for other in (system_thread(13, "IsDraftUpdate", ANNA, NOW - 800, CodeReviewIsDraftNowSet="1"),
+                      system_thread(14, "ReviewersUpdate", ANNA, NOW - 800, (BEN,),
+                                    CodeReviewReviewersUpdatedAddedIdentity="1"),
+                      system_thread(15, "StatusUpdate", ANNA, NOW - 800, CodeReviewStatus="Completed")):
+            s, fake, pr, me, threads = self.review("other%d" % other["id"])
+            threads.append(other)
+            self.assertEqual(self.run_azure(s, fake), [], other["properties"])
+
+    def test_azure_a_reset_of_my_vote_asks_again(self):
+        asked = [("waiting_on_you", "", "review asked")]
+        cut = lambda ts: votes_reset(ts, BEN, voters=3)
+        for name, reset, mine in (("listed", votes_reset(NOW - 700, BEN, ME), True),
+                                  ("as-text", votes_reset(NOW - 700, ME, listed=json.dumps), True),
+                                  ("cut", cut(NOW - 700), True),
+                                  ("another", votes_reset(NOW - 700, BEN), False)):
+            for seen in (True, False):          # whether a run saw my vote before it was reset
+                with self.subTest(name, seen=seen):
+                    s, fake, pr, me, threads = self.review("%s%d" % (name, seen))
+                    self.assertEqual(self.run_azure(s, fake), [])
+                    threads.append(voted(NOW - 800))
+                    if seen:
+                        me["vote"] = 10
+                        self.assertEqual(self.run_azure(s, fake), [])
+                    if mine:
+                        me["vote"] = 0
+                        threads.append(reset)
+                        self.comes_back_once(s, fake, threads)
+                        # later resets of others, also in a long list that I may not be on, change nothing
+                        threads += [votes_reset(NOW - 100, BEN, tid=31)] + ([cut(NOW - 50)] if name == "cut" else [])
+                        self.assertEqual(self.run_azure(s, fake), [])
+                    else:
+                        threads.append(reset)
+                        for _ in range(2):
+                            self.assertEqual(self.run_azure(s, fake), [])
+        # a cut list counts only after a vote of mine
+        s, fake, pr, me, threads = self.review("never-voted")
+        threads.append(cut(NOW - 700))
+        self.assertEqual(self.run_azure(s, fake), [])
+        # what I wrote after the reset, and before the run that saw it, answers it
+        s, fake, pr, me, threads = self.review("answered")
+        me["vote"] = 10
+        threads.append(voted(NOW - 1000))
+        self.assertEqual(self.run_azure(s, fake), [])
+        me["vote"] = 0
+        threads.append(votes_reset(NOW - 950, ME))
+        self.assertEqual(self.run_azure(s, fake), [])
+        self.assertEqual(self.run_azure(s, fake), [])
+
     def test_azure_finished_and_renamed_pull_requests(self):
         for status, state in (("completed", "merged"), ("abandoned", "closed")):
             s = self.open(status)
             self.assertEqual(len(self.run_azure(s, self.azure_fake(author=[pull()]))), 1)
             fake = self.azure_fake(single={7: pull(status=status)})
             self.assertEqual(self.run_azure(s, fake), [])
-            self.assertEqual(s.record("azure", "web.app!7")["data"]["state"], state)
+            self.assertEqual(s.record("azure", "web.app PR 7")["data"]["state"], state)
             self.assertIn("/_apis/git/pullrequests/7", fake.paths())
         s = self.open("renamed")
         self.run_azure(s, self.azure_fake(author=[pull()]))
         renamed = pull(repository="shop.web")
         self.assertEqual(len(self.run_azure(s, self.azure_fake(author=[renamed]))), 1)
-        self.assertEqual({i["thread"] for i in self.live(s) if i["state"] != "closed"}, {"shop.web!7"})
+        self.assertEqual({i["thread"] for i in self.live(s) if i["state"] != "closed"}, {"shop.web PR 7"})
         # "project" taken out of the settings: the keys get the project in front
-        records = azure.collect(self.azure_customer(self.azure_fake(author=[renamed]), project=None), "", NOW, ("shop.web!7",))[0]
+        records = azure.collect(self.azure_customer(self.azure_fake(author=[renamed]), project=None), "", NOW, ("shop.web PR 7",))[0]
         self.assertEqual([(r["key"], r["data"]["state"]) for r in records],
-                         [("shop.web!7", "closed"), ("Web Shop/shop.web!7", "opened")])
+                         [("shop.web PR 7", "closed"), ("Web Shop/shop.web PR 7", "opened")])
         # a key that is not a pull request number here is left alone
         fake = self.azure_fake()
-        self.assertEqual(azure.collect(self.azure_customer(fake), "", NOW, ("SHOP-1", "a/../b!1", "..!2"))[0], [])
+        self.assertEqual(azure.collect(self.azure_customer(fake), "", NOW, ("SHOP-1", "web.app!7", "a/../b PR 1", ".. PR 2"))[0], [])
         self.assertEqual([p for p in fake.paths() if "pullrequests/" in p], [])
 
     def test_resolved_counts_only_for_a_source_that_was_read(self):
@@ -3522,7 +3643,7 @@ class RunTest(CustomerTest):
 
     # one thread in each source, and what all its messages have
     THREADS = (("slack", "D1", {}), ("jira", "SHOP-142", {}), ("gitlab", "shop!7", {"data": {"discussion": "d0"}}),
-               ("azure", "web!7", {"data": {"discussion": "1"}}))
+               ("azure", "web PR 7", {"data": {"discussion": "1"}}))
 
     def talk(self, source, thread, more, **settings):
         """A new customer with this source only. Returns a function that adds a message to what it collects."""

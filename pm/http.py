@@ -73,9 +73,10 @@ def _url(base, path, params):
     return urllib.parse.urlunsplit(url._replace(query=urllib.parse.urlencode(params)))
 
 
-def get_json(base: str, path: str, params: dict, headers: dict) -> tuple:
-    """(data, response headers). The path is fixed in the caller's code, apart from checked ids."""
-    return _request(_url(base, path, params), headers, None, parse_json, TIMEOUT)
+def get_json(base: str, path: str, params: dict, headers: dict, sign_in: bool = False) -> tuple:
+    """(data, response headers). The path is fixed in the caller's code, apart from checked ids.
+    sign_in: a 203 or a web page is a WebPage error."""
+    return _request(_url(base, path, params), headers, None, parse_json, TIMEOUT, sign_in)
 
 
 def parse_json(text):
@@ -100,12 +101,12 @@ def parse_json(text):
     return json.loads("".join(kept) + text[done:])
 
 
-def _request(url, headers, body, parse, timeout):
+def _request(url, headers, body, parse, timeout, sign_in=False):
     """(what parse makes of the answer, response headers). A GET, or a POST when there is a body."""
     # The timeout of a socket holds for one read, so a server that trickles could go on for ever. The
     # request therefore runs beside us, and one deadline holds for all of it, headers and body.
     answers = []
-    worker = threading.Thread(target=lambda: answers.append(_ask(url, headers, body, parse, timeout)), daemon=True)
+    worker = threading.Thread(target=lambda: answers.append(_ask(url, headers, body, parse, timeout, sign_in)), daemon=True)
     worker.start()
     worker.join(timeout)
     if not answers:
@@ -115,7 +116,7 @@ def _request(url, headers, body, parse, timeout):
     return answers[0]
 
 
-def _ask(url, headers, body, parse, timeout):
+def _ask(url, headers, body, parse, timeout, sign_in):
     """What _request returns, or the SourceError to raise."""
     handlers = [_NoRedirect()]
     if url.startswith("http:"):
@@ -126,9 +127,9 @@ def _ask(url, headers, body, parse, timeout):
                                          method="GET" if body is None else "POST")
         with urllib.request.build_opener(*handlers).open(request, timeout=timeout) as answer:
             status, text = answer.status, answer.read().decode("utf-8")
-            if status != 203 and not text.lstrip().startswith("<"):
+            if not (sign_in and (status == 203 or text.lstrip().startswith("<"))):
                 return parse(text), answer.headers
-        failed = WebPage("sent an answer that cannot be read", status)
+        failed = WebPage("answered with a web page", status)
     except urllib.error.HTTPError as e:
         e.close()
         status = e.code

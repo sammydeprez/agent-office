@@ -4,6 +4,7 @@ wrote in threads that are not resolved, and everything I wrote.
 There is no key in the Keychain: each run asks the Azure command line (`az`) for a short-lived token, which
 stays in memory.
 """
+import json
 import re
 import subprocess
 import urllib.parse
@@ -17,8 +18,10 @@ PAGE = 100
 NOT_SIGNED_IN = "is not signed in: run az login in a terminal"
 STATES = {"active": "opened", "completed": "merged", "abandoned": "closed"}         # as rules.py knows them
 OPEN, RESOLVED = ("active", "pending"), ("fixed", "closed", "wontFix", "byDesign")
-# "<repository>!<number>", with "<project>/" in front when no project is set; names can have spaces and dots
-KEY = re.compile(r"(?:(?!\.\.?/)([^/\\]+)/)?(?!\.\.?!)([^/\\]+)!([0-9]{1,10})")
+# "<repository> PR <number>", with "<project>/" in front when no project is set; names can have spaces and dots.
+# Not "!<number>": items are found by their thread, and that is how GitLab writes its own
+KEY = re.compile(r"(?:(?!\.\.?/)([^/\\]+)/)?(?!\.\.? PR )([^/\\]+) PR ([0-9]{1,10})")
+ORGANISATION = re.compile(r"dev\.azure\.com|[a-z0-9-]+\.visualstudio\.com")
 MENTION = re.compile(r"@<([0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12})>")
 TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)")
 TENANT = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
@@ -64,6 +67,30 @@ def _part(name):
     return urllib.parse.quote(name, safe="")
 
 
+def _address(url):
+    """The token goes to this address, so it can only be Azure DevOps (or, for tests, this computer)."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host, port = parts.hostname or "", parts.port
+    except ValueError:
+        host, port, parts = "", None, None
+    if host != "127.0.0.1" and not (parts and parts.scheme == "https" and port is None and "@" not in parts.netloc
+                                    and ORGANISATION.fullmatch(host)):
+        raise SourceError("needs sources.azure.url in customer.json to be https://dev.azure.com/<organisation> "
+                          "or https://<organisation>.visualstudio.com")
+    return url.rstrip("/")
+
+
+def _value(thread, name):
+    """A property of a system thread."""
+    return ((thread.get("properties") or {}).get(name) or {}).get("$value")
+
+
+def _who(thread, number):
+    """The id behind a number with which a property names a person."""
+    return str(((thread.get("identities") or {}).get(str(number)) or {}).get("id")).lower()
+
+
 def _token(tenant):
     """A token for Azure DevOps from the Azure command line. Nothing az prints is ever quoted: it can hold one."""
     command = ["az", "account", "get-access-token", "--resource", RESOURCE, "--query", "accessToken", "--output", "tsv"]
@@ -86,7 +113,7 @@ def _token(tenant):
 class _Azure:
     def __init__(self, customer):
         settings = customer["sources"].get("azure") or {}
-        self.url = setting(customer, "azure", "url").rstrip("/")
+        self.url = _address(setting(customer, "azure", "url"))
         self.me = my_id(customer, "azure").lower()
         self.project = setting(customer, "azure", "project") if "project" in settings else ""
         if self.project in (".", ".."):
@@ -103,7 +130,7 @@ class _Azure:
     def get(self, path, params):
         """A sign-in can be asked for with a 401, a redirect, or a web page."""
         try:
-            return get_json(self.url, path, params, self.headers)[0]
+            return get_json(self.url, path, params, self.headers, sign_in=True)[0]
         except WebPage:
             pass
         except SourceError as e:
@@ -127,7 +154,7 @@ class _Azure:
             page = self.get(path, {"searchCriteria." + who: self.me, "searchCriteria.status": "active",
                                    "$top": PAGE, "$skip": len(found), "api-version": "7.1"})["value"]
             numbers = {pr["pullRequestId"] for pr in page}
-            if numbers and numbers <= seen:
+            if len(page) >= PAGE and numbers <= seen:
                 raise SourceError("gave the same page twice")
             seen |= numbers
             found += page
@@ -145,7 +172,7 @@ class _Azure:
 
     def key(self, pr):
         repository = pr["repository"]
-        key = "%s!%d" % (repository["name"], pr["pullRequestId"])
+        key = "%s PR %d" % (repository["name"], pr["pullRequestId"])
         if not self.project:
             key = "%s/%s" % (repository["project"]["name"], key)
         if not KEY.fullmatch(key):
@@ -163,18 +190,37 @@ class _Azure:
                 "data": {"state": "closed", "mine": False, "reviewer_me": False, "has_reviewer": False,
                          "open_notes_for_me": False, "review_asked_at": None}}
 
-    def reset_at(self, threads):
-        """When my vote was last given or taken away: what I wrote before that answers no new request. None
-        when I never voted."""
-        voted, reset = [], []
+    def asked_event(self, threads):
+        """When the newest thing happened that asks for my review anew, as far as the system threads tell: I was
+        added, it was published or reactivated, or my vote was reset. None when they tell nothing."""
+        times, votes, cut = [], [], []
         for thread in threads:
-            what = ((thread.get("properties") or {}).get("CodeReviewThreadType") or {}).get("$value")
-            for comment in thread.get("comments") or []:
-                if what == "VoteUpdate" and self.mine(comment.get("author")):
-                    voted.append(_time(comment["publishedDate"]))
-                elif what == "ResetMultipleVotes":
-                    reset.append(_time(comment["publishedDate"]))
-        return max(voted + [t for t in reset if t > min(voted)]) if voted else None
+            what, said = _value(thread, "CodeReviewThreadType"), thread.get("comments") or []
+            if not said:
+                continue
+            at = _time(said[0]["publishedDate"])
+            if what == "ReviewersUpdate":
+                added = _who(thread, _value(thread, "CodeReviewReviewersUpdatedAddedIdentity")) == self.me
+                times += [at] if added else []
+            elif what == "IsDraftUpdate":
+                times += [at] if str(_value(thread, "CodeReviewIsDraftNowSet")) == "0" else []
+            elif what == "StatusUpdate":
+                times += [at] if _value(thread, "CodeReviewStatus") == "Active" else []
+            elif what == "VoteUpdate":
+                voter = _who(thread, _value(thread, "CodeReviewVotedByIdentity"))
+                if voter == self.me or self.mine(said[0].get("author")):
+                    votes.append(at)
+            elif what == "ResetMultipleVotes":
+                listed = _value(thread, "CodeReviewResetMultipleVotesExampleVoterIdentities") or []
+                if isinstance(listed, str):
+                    listed = json.loads(listed)
+                if any(_who(thread, number) == self.me for number in listed):
+                    times.append(at)
+                elif len(listed) < int(_value(thread, "CodeReviewResetMultipleVotesNumVoters") or 0):
+                    cut.append(at)          # the list is cut, and I can be one of those left out
+        # then only the first after my last vote counts: by the next one that vote was already gone
+        times += sorted(t for t in cut if votes and t > max(votes))[:1]
+        return max(times, default=None)
 
     def records(self, key, pr):
         """The pull request, what others wrote in its open threads, and all I wrote."""
@@ -187,13 +233,9 @@ class _Azure:
                                % (_part(project), _part(repository["id"]), number), {"api-version": "7.1"})["value"]
         author, reviewers = pr["createdBy"], pr.get("reviewers") or []
         mine = self.mine(author)
-        # a mention is @<id>: the names that this pull request knows
-        names = {str(p.get("id")).lower(): p.get("displayName") for p in
-                 [author, *reviewers, *(c.get("author") or {} for t in threads for c in t.get("comments") or [])]}
-        names[self.me] = "you"
-
         def readable(text):
-            return MENTION.sub(lambda m: "@" + (names.get(m.group(1).lower()) or "someone"), text or "")
+            """A mention is @<id>. No names: who is known changes from run to run, and so would an old message."""
+            return MENTION.sub(lambda m: "@you" if m.group(1).lower() == self.me else "@someone", text or "")
 
         messages, others, unanswered, still_open = [], [], False, []
         for thread in threads:
@@ -203,19 +245,20 @@ class _Azure:
             comments = [c for c in thread.get("comments") or [] if c.get("commentType") != "system"
                         and not c.get("isDeleted") and str((c.get("author") or {}).get("id")).lower() not in self.skip]
             status = thread.get("status")
-            others += [_time(c["publishedDate"]) for c in comments if not self.mine(c["author"])]
-            unanswered = unanswered or bool(status in OPEN and comments and not self.mine(comments[-1]["author"]))
+            others += [_time(c["publishedDate"]) for c in comments if not self.mine(c.get("author"))]
+            unanswered = unanswered or bool(status in OPEN and comments and not self.mine(comments[-1].get("author")))
             # what I wrote in a resolved one is an answer, but asks nothing any more
             kind = "reply" if status in RESOLVED else "message"
             if comments and kind == "message":      # also one without a status: nobody says it is finished
                 still_open.append(talk)
             for comment in comments:
-                if kind == "reply" and not self.mine(comment["author"]):
+                # as in GitLab, of others only what is open: not resolved, and not what cannot be resolved
+                if not (status in OPEN or self.mine(comment.get("author"))):
                     continue
                 messages.append({
                     "source": "azure", "key": "%s/note/%s.%d" % (key, talk, int(comment["id"])), "thread": key,
-                    "kind": kind, "author": comment["author"].get("displayName") or "",
-                    "mine": self.mine(comment["author"]), "ts": _time(comment["publishedDate"]),
+                    "kind": kind, "author": (comment.get("author") or {}).get("displayName") or "",
+                    "mine": self.mine(comment.get("author")), "ts": _time(comment["publishedDate"]),
                     "link": "%s?discussionId=%s" % (link, talk), "text": readable(comment.get("content")),
                     "data": {"discussion": talk}})
         # a group is never me; someone who declined gives no vote any more
@@ -223,14 +266,15 @@ class _Azure:
         asked = bool(me) and not me.get("hasDeclined") and me.get("vote") == 0 and not pr.get("isDraft")
         theirs = [r for r in reviewers if not self.mine(r) and (r.get("vote") or not r.get("hasDeclined"))]
         votes = [r.get("vote") or 0 for r in theirs]
-        asked_at = self.reset_at(threads) if asked and not mine else None
+        event = None if mine else self.asked_event(threads)
+        asked_at = event if asked and not mine else None
         others += [asked_at] if asked_at else []
         record = {"source": "azure", "key": key, "thread": key, "kind": "mr",
                   "author": author.get("displayName") or "", "mine": mine,
                   "ts": max(others) if others else _time(pr["creationDate"]), "link": link, "text": pr["title"],
                   "data": {"state": state, "created": _time(pr["creationDate"]), "mine": mine,
                            "has_reviewer": bool(theirs), "reviewer_me": asked,
-                           "my_vote": me.get("vote") if me else None,
+                           "asked_event": event,
                            "approved": bool(votes) and all(v > 0 for v in votes),
                            "vote_against": min(votes + [0]),
                            "open_notes_for_me": mine and unanswered, "review_asked_at": asked_at,

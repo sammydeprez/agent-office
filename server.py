@@ -3202,8 +3202,8 @@ DEMO_FOLLOWUPS = [
 
 # (part, group, key, hours ago, summary) of Globex, from Azure DevOps
 DEMO_PULL_REQUESTS = [
-    ("waiting_on_them", "", "shop.web!12", 5, "shop.web!12: waiting for the review. Show prices with tax"),
-    ("to_do", "in_progress", "shop.web!9", 30, "shop.web!9: approved, not completed yet. New order overview"),
+    ("waiting_on_them", "", "shop.web PR 12", 5, "shop.web PR 12: waiting for the review. Show prices with tax"),
+    ("to_do", "in_progress", "shop.web PR 9", 30, "shop.web PR 9: approved, not completed yet. New order overview"),
 ]
 
 # Items about more than one short message: (summary, draft, thread, [(author, mine, hours ago, text)])

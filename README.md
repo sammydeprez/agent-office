@@ -330,13 +330,16 @@ add:
   az rest --resource 499b84ac-1321-427f-aa17-267ca6975798 --url https://dev.azure.com/<organisation>/_apis/connectionData --query authenticatedUser.id --output tsv
   ```
 
+- `url`: `https://dev.azure.com/<organisation>` or `https://<organisation>.visualstudio.com`. No
+  other address: the token goes there.
 - `project`: leave it out to read all projects.
 - `tenant` (optional): passed to `az` as `--tenant`, for an organisation in another tenant than
   your usual one.
 - `skip_users` (optional): ids of accounts, such as a build service, whose comments are left out.
 - It reads the active pull requests that you created and those that have you as a reviewer. Your
-  review is asked until you vote or decline, not on a draft, and again when your vote is reset. A
-  group that you are in as reviewer is not seen: only you yourself count.
+  review is asked until you vote or decline, not on a draft, and again when your vote is reset, or
+  the pull request is published or reactivated. A group that you are in as reviewer is not seen:
+  only you yourself count.
 - On your own pull request, open comments and a vote "waiting for the author" or "rejected" wait on
   you, a reviewer without a vote means you wait on them, and when all have approved it is on your
   to-do list until it is completed.
@@ -378,8 +381,8 @@ in the file. A new time does not start a second morning check on a day that had 
   that address instead. After an update of Claude Code, run `python3 tests/check_isolation.py`: it
   checks, without a call to Claude, that a message cannot pull in a file, and should print `isolated`.
 - Slack text also passes through Composio.
-- The token of `az` goes only to the `url` of `sources.azure`. It can do in Azure DevOps what you
-  can; this code only reads.
+- The token of `az` goes only to the `url` of `sources.azure`, which has to be Azure DevOps. It
+  can do there what you can; this code only reads.
 - The push after the morning check holds counts only, also of sources that failed. When both
   tries of a morning failed, or a `customer.json` cannot be read, it says that the check did not
   work.
