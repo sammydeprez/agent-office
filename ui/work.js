@@ -278,6 +278,18 @@ export function createWork(ctx) {
     set(noSessions, d.terminals && d.terminals.length ? "No agent sessions." : "No sessions known. With Herdr this lists its agent terminals.");
   }
 
+  // for a button of another view: opens the panel of this session; false when it is not there
+  function openSession(address) {
+    const s = [...sessions.values()].find(x => order.includes(x.row.key) && !x.row.gone && x.row.address === address);
+    if (!s) return false;
+    for (const x of sessions.values()) x.open = x === s;
+    if (under.get(s.row.key)) idleOpen = true;
+    drawSessions();
+    s.line.scrollIntoView({ block: "start" });
+    s.line.focus({ preventScroll: true });
+    return true;
+  }
+
   /* ---------- tickets ---------- */
   const select = h("select", { "aria-label": "Repo", onchange: () => { filter = select.value; drawTickets(); } });
   const ticketList = h("div", {}), noTickets = h("p", { class: "mid" }, "No tickets in the last 7 days.");
@@ -324,7 +336,7 @@ export function createWork(ctx) {
   // a long group shows its first tickets; the rest is one click away
   function moreOf(g, whole) {
     const id = g.id + ":more", e = kept(heads, id, () => {
-      const toggle = h("button", { type: "button", class: "link", "data-key": id });
+      const toggle = h("button", { type: "button", class: "link" });
       toggle.onclick = () => {
         ctx.hold();                          // tickets come to lie under the pointer
         if (!unfolded.delete(id)) unfolded.add(id);
@@ -333,6 +345,7 @@ export function createWork(ctx) {
       return { box: h("div", { class: "more" }, toggle), toggle };
     });
     set(e.toggle, whole ? "Show fewer" : `Show ${g.rows.length - SHOWN} more`);
+    e.toggle.setAttribute("aria-expanded", String(whole)); e.toggle.setAttribute("aria-label", `${e.toggle.textContent}: ${g.title}`);
     return e.box;
   }
 
@@ -453,6 +466,7 @@ export function createWork(ctx) {
 
   return {
     el,
+    openSession,
     update(next) {
       all = next;
       const customer = all.customers.find(c => c.id === ctx.customer());

@@ -158,6 +158,12 @@ textarea { width: 100%; min-height: 104px; resize: vertical; background: var(--u
 .until input { min-height: 44px; font-size: 16px; padding: 0 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--up); }
 .back { display: none; }
 
+/* Discuss, in the inbox and in the ticket reader */
+.discuss { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.discuss .form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.discuss select { height: 44px; color: var(--ink); font-weight: 400; }
+.read .discuss .do { position: static; margin: 0; padding: 0; }
+
 #toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 9; width: max-content; max-width: calc(100vw - 32px);
   display: flex; align-items: center; gap: 12px; padding: 6px 8px 6px 18px; min-height: 52px; border-radius: 12px; background: var(--ink);
   color: var(--bg); font-weight: 600; }

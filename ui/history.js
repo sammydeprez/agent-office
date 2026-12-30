@@ -33,7 +33,7 @@ export function foldEvents(events) {
 export function createReader(ctx, sender) {
   const dlg = h("dialog", { class: "reader" });
   const typed = new Map();                     // ticket -> the message you half typed, and to which session
-  let refresh = null;                          // of the open message form
+  let refresh = null, talk = null;             // of the open message form, and the ticket's Discuss
   dlg.onclick = e => { if (e.target === dlg) dlg.close(); };
   // Back leaves the view under it: an open dialog would keep the page it cannot be seen on from being used
   for (const left of ["popstate", "hashchange"]) addEventListener(left, () => dlg.close());
@@ -88,15 +88,17 @@ export function createReader(ctx, sender) {
 
   return {
     el: dlg,
-    update() { if (dlg.open && refresh) refresh(); },
+    update() { if (dlg.open && refresh) refresh(); if (dlg.open && talk) talk.update(); },
     typed: () => [...typed.values()].some(t => t.text.trim()),
     async open(ws, t) {
       ctx.hold();                                // it opens over the line you clicked
       refresh = null;
       const key = ws.path + "|" + t.id;
       const body = h("div", { class: "body" }, "Loading…");
-      dlg.replaceChildren(h("div", { class: "bar" }, h("b", {}, `${t.id} · ${titleOf(t)}`),
-        h("button", { type: "button", class: "b", onclick: () => dlg.close() }, "Close")), body);
+      talk = ctx.discuss.part({ about: { ticket: { ws: ws.path, id: t.id } }, customer: ws.customer, title: t.id, repos: () => [[ws.path, ws.repo]],
+        locked: sender.quiet, moved: sender.moved, shown: () => dlg.open, leave: () => dlg.close() });
+      dlg.replaceChildren(h("div", { class: "bar" }, h("b", {}, `${t.id} · ${titleOf(t)}`), talk.button,
+        h("button", { type: "button", class: "b", onclick: () => dlg.close() }, "Close")), talk.box, body);
       dlg.dataset.key = key;
       if (!dlg.open) dlg.showModal();
       let data = null;

@@ -74,8 +74,9 @@
 .reader[open] { display: flex; flex-direction: column; }
 .reader::backdrop { background: color-mix(in srgb, var(--bg) 75%, transparent); }
 .reader .bar { flex: none; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
-.reader .bar b { overflow-wrap: anywhere; }
+.reader .bar b { flex: 1; overflow-wrap: anywhere; }
 .reader .bar button { flex: none; }
+.reader .discuss { flex: none; max-height: 60%; overflow: auto; padding: 10px 16px; border-bottom: 1px solid var(--line); }
 .reader .body { overflow: auto; padding: 4px 16px 20px; }
 .reader h3 { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; font-size: 14px; margin: 16px 0 6px; }
 .reader h3 span, .reader summary span { font-weight: 400; color: var(--mid); }

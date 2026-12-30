@@ -39,6 +39,7 @@ export function forCustomer(d, customer) {
   return { ...d, only: customer, workspaces, terminals, agents, targets: mine(d.targets),
     questions: { open: mine(d.questions.open), history: mine(d.questions.history) },
     cost: d.cost && d.cost.today != null ? spend(d.cost) : d.cost, codex: d.codex && spend(d.codex),
+    discussions: (d.discussions || []).filter(t => (t.item ? t.item.customer === customer.id : workspaces.some(ws => ws.path === t.ticket.ws))),
     stuck: (d.stuck || []).filter(x => here.has(x.address)),
     warnings: (d.warnings || []).filter(w => hasTicket(workspaces, costs(w)) || !hasTicket(d.workspaces, costs(w))),
     today: { ...d.today, events: d.today.events.filter(e => e.ticket && hasTicket(workspaces, (t, ws) => t.id === e.ticket && ws.repo === e.repo)) },

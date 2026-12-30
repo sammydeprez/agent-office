@@ -113,6 +113,7 @@ export function createInbox(ctx) {
   const reading = createReading(ctx, {
     back: () => closePane(),
     pending: key => pending.has(key),
+    seen: key => paneShows(key),
     act: (row, action, more) => act(row, action, more),
     send: (row, path, body, label, done) => send(row, path, body, label, done),
     dismiss: row => send(row, "/api/dismiss", { id: row.q.id }, "It was not closed", "Closed. Nothing was sent.",

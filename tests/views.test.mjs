@@ -284,7 +284,10 @@ test("a_long_group_of_tickets_shows_the_rest_on_a_click", async () => {
   const page = await open("work", { state: made(d => ({ ...d, workspaces: [{ ...d.workspaces[0], tickets: many }] })) }), view = page.view("work");
   const shown = () => view.querySelectorAll(".ticket").length;
   assert.equal(shown(), 30);
+  const more = page.buttons(view, "Show 4 more")[0], says = () => [more.getAttribute("aria-expanded"), more.getAttribute("aria-label")];
+  assert.deepEqual(says(), ["false", "Show 4 more: Failed or blocked"]);
   await press(page, view, "Show 4 more");
+  assert.deepEqual(says(), ["true", "Show fewer: Failed or blocked"]);
   assert.equal(shown(), 34);
   shut(page, "Show more");
   later(page);
@@ -574,5 +577,164 @@ test("markup_in_what_others_wrote_stays_text", async () => {
   const inbox = page.view("inbox");
   assert.deepEqual([inbox.querySelector(".row strong").textContent, inbox.querySelector(".row span").textContent], ["<b>Ben</b>", words]);
   assert.equal(inbox.querySelector("h2[tabindex]").textContent, words);
-  assert.equal(inbox.querySelectorAll("img").length, 0);
+  // a failure to discuss it names it
+  await press(page, inbox, "Discuss"); later(page);
+  page.down = true;
+  page.click(page.buttons(inbox, "Start")[0]);
+  page.ctx.open("work"); await page.settle();
+  assert.match(document.getElementById("warn").textContent, /<img src=x/);
+  assert.equal([...inbox.querySelectorAll("img"), ...document.getElementById("warn").querySelectorAll("img")].length, 0);
+});
+
+/* ---------- Discuss ---------- */
+const mail = (id, more) => ({ id, part: "waiting_on_you", summary: "Item " + id, draft: "", link: "", source: "slack", author: "Ann", at: NOW - id, since: NOW - id, old: false, group: "", ...more });
+const API = { ...made().workspaces[0] }, WEB = { ...API, repo: "web", path: "/w/acme/web", tickets: [] }, PORTAL = { ...API, customer: "globex", repo: "portal", path: "/w/globex/portal", tickets: [] };
+const people = items => id => ({ ...emptyList(id), parts: { ...emptyList(id).parts, waiting_on_you: id === "acme" ? items : [] } });
+const calm = (change = x => x) => made(d => change({ ...d, questions: { open: [], history: [] }, workspaces: [API, WEB, PORTAL] }));
+const itemPage = async (more = {}) => { const page = await open("inbox", { state: calm(), list: people([mail(1), mail(2)]), ...more }); await page.next(); later(page); return page; };
+const ABOUT = { item: { customer: "acme", id: 1 } };
+const box = page => page.view("inbox").querySelector(".discuss");
+const talking = (about, address, change = x => x) => d => change({ ...d, discussions: [{ ...about, address, name: "discuss-item-1" }] });
+const chosen = (page, text) => page.click(page.view("inbox").querySelectorAll(".row").find(r => r.textContent.includes(text)));
+
+test("discuss_an_item_with_the_words_that_stand_there", async () => {
+  const page = await itemPage(), inbox = page.view("inbox");
+  assert.equal(box(page).hidden, true);
+  const discuss = await press(page, inbox, "Discuss");
+  assert.equal(document.activeElement.tagName, "TEXTAREA");
+  shut(page, "the form opens");
+  later(page);
+  const repo = box(page).querySelector("select"), area = box(page).querySelector("textarea");
+  assert.deepEqual([area.value, repo.options.map(o => o.textContent)], ["Let's discuss this.", ["Choose a repo", "api", "web"]], "only this customer's repos");
+  await press(page, box(page), "Start");
+  assert.deepEqual(page.posted, []);
+  assert.match(box(page).textContent, /Pick a repo first/);
+  later(page);
+  repo.value = WEB.path; repo.onchange();
+  // a slow start, pressed twice
+  let done; page.slow = new Promise(r => { done = r; });
+  const start = page.buttons(box(page), "Start")[0];
+  page.click(start); page.click(start);
+  assert.deepEqual([start.textContent, start.disabled], ["Starting…", true]);
+  await page.next();
+  assert.deepEqual([start.textContent, start.disabled], ["Starting…", true], "an update changes nothing");
+  await page.next(talking(ABOUT, "t2"));       // the state can be faster than the answer
+  assert.equal(page.buttons(page.view("inbox"), "Open discussion").length, 0);
+  assert.equal(start.textContent, "Starting…");
+  done(); await page.settle();
+  assert.deepEqual(page.posted, [["/api/discuss", { ws: WEB.path, text: "Let's discuss this.", ...ABOUT }]]);
+  assert.match(box(page).textContent, /Started\. The answer comes to your Inbox\./);
+  await page.next(d => ({ ...d, discussions: [] }));       // a state from before the start that comes in late
+  await page.next(talking(ABOUT, "t2"));
+  assert.match(box(page).textContent, /Started\./);
+  assert.equal(discuss.textContent, "Open discussion");
+  assert.equal(repo.offsetParent, null, "the form is gone");
+  later(page);
+  // while it works: its session in Work
+  page.click(discuss); await page.settle();
+  assert.equal(page.shown(), "work");
+  assert.equal(panel(line(page, "beta")).hidden, false);
+  assert.equal(page.click(line(page, "alpha")), false, "the page holds");
+  // the next item of this customer starts with the same repo
+  assert.equal(localStorage.getItem("office.discuss.repo.acme"), WEB.path);
+  later(page);
+  page.ctx.open("inbox"); later(page);
+  chosen(page, "Item 2");
+  await press(page, inbox, "Discuss");
+  assert.equal(box(page).querySelector("select").value, WEB.path);
+});
+
+test("open_discussion_leads_to_its_question", async () => {
+  const asked = talking(ABOUT, "t2", d => ({ ...d, questions: { open: [question("q2", "t2", "beta", { kind: "reply", options: [], screen: "I read it.", title: "Waits for your reply" })], history: [] } }));
+  for (const phone of [false, true]) {
+    const page = await itemPage({ state: calm(asked), phone });
+    chosen(page, "Item 1"); later(page);
+    await press(page, page.view("inbox"), "Open discussion");
+    assert.equal(page.shown(), "inbox");
+    assert.equal(page.view("inbox").querySelector(".meta").textContent.split(",")[0], "beta");
+    shut(page, "Open discussion");
+  }
+  // in the ticket reader: it closes first, or nothing under it could be used
+  const page = await open("work", { state: calm(talking({ ticket: { ws: WS, id: "A-1" } }, "t3")) }), dialog = page.view("work").querySelector("dialog");
+  page.click(page.view("work").querySelectorAll(".ticket").find(t => t.textContent.includes("A-1")));
+  await page.settle(); later(page);
+  await press(page, dialog, "Open discussion");
+  assert.equal(dialog.open, false);
+  assert.equal(panel(line(page, "gamma")).hidden, false, "also when it was folded away as idle");
+});
+
+test("a_ticket_is_discussed_in_its_own_repo", async () => {
+  const page = await open("work", { state: calm() }), dialog = page.view("work").querySelector("dialog");
+  page.click(page.view("work").querySelectorAll(".ticket").find(t => t.textContent.includes("A-1")));
+  await page.settle(); later(page);
+  await press(page, dialog, "Discuss");
+  later(page);
+  const form = dialog.querySelector(".discuss");
+  assert.equal(form.querySelector("select").offsetParent, null, "one repo is no choice");
+  page.down = true;
+  await press(page, form, "Start");
+  assert.match(form.textContent, /Server not reachable/);
+  page.down = false; later(page);
+  await press(page, form, "Start");
+  assert.deepEqual(page.posted, [["/api/discuss", { ws: WS, text: "Let's discuss this.", ticket: { ws: WS, id: "A-1" } }]]);
+  later(page);
+  // a failure when he has left the reader
+  page.down = true;
+  await press(page, dialog, "Discuss"); later(page);
+  page.click(page.buttons(form, "Start")[0]);
+  dialog.close();
+  await page.settle();
+  assert.match(document.getElementById("warn").textContent, /The discussion of "A-1" was not started: Server not reachable/);
+});
+
+test("half_a_message_stays_and_holds_back_the_reload", async () => {
+  const newer = d => ({ ...d, build: "two" }), page = await itemPage({ build: "one", state: calm(d => ({ ...d, build: "one" })) }), inbox = page.view("inbox");
+  const area = () => box(page).querySelector("textarea");
+  chosen(page, "Item 1");
+  await press(page, inbox, "Discuss"); later(page);
+  type(area(), "Is this about");
+  await page.next();
+  assert.equal(area().value, "Is this about");
+  chosen(page, "Item 2");
+  assert.equal(area().value, "Let's discuss this.");
+  chosen(page, "Item 1");
+  box(page).querySelector(".form").onkeydown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  assert.equal(area().offsetParent, null, "Esc closes the form");
+  document.activeElement = document.body;
+  await page.next(newer);
+  assert.equal(page.reloads, 0, "what he typed is still there");
+  later(page);
+  await press(page, inbox, "Discuss"); later(page);
+  assert.equal(area().value, "Is this about");
+  await press(page, box(page), "Cancel"); later(page);
+  await press(page, inbox, "Discuss"); later(page);
+  assert.equal(area().value, "Let's discuss this.");
+  document.activeElement = document.body;
+  await page.next();
+  assert.equal(page.reloads, 1, "the words that stood there are not his");
+});
+
+test("what_was_typed_for_an_item_that_closes_is_shown_once_more", async () => {
+  let items = [mail(1)];
+  const page = await itemPage({ list: id => people(items)(id) }), inbox = page.view("inbox");
+  await press(page, inbox, "Discuss"); later(page);
+  type(box(page).querySelector("textarea"), "Is this about");
+  items = [];
+  await page.next(); await page.next();
+  assert.match(inbox.querySelector(".read").textContent, /No longer on the list.*Is this about/);
+  assert.equal(page.ctx.discuss.typed(), true);
+  later(page);
+  await press(page, inbox, "Close");
+  assert.equal(page.ctx.discuss.typed(), false);
+});
+
+test("no_discuss_without_a_program_or_a_repo", async () => {
+  const none = async change => page_has(await itemPage({ state: calm(change) }));
+  const page_has = page => page.buttons(page.view("inbox"), "Discuss").length;
+  assert.equal(await none(d => d), 1);
+  assert.equal(await none(d => ({ ...d, canStart: false })), 0);
+  assert.equal(await none(d => ({ ...d, workspaces: [PORTAL] })), 0);
+  const page = await open("work", { state: calm(d => ({ ...d, canStart: false })) });
+  page.click(page.view("work").querySelector(".ticket")); await page.settle();
+  assert.equal(page.buttons(page.view("work").querySelector("dialog"), "Discuss").length, 0);
 });

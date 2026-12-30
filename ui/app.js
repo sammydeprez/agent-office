@@ -5,6 +5,7 @@ import { createLists } from "../followups.js";
 import { createInbox, standing } from "./inbox.js";
 import { shield } from "./guard.js";
 import { createLives } from "./send.js";
+import { createDiscuss } from "./discuss.js";
 import { createWork } from "./work.js";
 import { createOfficeView } from "./office.js";
 import { createSettings } from "./settings.js";
@@ -68,12 +69,14 @@ export function createApp(token, { loadRoom = url => import(url), build = "" } =
   }
 
   /* The one way a click changes view. The page holds first, then the view changes, with an entry of its own so that
-     Back returns; then the question that was asked for, if one was. */
-  function open(view, question) {
+     Back returns; then what was asked for, if anything was: a question in the Inbox, or the address of a session in Work. */
+  function open(view, what) {
     hold();
     if (view !== current) history.pushState(null, "", "#" + view);
     go(view);
-    if (question) openQuestion(question);
+    if (!what) return;
+    if (view !== "work") openQuestion(what);
+    else if (!views.work.openSession(what)) say("That session has ended.");
   }
   function openQuestion(id) { if (!views.inbox.openQuestion(id)) say("That question is answered or closed already."); }
 
@@ -89,6 +92,7 @@ export function createApp(token, { loadRoom = url => import(url), build = "" } =
       draw();
     },
   };
+  ctx.discuss = createDiscuss(ctx);
   const views = { inbox: createInbox(ctx), office: createOfficeView(ctx), work: createWork(ctx), settings: createSettings(ctx) };
   for (const v of Object.values(views)) { v.el.hidden = true; $("main").append(v.el); }
 
@@ -192,13 +196,13 @@ export function createApp(token, { loadRoom = url => import(url), build = "" } =
   reloadButton.hidden = !(navigator.standalone || matchMedia("(display-mode: standalone)").matches);
   reloadButton.onclick = () => reload(false);
   const inField = at => !!at && (at.tagName === "TEXTAREA" || (at.tagName === "INPUT" && at.type !== "checkbox"));
-  const typing = () => inField(document.activeElement) || Object.values(views).some(v => v.typed?.());
+  const typing = () => inField(document.activeElement) || ctx.discuss.typed() || Object.values(views).some(v => v.typed?.());
 
   async function reload(byItself) {
     if (reloading) return;
     reloading = true; reloadButton.setAttribute("aria-busy", "true");
     // a half-typed answer comes along; the rest of what you typed does not
-    const lost = () => !views.inbox.keep() || views.work.typed() || views.settings.typed();
+    const lost = () => !views.inbox.keep() || views.work.typed() || views.settings.typed() || ctx.discuss.typed();
     let there = true, agreed = false;
     const ready = () => !sending && (byItself ? !typing() && views.inbox.keep() : !lost() || agreed);
     // An app without a browser around it cannot leave an error page, so the last thing before loading is: is the

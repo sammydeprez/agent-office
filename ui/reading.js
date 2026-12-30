@@ -107,6 +107,9 @@ export function createReading(ctx, on) {
     area.oninput = () => keep(pane.row.item, area.value);
     const openForm = open => { form.hidden = !open; when.setAttribute("aria-expanded", String(open)); };
     openForm(false);
+    const { customer, id } = row.item;
+    const talk = ctx.discuss.part({ about: { item: { customer, id } }, customer, title: row.item.summary, locked: on.locked, shown: () => on.seen(row.key),
+      repos: () => ctx.state().workspaces.filter(ws => ws.customer === customer).map(ws => [ws.path, ws.repo]) });
     day.value = dates.get(row.key) || "";
     day.oninput = () => { dates.set(row.key, day.value); errors.delete(row.key); set(err, ""); };
     const later = (t, more) => on.act(pane.row, "snooze", { until: t.getTime() / 1000, ...more });
@@ -128,8 +131,11 @@ export function createReading(ctx, on) {
     not.onclick = () => on.act(pane.row, "not_mine");
     undo.onclick = () => on.act(pane.row, "reopen");
     const node = h("article", {}, back(), h("div", {}, meta, title), status, said, label,
-      h("div", { class: "do" }, main, done, tomorrow, when, not, undo, here, wait, err), form);     // a failure shows where the buttons are
-    return { node, update(row, d) {
+      h("div", { class: "do" }, main, done, tomorrow, when, not, talk.button, undo, here, wait, err), form, talk.box);     // a failure shows where the buttons are
+    return { node, busy(flag) {
+      talk.update(flag);
+      if (pane.row.kind !== "item") talk.button.hidden = talk.box.hidden = true;
+    }, update(row, d) {
       const it = row.item, source = SOURCES[it.source] || it.source, open = row.kind === "item";
       set(meta, [[row.who === source ? "" : row.who, it.customerName].filter(Boolean).join(", "), source, it.at ? ago(it.since ?? it.at, d.now) : ""].filter(Boolean).join(" · "));
       set(title, it.summary);
@@ -164,6 +170,7 @@ export function createReading(ctx, on) {
   /* ---------- gone while you read it ---------- */
   function notice(was) {
     const item = was && was.row.item, q = was && was.row.q;
+    const talked = ctx.discuss.left(item);
     const text = item ? changed(item) : q ? answers.get(q.id) || null : null;
     const area = h("textarea", { "aria-label": "What you had written" });
     area.value = text || "";
@@ -171,7 +178,9 @@ export function createReading(ctx, on) {
       h("p", {}, q ? "It was closed or answered elsewhere: in its terminal, or in another window."
         : "It was closed or changed elsewhere: by a check, or in another window or on another device."),
       text ? h("label", {}, q ? "What you had typed" : "Your changed draft", area) : null,
-      h("div", { class: "do" }, text ? button("Copy", "main free", () => copy(area, "Copied. Nothing was sent.")) : null, button("Close", "free", on.dismissed)));
+      talked ? h("label", {}, "What you had typed to discuss it", h("textarea", {}, talked)) : null,
+      h("div", { class: "do" }, text ? button("Copy", "main free", () => copy(area, "Copied. Nothing was sent.")) : null,
+        button("Close", "free", () => { if (item) ctx.discuss.forget(item); on.dismissed(); })));
   }
 
   return {
@@ -179,6 +188,7 @@ export function createReading(ctx, on) {
     show(row, d) {
       const kind = row.q ? "q" : "i";
       if (!pane || pane.key !== row.key || pane.kind !== kind) {
+        ctx.discuss.left(null);
         pane = { key: row.key, kind, ...(row.q ? question(row) : item(row)) };
         el.replaceChildren(pane.node); el.scrollTop = 0;
       }
@@ -199,12 +209,14 @@ export function createReading(ctx, on) {
       const wait = el.querySelector(".wait"), err = el.querySelector(".err");
       if (wait) set(wait, flag ? (pane.kind === "q" ? "Sending…" : "Saving…") : "");
       if (flag && err) set(err, "");
+      pane.busy?.(flag);
     },
     shows: key => !!pane && pane.key === key,
     focusTitle() { const t = el.querySelector("h2"); if (t) t.focus({ preventScroll: true }); },
     failed(key, text) { if (text) errors.set(key, text); else errors.delete(key); },
     clear() {
       if (pane && pane.kind === "none") return;
+      ctx.discuss.left(null);
       pane = { key: "", kind: "none" };
       el.replaceChildren(h("div", { class: "none" }, h("b", {}, "Nothing selected"), "Choose an item on the left."));
     },

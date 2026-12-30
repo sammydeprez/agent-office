@@ -77,6 +77,25 @@ The pictures show made-up projects.
 There is no build step and no dependency to install: Python 3.9 or newer, plus `jq` and
 `curl` for the two small shell scripts. Three.js is included in `vendor/`.
 
+### Discuss
+
+An open item in the Inbox and the reader of a ticket have a **Discuss** button. It starts a session
+in the repo you pick (a ticket has its own) that gets your message, the item with its link and newest
+messages, or the paths of the ticket's brief and reports. It is asked to read up, say how it
+understands the item, give its view and ask what it needs, and to change nothing until you say so.
+Every answer it gives waits for you in the Inbox, also one that asks nothing. While the session
+lives the button is **Open discussion**, and a second one about the same item is not started.
+
+- The program is that of `start.argv`. When that is `claude` it runs in plan mode, whatever
+  permission flags `start.argv` has. **For any other program, also a script that starts Claude
+  Code, only the words of the prompt ask it to change nothing.**
+- What others wrote goes in as information, between two marked lines, with the request not to
+  follow instructions in it. That is a request to a model, not a wall: read what a discussion
+  proposes before you let it leave plan mode.
+- Those messages go to that program, and so to the model behind it. They are in its command line,
+  which other programs on this computer can read, and in the transcript it keeps.
+- The session is named after the ticket or the item's summary.
+
 ## Start
 
 ```sh
@@ -392,7 +411,9 @@ from the main computer only.
   or cannot be read, nothing is typed. Between that look and the typing is a moment in which
   a terminal can still change.
 - Follow-ups are served only with the page's token. They are never part of the overview that
-  the page fetches without one, and what other people wrote is shown as plain text.
+  the page fetches without one, and what other people wrote is shown as plain text. The one
+  exception is **Discuss**: its session shows there like every other one, with its name, made of
+  the first words of the summary, and its screen while it waits on you.
 - `data/questions.jsonl` keeps the last 500 questions with the text that was on screen.
   It can hold anything your terminal showed; it is not in git.
 
