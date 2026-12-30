@@ -7,7 +7,8 @@
 - Folding screens: what you chose, typed in or have the focus in stays open when the screen folds, with
   "‹ Inbox" and Back. Opened in landscape, Inbox, Work and Settings stand in two halves around the fold.
 - With a finger everything to tap is at least 44 high, the four parts of the Inbox always fit, and on a
-  low screen the buttons of an item no longer stay over the text. Nothing changes with a mouse.
+  low screen the buttons of an item no longer stay over the text. With a mouse one thing changes:
+  a window made narrow keeps the item you chose open, as a fold does.
 - The page keeps clear of the side insets, and Settings, Advanced, shows the screen's measurements.
 - Restart the office after updating: the new page does not work with the old server.
 - Four views: Inbox, Office, Work and Settings, at the bottom on a phone. Old addresses such as

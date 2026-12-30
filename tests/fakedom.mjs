@@ -119,7 +119,7 @@ export function browser({ state, list, settings = () => null, ticket = () => nul
 
   const window = { listeners: [], addEventListener(type, f) { this.listeners.push([type, f]); } };
   const posted = [], history = { state: null, entries: [], pushState(s, t, url) { this.state = s; this.entries.push(url || "(item)"); if (url) location.hash = url; },
-    replaceState(s, t, url) { this.state = s; if (url) location.hash = url; }, back() {} };
+    replaceState(s, t, url) { this.state = s; if (url) location.hash = url; }, backs: 0, back() { this.backs++; } };
   const location = { hash, search: "?nolive", reload: () => { page.reloads++; } };
   const page = { document: doc, ids, window, history, location, posted, answer: { ok: true }, clock: 1_000_000, reloads: 0, got: [], heard: [], down: false, session };
   ids.reload.hidden = true;
@@ -161,6 +161,12 @@ export function browser({ state, list, settings = () => null, ticket = () => nul
       for (let at = blurs; at; at = at.parentNode) for (const f of at.listeners.focusout || []) f({ type: "focusout", target: blurs });
     }
     for (const f of widths) f({ matches: narrow }); page.fire("resize");
+  };
+  page.key = (key, target = doc.activeElement) => { for (const [t, f] of window.listeners) if (t === "keydown") f({ type: "keydown", key, target }); };
+  // another view by its link in the bottom bar, or an address: the browser says both popstate and hashchange
+  page.link = hash => {
+    history.state = null; location.hash = hash;
+    page.fire("popstate"); page.fire("hashchange");
   };
   page.type = (field, text) => {
     field.focus(); field.value = text; field.oninput?.({ target: field });

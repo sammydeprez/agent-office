@@ -10,7 +10,7 @@ main > .office { overflow: hidden; display: grid; grid-template-columns: minmax(
 .office aside > div:not(.who) > p.mid { padding: 0 8px 4px; }
 .office .line { display: grid; grid-template-columns: 8px minmax(0, 72px) minmax(0, 1fr) auto; gap: 10px; align-items: center; width: 100%; min-height: 40px;
   padding: 0 8px; border-radius: 9px; }
-.office .line:hover { background: var(--up); }
+@media (hover: hover) { .office .line:hover { background: var(--up); } }
 .office .line u { width: 8px; height: 8px; border-radius: 50%; text-decoration: none; background: var(--go); }
 .office .line.stopped u { background: var(--red); }
 .office .line strong, .office .line span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

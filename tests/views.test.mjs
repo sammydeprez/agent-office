@@ -1038,7 +1038,7 @@ test("folding_keeps_the_item_you_chose_or_typed_in_and_opens_no_other", async ()
     const focusStays = when => assert.ok(document.activeElement === had, `${what}${when}: the focus stays`);
     page.width(true);
     assert.deepEqual(pane(page), [stays, stays], what);
-    assert.deepEqual(page.history.entries, stays ? ["(item)"] : [], what);
+    assert.deepEqual(page.history.entries, [], what + ": a fold adds no entry, a tap does");
     assert.equal(draftArea(page).value, text, what);
     // a row goes behind the item, so its focus goes to the way back
     if (inList) assert.equal(document.activeElement.className, "back", what); else focusStays("");
@@ -1048,7 +1048,7 @@ test("folding_keeps_the_item_you_chose_or_typed_in_and_opens_no_other", async ()
     if (inList) assert.ok(document.activeElement === row(page), what + ": back on the row"); else focusStays(", unfolded");
     page.width(true);
     assert.deepEqual(pane(page), [stays, stays], what + ", folded again");
-    assert.equal(page.history.entries.length, stays ? 1 : 0, what + ": never a second entry");
+    assert.deepEqual(page.history.entries, [], what + ": still none");
   }
 });
 
@@ -1072,16 +1072,41 @@ test("the_list_keeps_its_top_row_when_the_rows_change_height", async () => {
   assert.equal(list.scrollTop, 250);
 });
 
+const paneTitle = page => page.view("inbox").querySelector(".read h2");
+const tapPane = page => page.click(paneTitle(page));
+
+test("after_a_fold_the_next_tap_or_key_adds_the_entry_for_back_once", async () => {
+  for (const gesture of [tapPane, page => page.key("a", draftArea(page))]) {
+    const page = await itemPage(drafted());
+    chosen(page, "Item 2"); later(page);
+    for (let i = 0; i < 3; i++) { page.width(true); page.width(false); }
+    page.width(true);
+    assert.deepEqual(page.history.entries, [], "no pile, and none without a tap");
+    gesture(page); gesture(page);
+    assert.deepEqual(page.history.entries, ["(item)"]);
+    page.width(false); page.width(true); gesture(page);
+    assert.deepEqual(page.history.entries, ["(item)"], "the one that is there will do");
+  }
+});
+
 test("back_after_folding_is_one_step_and_the_item_stays_closed", async () => {
-  for (const back of [page => press(page, page.view("inbox"), "‹ Inbox"), page => { page.history.state = null; page.fire("popstate"); }]) {
+  const cases = [
+    ["the button before any tap", async page => { await press(page, page.view("inbox"), "‹ Inbox"); }, 0, 0],
+    ["the button after a tap", async page => { tapPane(page); await press(page, page.view("inbox"), "‹ Inbox"); }, 1, 1],
+    ["the browser before any tap", page => { page.history.state = null; page.fire("popstate"); }, 0, 0],
+    ["the browser after a tap", page => { tapPane(page); page.history.state = null; page.fire("popstate"); }, 1, 0],
+    ["Esc, which is no reason to add one", page => { page.key("Escape"); }, 0, 0],
+  ];
+  for (const [what, back, entries, backs] of cases) {
     const page = await itemPage(drafted());
     chosen(page, "Item 2"); later(page);
     page.width(true);
-    assert.equal(page.history.state.office, "item");
     await back(page); later(page);
-    assert.deepEqual(pane(page), [false, false]);
+    if (what.startsWith("Esc")) { assert.deepEqual(page.history.entries, [], what); continue; }
+    assert.deepEqual(pane(page), [false, false], what);
+    assert.deepEqual([page.history.entries.length, page.history.backs], [entries, backs], what);
     page.width(false); page.width(true);
-    assert.deepEqual(pane(page), [false, false], "he closed it");
+    assert.deepEqual(pane(page), [false, false], what + ": he closed it");
   }
 });
 
@@ -1090,10 +1115,54 @@ test("folding_behind_another_view_opens_the_item_when_you_come_back", async () =
   chosen(page, "Item 2"); later(page);
   page.ctx.open("work"); later(page);
   page.width(true);
-  assert.deepEqual(page.history.entries, ["#work"], "no entry for a pane that is not shown");
   page.ctx.open("inbox"); later(page);
   assert.deepEqual(pane(page), [true, true]);
+  assert.deepEqual(page.history.entries, ["#work", "#inbox"]);
+  tapPane(page);
   assert.deepEqual(page.history.entries, ["#work", "#inbox", "(item)"]);
+});
+
+test("a_trip_by_the_bottom_bar_does_not_forget_what_you_chose_or_typed_in", async () => {
+  for (const does of [page => chosen(page, "Item 2"), page => { chosen(page, "Item 2"); later(page); page.type(draftArea(page), "half a reply"); }]) {
+    const page = await itemPage({ ...drafted(), phone: true });
+    does(page); later(page);
+    assert.deepEqual(pane(page), [true, true]);
+    page.link("#work"); await page.settle(); later(page);
+    page.width(false);
+    page.link("#inbox"); await page.settle(); later(page);
+    page.width(true);
+    assert.deepEqual(pane(page), [true, true]);
+  }
+});
+
+test("a_link_to_another_view_adds_no_entry_for_the_item", async () => {
+  const page = await itemPage(drafted());
+  chosen(page, "Item 2"); later(page);
+  page.width(true);
+  const link = document.createElement("a");
+  document.body.append(link);
+  page.click(link);
+  assert.deepEqual(page.history.entries, []);
+});
+
+test("after_a_fold_the_field_with_the_focus_is_brought_into_view", async () => {
+  const page = await itemPage({ ...drafted(), touch: true }), area = draftArea(page);
+  Object.assign(globalThis, { innerWidth: 951 });
+  area.focus();
+  for (const [width, narrow] of [[382, true], [951, false]]) {
+    area.scrolledTo = false;
+    globalThis.innerWidth = width;
+    page.width(narrow);
+    assert.equal(area.scrolledTo, true, `at ${width}`);
+  }
+  // opened upright and closed are both narrow: no line is crossed, but the screen did fold
+  globalThis.innerWidth = 669; page.width(true);
+  area.scrolledTo = false;
+  globalThis.innerWidth = 382; page.fire("resize");
+  assert.equal(area.scrolledTo, true);
+  area.scrolledTo = false;                          // only the height: a toolbar that slides away while you read
+  page.fire("resize");
+  assert.equal(area.scrolledTo, false);
 });
 
 test("the_parts_of_the_inbox_have_a_short_name_for_a_narrow_list", async () => {

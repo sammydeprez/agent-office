@@ -186,6 +186,20 @@ export function createApp(token, { loadRoom = url => import(url), build = "" } =
   addEventListener("hashchange", () => goTo(location.hash.slice(1)));
   addEventListener("resize", title);
 
+  /* ---------- a screen that folds ---------- */
+  // What you are typing in can end up under the bottom bar or above the top when the screen changes width.
+  const inView = () => {
+    if (!matchMedia("(pointer: coarse)").matches) return;
+    const at = document.activeElement;
+    if (at && ["TEXTAREA", "INPUT", "SELECT"].includes(at.tagName)) at.scrollIntoView({ block: "nearest" });
+  };
+  matchMedia("(max-width: 820px)").addEventListener("change", inView);        // after the views have moved
+  let width = globalThis.innerWidth;
+  addEventListener("resize", () => {             // opened upright to closed crosses no line; a height alone is not a fold
+    if (globalThis.innerWidth !== width) inView();
+    width = globalThis.innerWidth;
+  });
+
   /* ---------- light and dark ---------- */
   const light = matchMedia("(prefers-color-scheme: light)");
   light.addEventListener("change", () => {

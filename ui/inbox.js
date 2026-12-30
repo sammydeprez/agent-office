@@ -157,16 +157,24 @@ export function createInbox(ctx) {
 
   /* ---------- on a phone the item lies over the list, which stays where it was ---------- */
   if (history.state && history.state.office) history.replaceState(null, "");      // after a reload no item is open
-  function openPane(focus = true) {
+  // after Back from another view the entry of the item before is still there: a second one would need two Backs
+  const entry = () => { if (!(history.state && history.state.office === "item")) history.pushState({ office: "item" }, ""); };
+  // A fold is not a tap, and WebKit's Back skips an entry that a page adds without one. So a fold opens the item with
+  // no entry of its own; the next tap or key adds it, once. Not one that leaves the item: that needs none.
+  let owed = false;
+  for (const type of ["click", "keydown"]) window.addEventListener(type, e => {
+    if (!owed || el.hidden || e.key === "Escape" || e.target?.closest?.("a, .back")) return;
+    owed = false; entry();
+  }, true);
+  function openPane({ focus = true, fold = false } = {}) {
     if (!phone.matches || el.classList.contains("open")) return;
-    // after Back from another view the entry of the item before is still there: a second one would need two Backs
-    if (!(history.state && history.state.office === "item")) history.pushState({ office: "item" }, "");
+    if (fold) owed = true; else entry();
     el.classList.add("open"); list.inert = true;
     if (focus) reading.focus();
   }
   function shut() {
     if (!el.classList.contains("open")) return;
-    el.classList.remove("open"); list.inert = false;
+    el.classList.remove("open"); list.inert = false; owed = false;
     const row = selected && rowEls.get(selected.key);
     if (row && row.isConnected) row.focus({ preventScroll: true });
     blurred = null;                            // closed by you, which is not the fold taking the focus
@@ -179,12 +187,14 @@ export function createInbox(ctx) {
   }
   addEventListener("popstate", () => {
     if (history.state && history.state.office === "item") return;
-    if (el.classList.contains("open")) picked = "";
+    // Back from the item forgets that you chose it; a link to another view, which the browser tells the same way, does not
+    if (el.classList.contains("open") && location.hash.startsWith("#inbox")) picked = "";
     shut();
   });
 
   /* ---------- folding and unfolding ---------- */
   // What you chose, typed in or have the focus in stays in front of you. What was only shown to you does not open.
+  // A window made narrow with a mouse counts as a fold: the chosen item stays.
   // Chrome sometimes takes the focus from the pane that goes out of sight before the page hears of the new width.
   // On a phone a pane that is not open has no focus to lose, so such a loss is the fold's.
   reading.el.addEventListener("focusout", e => { blurred = phone.matches && !el.classList.contains("open") ? e.target : null; });
@@ -192,7 +202,7 @@ export function createInbox(ctx) {
     const back = document.activeElement === document.body && blurred, at = back || document.activeElement;
     blurred = null;
     if (!selected || at === box || !(picked === selected.key || reading.el.contains(at))) return;
-    openPane(list.contains(at));               // the focus moves only when the list, which goes behind the item, had it
+    openPane({ fold: true, focus: list.contains(at) });     // the focus moves only when the list, which goes behind the item, had it
     if (back) back.focus({ preventScroll: true });
   }
   // wide again: the list and the item stand side by side, and the focus stays where it is
@@ -200,7 +210,7 @@ export function createInbox(ctx) {
     folded = false; blurred = null;
     if (!el.classList.contains("open")) return;
     const onBack = document.activeElement?.matches(".back");
-    el.classList.remove("open"); list.inert = false;
+    el.classList.remove("open"); list.inert = false; owed = false;
     if (onBack && selected) rowEls.get(selected.key)?.focus({ preventScroll: true });
   }
   // the row at the top of the list stays there, though folding changes the height of the rows

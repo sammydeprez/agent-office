@@ -16,7 +16,7 @@
 .session, .ticket { display: grid; gap: 2px 12px; align-items: center; width: 100%; min-height: 44px; padding: 4px 4px; border-top: 1px solid var(--line); }
 .session { grid-template-columns: 8px 160px minmax(0, 1fr) auto; }
 .ticket { grid-template-columns: 8px 110px minmax(0, 1fr) minmax(0, 40%) 92px; }
-.session:hover, .ticket:hover { background: var(--up); }
+@media (hover: hover) { .session:hover, .ticket:hover { background: var(--up); } }
 .session :is(strong, .says, small), .ticket :is(b, span.ttl, span.who) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .work strong { font-weight: 600; }
 .session small, .ticket small { font-size: 13px; color: var(--mid); white-space: nowrap; text-align: end; }
@@ -119,9 +119,14 @@
 /* opened in landscape: sessions left of the fold, tickets right of it, and a ticket is read on the right */
 @media (pointer: coarse) and (min-width: 821px) and (max-width: 1100px) {
   .work .wrap { display: grid; grid-template-columns: var(--half) minmax(0, 1fr); grid-template-rows: auto auto auto 1fr; max-width: none; padding-inline: 0; }
-  .work .wrap > * { grid-column: 1; padding-inline: 20px; }
+  .work .wrap > * { grid-column: 1; }
+  .work .wrap > :not(.reader) { padding-inline: 20px; }      /* the reader keeps its own, which are the safe area */
   .work .wrap > .tickets { grid-column: 2; grid-row: 1 / span 4; }
   .work .wrap > .history { grid-column: 1 / -1; }
   .reader { margin: 0 0 0 auto; width: 50vw; max-width: none; height: 100dvh; max-height: 100dvh; border-width: 0 0 0 1px; border-radius: 0;
     padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) 0; }
+}
+/* low: the header has no room for the plan limits, as on a phone */
+@media (pointer: coarse) and (max-height: 480px) {
+  .work .limits { display: block; }
 }

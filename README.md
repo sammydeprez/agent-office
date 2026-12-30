@@ -392,7 +392,8 @@ After an update of the office that changes how the app sits on the screen (the s
 top, for one), remove the icon and add it again once: iOS reads that only when the icon is made.
 
 **Touch and folding screens.** With a finger everything to tap is at least 44 points high. When a
-screen folds, what you were reading or typing stays in front of you. Opened in landscape (821 to
+screen folds, what you were reading or typing stays in front of you; so does the item you chose when
+you make a window narrow with a mouse. Opened in landscape (821 to
 1100 wide), the Inbox, Work and Settings stand in two halves, one on each side of the fold. When
 something sits wrong on a device, **Settings**, **Advanced**, **Screen** says what the screen
 gives the page; send a picture of it. Nothing is sent from there.
