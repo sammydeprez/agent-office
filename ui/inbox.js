@@ -4,7 +4,7 @@
 import { h, age, dayClock, place, once } from "./dom.js";
 import { SOURCES, GROUPS } from "../followups.js";
 import { createReading } from "./reading.js";
-import { aboutOf } from "./discuss.js";
+import { aboutOf, lineOf } from "./discuss.js";
 import { createDrafts } from "./drafts.js";
 import { guard } from "./guard.js";
 
@@ -49,7 +49,7 @@ export function rows(d, lists, part, customer, search) {
   // a discussion goes by what it is about: its session's name is cut off, and its question says little next to another one
   const asked = q => {
     const about = aboutOf(d, lists, q.address);
-    return { key: "q:" + q.id, kind: q.ask ? "agent" : "told", who: about ? about.who : q.name, text: about ? "Discussion: " + about.text : q.title,
+    return { key: "q:" + q.id, kind: q.ask ? "agent" : "told", who: about ? about.who : q.name, text: about ? lineOf(about, q) : q.title,
              ts: q.askedAt, customer: q.customer || "", customerName: nameOf(q.customer), q, about };
   };
   const of = (kind, item, what) => ({ key: `i:${item.customer}:${item.id}`, kind, who: item.author || SOURCES[item.source] || item.source,

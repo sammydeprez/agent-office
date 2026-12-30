@@ -26,7 +26,7 @@ import server  # noqa: E402
 from pm import config, run, store  # noqa: E402
 
 
-REAL_TERMINALS, REAL_HC = server.herdr_terminals, server.hc
+REAL_TERMINALS, REAL_HC, REAL_SCREEN = server.herdr_terminals, server.hc, server.read_screen
 
 
 def setUpModule():
@@ -210,6 +210,38 @@ class AnswerTest(unittest.TestCase):
         self.assertEqual(read(prompt, said(9), ["", "\u276f And now?", ""], said(100), box), said(100))
         self.assertEqual(read(prompt, said(400), box), said(400)[-300:])
         self.assertEqual(read(["no mark at all"], box), ["no mark at all"])
+
+    def test_the_history_is_read_once_per_finished_turn(self):
+        # such a read may scroll the session under your eyes
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        path, clock = Path(folder) / "questions.jsonl", iter(range(1000, 10 ** 6, 5))
+
+        def looks(q, answers, turn=1, talks=("t1",)):          # 10 minutes of looks; the lines asked for, and what shows then
+            asked_for = []
+
+            def hc(*args, **more):
+                asked_for.append(int(args[args.index("--lines") + 1]))
+                return answers.pop(0) if answers and asked_for[-1] else (0, json.dumps({"text": "\u25cf " + ("All of it." if asked_for[-1] else "The end.")}), "")
+            with mock.patch.object(server, "hc", hc), mock.patch.object(server, "read_screen", REAL_SCREEN):
+                for _ in range(120):
+                    q.talks = set(talks)
+                    q.sync([{"address": "t1", "name": "talk", "agent": "claude", "status": "done", "turn": turn}], next(clock))
+            shown = next(i["screen"] for i in q.items if i["status"] == "open")
+            return [n for n in asked_for if n], len(asked_for), shown
+        q, failed, empty = server.Questions(path), (1, "", "no"), (0, json.dumps({"text": ""}), "")
+        self.assertEqual(looks(q, []), ([600], 1, "\u25cf All of it."))
+        self.assertEqual(looks(q, [], turn=2), ([600], 1, "\u25cf All of it."))
+        self.assertEqual(looks(q, [failed, empty], turn=3), ([600] * 3, 3, "\u25cf All of it."))
+        # never: then what the screen shows has to do
+        history, _, shown = looks(q, [failed] * 9, turn=4)
+        self.assertEqual((history, shown), ([600] * 4, "\u25cf The end."))
+        # an ordinary session until it is known as a discussion, and after a restart
+        history, reads, shown = looks(q, [], turn=5, talks=())
+        self.assertEqual((history, shown), ([], "\u25cf The end."))
+        self.assertGreater(reads, 20)
+        self.assertEqual(looks(q, [], turn=5), ([600], 1, "\u25cf All of it."))
+        self.assertEqual(looks(server.Questions(path), [], turn=5), ([600], 1, "\u25cf All of it."))
 
 
 class QuestionsTest(unittest.TestCase):
@@ -2188,6 +2220,17 @@ class DiscussTest(OfficeOverHttp):
         self.comes_up, self.answer = True, None
         self.assertTrue(self.discuss(item=item)["ok"])
         self.assertEqual([a[a.index("--name") + 1] for a in self.runs[-3:]], ["discuss-lost-one"] * 3)
+        # tried again just before it would be forgotten: the time starts over
+        self.comes_up, self.answer, item, now = False, late, self.item(key="e", summary="Edge one"), time.time
+        self.discuss(item=item)
+        with mock.patch.object(server.time, "time", lambda: now() + server.TALK_WAIT - 10):
+            self.discuss(item=item)
+        with mock.patch.object(server.time, "time", lambda: now() + server.TALK_WAIT + 5):
+            self.fresh()
+            self.live.append({**self.live[0], "address": "t52", "name": "discuss-edge-one"})
+            started = len(self.runs)
+            self.assertEqual(self.discuss(item=item)["address"], "t52")
+            self.assertEqual(len(self.runs), started)
 
     def test_no_error_shows_the_command_or_the_prompt(self):
         item = self.item()

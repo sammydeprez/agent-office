@@ -24,6 +24,9 @@ export function aboutOf(d, lists, address) {
   return found ? { item, who: found.author || SOURCES[found.source] || found.source, text: found.summary } : null;
 }
 
+// its line in a list: one that is stopped on a prompt needs more than a reply
+export const lineOf = (about, q) => `Discussion${q.kind === "blocked" ? ", needs your OK" : ""}: ${about.text}`;
+
 export function createDiscuss(ctx) {
   const forms = new Map();                   // item or ticket -> what its form holds, kept while the page is open
   let gone = "";                             // the item that closed while you read it: what you typed for it still shows

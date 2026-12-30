@@ -17,7 +17,7 @@ test("a_stopped_agent_leads_to_its_question_and_is_listed_once", () => {
   // a session that finished without asking is not stopped
   assert.deepEqual(got.stopped.map(r => [r.name, r.id || ""]), [["t1", "a"], ["t5", "b"], ["Vera", ""]]);
   // a discussion goes by its ticket or person
-  const talk = panel({ agents: [], questions: { open: [q("a", "t1")] }, workspaces: [{ path: "/w/shop", tickets: [{ id: "SHOP-1", title: "Faster checkout" }] }],
+  const talk = panel({ agents: [], questions: { open: [q("a", "t1"), { ...q("b", "t1"), kind: "blocked" }] }, workspaces: [{ path: "/w/shop", tickets: [{ id: "SHOP-1", title: "Faster checkout" }] }],
     discussions: [{ address: "t1", name: "discuss-shop-1", ticket: { ws: "/w/shop", id: "SHOP-1" } }] });
-  assert.deepEqual(talk.stopped.map(r => [r.name, r.text]), [["SHOP-1", "Discussion: Faster checkout"]]);
+  assert.deepEqual(talk.stopped.map(r => [r.name, r.text]), [["SHOP-1", "Discussion: Faster checkout"], ["SHOP-1", "Discussion, needs your OK: Faster checkout"]]);
 });

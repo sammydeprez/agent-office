@@ -1262,6 +1262,9 @@ def session_now(address, seen):
     return t, ""
 
 
+ANSWER_TRIES = 4       # the first read of a discussion's answer, and three more when it gives nothing
+
+
 class Questions:
     """A terminal that is blocked, or has finished its turn, is a question for the user.
     Each one is logged once, with the screen it showed and how it was answered."""
@@ -1270,6 +1273,7 @@ class Questions:
         self.path, self.items, self.prev, self.screen_at = path, [], {}, {}
         self.type_in = None            # what answer() types with instead of Herdr: only the demo sets it
         self.talks = set()             # the addresses of living discussions: there every finished turn is for you
+        self.answers = {}              # key of a discussion's finished turn -> how often its history was read, or "read"
         self.started, self.hooked, self.waiting = False, set(), {}     # waiting: address -> key, at the last look
         try:
             self.items = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
@@ -1286,9 +1290,17 @@ class Questions:
     def wants(self, item):
         return item["address"] in self.talks or wants_answer(item)
 
-    def look(self, address, kind, tool):
+    def look(self, key, address, kind, tool):
+        """What a question shows by now; "" for nothing new. Reading the history can scroll the session, and a finished
+        answer does not change: so a discussion's is read once, and again only when that gave nothing."""
+        tries = self.answers.get(key, 0)
         if kind == "reply" and address in self.talks:
-            return read_answer(address, tool)
+            if tries == "read":
+                return ""
+            if tries < ANSWER_TRIES:
+                screen = read_answer(address, tool)
+                self.answers[key] = "read" if screen.strip() else tries + 1
+                return screen
         return read_screen(address, kind == "reply", tool)
 
     def ask(self, about, screen, now, on_new):
@@ -1335,7 +1347,7 @@ class Questions:
                 new = bool(screen) and (next_prompt(known[-1]["screen"], screen) or now - known[-1]["answeredAt"] > 20 and not busy)
             if new:
                 if screen is None:
-                    screen = t["msg"] if "msg" in t else self.look(t["address"], kind, t.get("agent"))
+                    screen = t["msg"] if "msg" in t else self.look(key, t["address"], kind, t.get("agent"))
                 self.ask({"key": key, "address": t["address"], "name": t.get("name") or t.get("where") or t["address"],
                           "where": t.get("where"), "cwd": t.get("cwd"), "kind": kind, "tool": t.get("agent"),
                           "viewOnly": "msg" in t},    # known from a hook only: there is no terminal here to type into
@@ -1351,7 +1363,7 @@ class Questions:
                 pass                   # no screen to read: the hook gave us the message
             elif now - self.screen_at.get(i["key"], 0) > 20:
                 self.screen_at[i["key"]] = now
-                screen = self.look(i["address"], i["kind"], i.get("tool"))
+                screen = self.look(i["key"], i["address"], i["kind"], i.get("tool"))
                 if screen and screen != i["screen"]:
                     if i["kind"] == "blocked" and asked(i["screen"])[1] and next_prompt(i["screen"], screen):
                         # the one shown was answered in the terminal, and this is another question
@@ -1898,7 +1910,7 @@ class State:
                 name = known["name"] if known else discuss_name(
                     words, {t.get("name") for t in terminals} | {d["name"] for d in self.discussions})
                 # remembered before it starts: whoever looks at the terminals meanwhile knows it as a discussion
-                self.keep_talk({**about, "address": None, "name": name, "at": known["at"] if known else time.time()})
+                self.keep_talk({**about, "address": None, "name": name, "at": time.time()})
             prompt = discuss_prompt(text, *rest, secrets.token_hex(8))
             code, out, err = (self.run_in or hc)(
                 "run", "--bg", "--no-parent", "--no-notify", "--name", name, "--json", "--cwd", ws_path, "--",

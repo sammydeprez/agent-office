@@ -684,6 +684,10 @@ test("a_discussion_goes_by_what_it_is_about", async () => {
   assert.deepEqual(inbox.querySelectorAll(".row").slice(0, 5).map(r => [r.querySelector("strong").textContent, r.querySelector("span").textContent]), [
     ["Ann", "Discussion: Item 1"], ["Ann", "Discussion: Item 2"], ["A-1", "Discussion: Ticket A-1"],
     ["discuss-t5", "Waits for your reply"], ["discuss-t6", "Waits for your reply"]]);
+  // one that is stopped waits for your OK, not for a reply
+  await page.next(d => ({ ...d, questions: { history: [], open: d.questions.open.map(q => (q.address === "t3" ? { ...q, kind: "blocked" } : q)) } }));
+  assert.equal(inbox.querySelectorAll(".row")[1].querySelector("span").textContent, "Discussion, needs your OK: Item 2");
+  await page.next(asked);
   chosen(page, "Discussion: Item 2");
   const read = inbox.querySelector(".read");
   assert.equal(read.querySelector(".about").textContent, "About: Item 2");

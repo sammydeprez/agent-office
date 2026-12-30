@@ -6,7 +6,7 @@
 import { h, age, ago, once, prefs } from "./dom.js";
 import { forCustomer } from "../followups.js";
 import { where } from "./history.js";
-import { aboutOf } from "./discuss.js";
+import { aboutOf, lineOf } from "./discuss.js";
 
 const STATE_TEXT = { working: "Working", blocked: "Needs you", recent: "Just wrote a report", present: "Terminal open", away: "On a break" };
 const tickets = a => [...new Set(a.now.map(e => e.ticket))].join(", ");
@@ -17,7 +17,7 @@ export function panel(d, lists) {
   const asked = d.questions.open.filter(q => q.ask).sort((a, b) => a.askedAt - b.askedAt);
   const stopped = asked.map(q => {
     const about = aboutOf(d, lists, q.address);
-    return { name: about ? about.who : q.name, text: about ? "Discussion: " + about.text : q.title, id: q.id, ts: q.askedAt };
+    return { name: about ? about.who : q.name, text: about ? lineOf(about, q) : q.title, id: q.id, ts: q.askedAt };
   });
   const waits = new Set(asked.map(q => q.address));
   for (const a of d.agents) if (a.state === "blocked" && !a.now.some(e => waits.has(e.address))) stopped.push({ name: a.name, agent: a.name, text: tickets(a) });
