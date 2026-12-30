@@ -17,10 +17,10 @@ OVERLAP = 3600
 PAGE = 200                  # items in one answer, and ids in one question
 PAGES, SCAN = 50, 120       # pages and seconds that one run spends on looking for items that I created
 OPEN = {"backlog": "new", "in-progress": "indeterminate", "testing": "indeterminate"}       # status -> category in rules.py
-GUID = r"[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}"
-THREAD = re.compile(r"([0-9]{1,10})/(%s)" % GUID)
-MENTION = re.compile(r"@[<\[({]?(%s)[>\])}]?" % GUID)
+THREAD = re.compile(r"([0-9]{1,10})/(%s)" % devcenter.GUID)
+MENTION = re.compile(r"@[<\[({]?(%s)[>\])}]?" % devcenter.GUID)
 INCOMPLETE = "Items that you created long ago can be missing. The next check goes on with them"
+UNSURE = "Dev Center could not say for every item whether it waits on you. What was known stays, and the next check asks again"
 # what is said when Dev Center gives no reason
 WHY = {"manual": "a person has to do this", "missing-access": "this needs access that you may have", "failed": "a check failed"}
 
@@ -42,18 +42,30 @@ def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tup
                     items[center.thread(item)] = item
         found, board = center.board(was)
         items.update((center.thread(item), item) for item in found)
-        follow = [t for t in dict.fromkeys((*was.get("created", ()), *known)) if THREAD.fullmatch(t) and t not in items]
+        his, waited = was.get("his", ()), was.get("waits", ())
+        follow = [t for t in dict.fromkeys((*his, *waited, *known)) if THREAD.fullmatch(t) and t not in items]
         there = center.by_id(follow)
+        # what waited on me and does not any more is asked once more: the service can fail to work that out,
+        # and then answers as if nothing waits
+        there.update(center.by_id([t for t in waited if t in items and not center.off.get(t)]))
         items.update(there)
         records = [center.archived(t, now) for t in follow if t not in there]
         for thread, item in items.items():
-            records += center.records(thread, item, since)
-        mine = [t for t, i in items.items() if center.is_me(i["createdBy"]) and i["status"] in OPEN]
-        return records, json.dumps({"at": now, "created": mine, **board}), {"incomplete": INCOMPLETE} if "rest" in board else {}
+            # one that was not mine in the last run: nobody has read what was said in it before
+            records += center.records(thread, item, since if thread in his else min(since, now - FIRST))
+        unsure = [t for t in center.doubt if t not in center.off]
+        if unsure:          # what waits on me can be among what was passed: the board is read again from there
+            board = {key: was[key] for key in ("updated", "rest") if key in was}
+        wrong = [text for text, so in ((UNSURE, unsure), (INCOMPLETE, "rest" in board)) if so]
+        waits = [r["thread"] for r in records if r["kind"] == "ask"] + [t for t in waited if t in unsure]
+        mine = [t for t, i in items.items() if center.mine_and_open(i)]
+        return records, json.dumps({"at": now, "his": mine, "waits": waits, **board}), \
+            {"unsure": unsure, **({"incomplete": ". ".join(wrong)} if wrong else {})}
 
 
 def _position(text):
-    """at: the time of the last run. created: threads of my open items. updated: up to where the board was read.
+    """at: the time of the last run. his: threads of my open items in it. waits: threads of what waited on me,
+    also when I finished that here. updated: up to where the board was read.
     rest: [offset, time of change, time to stop at or None] where looking for what I created stopped, when it is
     not finished."""
     try:
@@ -68,6 +80,7 @@ class _Center:
         self.url = setting(customer, "devcenter", "url").rstrip("/")
         self.me = my_id(customer, "devcenter")          # before the renewal: that costs a refresh token
         self.session = devcenter.renew(customer)
+        self.off, self.doubt = {}, {}       # thread -> handOff or None; threads that were in an answer without them
 
     def is_me(self, person):
         return isinstance(person, str) and person.lower() == self.me.lower()
@@ -77,7 +90,10 @@ class _Center:
         return self.me if self.is_me(person) else person or ""
 
     def acts(self, item):
-        return (item.get("handOff") or {}).get("viewerActs") is True
+        return (self.off.get(self.thread(item)) or {}).get("viewerActs") is True
+
+    def mine_and_open(self, item):
+        return item["status"] in OPEN and any(self.is_me(item[who]) for who in ("assignedToPersonGuid", "testerPersonGuid", "createdBy"))
 
     def thread(self, item):
         thread = "%d/%s" % (item["itemNumber"], item["workItemId"])
@@ -88,7 +104,24 @@ class _Center:
     def page(self, arguments, offset):
         """(items, how many there are in all). Without a limit the service gives 50."""
         got = self.session.call("dev_center_list_work_items", {**arguments, "limit": PAGE, "offset": offset})
+        self.hand_offs(got["items"])
         return got["items"], got["total"]
+
+    def hand_offs(self, items):
+        """Keeps why each item waits. When the service fails to work that out it does so for a whole answer, and
+        says null as if nothing waits. A task, and what is held for a person, always has a reason: without one
+        none of that answer counts."""
+        live = [i for i in items if i["status"] in OPEN]
+        failed = any("handOff" not in i or i["handOff"] is None and (
+            i.get("kind") == "task" or i["status"] == "backlog" and i.get("triageState") == "ready-for-human") for i in live)
+        for item in live:
+            thread, off = self.thread(item), item.get("handOff")
+            if off or not failed:
+                self.off[thread] = off
+            else:
+                self.doubt[thread] = True
+                if not self.off.get(thread):
+                    self.off.pop(thread, None)
 
     def pages(self, arguments):
         found = []
@@ -189,8 +222,10 @@ class _Center:
 
     def ask(self, thread, item):
         """[what waits on me in this item], as Dev Center says it."""
-        off = item.get("handOff") or {}
+        off = self.off.get(thread) or {}
         asked = off.get("state") == "decision"
+        if off.get("state") == "manual" and self.is_me(item["assignedToPersonGuid"]):
+            return []                   # that I have to do it is what the to-do says
         if not self.acts(item) and not (asked and self.is_me(item["createdBy"])):
             return []
         text, ts, rounds = off.get("why") or WHY.get(off.get("state"), "this waits on you"), item["updatedAt"], []
@@ -206,16 +241,13 @@ class _Center:
                 "\n\n".join("\n".join([*([ask["title"]] if more else []), ask["body"], *("- " + o["label"] for o in ask["options"])])
                             for ask in questions)
         return [{"source": "devcenter", "key": "#%d/ask" % item["itemNumber"], "thread": thread, "kind": "ask", "author": "",
-                 "mine": False, "ts": ts, "link": self.link(thread), "text": self.readable(text.strip(), {}),
+                 "mine": False, "ts": ts, "link": self.link(thread), "text": self.readable(text.strip()),
                  "data": {"state": off.get("state"), "rounds": [r["roundId"] for r in rounds]}}]
 
     def comments(self, thread, item, since):
         """The comments that were written or edited since then. What the software factory and the system write
         counts only when it mentions me."""
         said = self.session.call("dev_center_list_comments", {"workItemId": item["workItemId"]})["comments"]
-        names = {str(c["createdBy"]).lower(): c["authorName"] for c in said}
-        names.update({str(item[who]).lower(): item[name] for who, name in (
-            ("assignedToPersonGuid", "assigneeName"), ("testerPersonGuid", "testerName"), ("createdBy", "creatorName")) if item[name]})
         records = []
         for c in said:
             called, person = any(self.is_me(m) for m in c["mentions"]), c["authorKind"] == "person"
@@ -223,17 +255,15 @@ class _Center:
                 continue
             if not re.fullmatch(r"[0-9A-Za-z-]{1,64}", c["commentId"]):
                 raise ValueError("not a comment id")
-            text = self.readable(c["body"], names)
+            text = self.readable(c["body"])
             if called and "@you" not in text:       # the text has only a name, and whose it is stands beside it
-                text += "\n(mentions you)"
+                text += "\n@you"
             records.append({"source": "devcenter", "key": "#%d/comment/%s" % (item["itemNumber"], c["commentId"]), "thread": thread,
                             "kind": "message", "author": c["authorName"] or "", "mine": person and self.is_me(c["createdBy"]),
                             "ts": c["createdAt"], "link": "%s#work-item-comment-%s" % (self.link(thread), c["commentId"]),
                             "text": text, "data": {}})
         return records
 
-    def readable(self, text, names):
-        """With a name where a mention is an id."""
-        def name(found):
-            return "@" + ("you" if self.is_me(found.group(1)) else names.get(found.group(1).lower()) or "someone")
-        return MENTION.sub(name, text)
+    def readable(self, text):
+        """Without ids. No names: who is known changes from run to run, and so would an old message."""
+        return MENTION.sub(lambda found: "@you" if self.is_me(found.group(1)) else "@someone", text)

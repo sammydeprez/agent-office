@@ -142,10 +142,11 @@ def save_secret(customer: str, name: str, value: str) -> None:
     check_id(customer)
     check_id(name, "secret name")
     service = "agent-office-%s-%s" % (customer, name)
+    user = getpass.getuser()
     command = "add-generic-password -U -a %s -s %s -w %s\n" % tuple(
-        '"%s"' % text.replace("\\", "\\\\").replace('"', '\\"') for text in (getpass.getuser(), service, value))
+        '"%s"' % text.replace("\\", "\\\\").replace('"', '\\"') for text in (user, service, value))
     saved = False
-    if value.isascii() and value.isprintable() and len(command) < 4000:         # `security -i` cuts a longer line
+    if value.isascii() and value.isprintable() and user.isprintable() and len(command) < 4000:         # `security -i` cuts a longer line
         try:
             subprocess.run(["security", "-i"], input=command, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
             saved = secret(customer, name) == value         # how it ends says little: it is asked back

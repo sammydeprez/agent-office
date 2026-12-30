@@ -137,6 +137,7 @@ def _failed(store, now, name, wrong, result, position=None):
 def _save(customer, store, now, name, records, position, meta):
     """Everything one source returned, and only then its position. Returns how many records are new. A source
     that could not read everything says so in meta "incomplete": it worked, but the page must not call it ok.
+    "unsure" in meta: threads of which it is not known whether they still wait on the user.
     Board rows are not saved, see _board_items."""
     kinds = {kind: [r for r in records if r["kind"] == kind] for kind in ("message", "reply", "ticket", "mr", "ask")}
     new = sum(store.record(r["source"], r["key"]) is None for found in kinds.values() for r in found)
@@ -145,9 +146,9 @@ def _save(customer, store, now, name, records, position, meta):
     me, earlier = customer["me"].get(name), store.sources().get(name, {})
     rules.tickets(store, kinds["ticket"], earlier.get("ok_at") is not None, now, str(me) if me else None)
     rules.merge_requests(store, kinds["mr"], now)
-    rules.asks(store, name, kinds["ask"], {r["thread"] for r in kinds["ticket"]})
+    rules.asks(store, name, kinds["ask"], {r["thread"] for r in kinds["ticket"]} - set(meta.get("unsure", ())))
     for key, value in meta.items():
-        if key != "incomplete":
+        if key not in ("incomplete", "unsure"):
             store.set_meta(key, value)
     store.source_ok(name, position, now)
     if meta.get("incomplete"):

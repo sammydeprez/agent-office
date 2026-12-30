@@ -864,6 +864,11 @@ test("a_card_says_per_customer_what_is_set_up_and_whether_it_works", async () =>
   const other = await cards({ list: id => { const l = cardList(id); if (id === "globex") l.sources[2] = source("devcenter", { error: spent, failedSince: NOW - 60 }); return l; },
     settings: id => { const c = cardOf(id); if (id === "globex") c.sources[2].key = "there"; return c; } });
   assert.match(said(other, "Dev Center", 1).join(), /^failed since .*needs a new sign-in/);
+  const unsaved = "cannot save agent-office-globex-devcenter in the Keychain";
+  const stuck = await cards({ list: id => { const l = cardList(id); if (id === "globex") l.sources[2] = source("devcenter", { error: unsaved, failedSince: NOW - 60 }); return l; },
+    settings: id => { const c = cardOf(id); if (id === "globex") c.sources[2].key = "there"; return c; } });
+  assert.match(said(stuck, "Dev Center", 1)[0], /^failed since .*cannot save agent-office-globex-devcenter in the Keychain$/);
+  assert.equal(said(stuck, "Dev Center", 1)[1], "Unlock the login keychain on the Mac of the office, then press Refresh in the Inbox.");
 });
 
 test("a_change_of_a_setting_is_kept_until_it_is_saved_or_cancelled", async () => {

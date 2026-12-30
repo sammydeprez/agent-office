@@ -23,6 +23,7 @@ Sends notifications to the devices where you turned them on (push.py), and to nt
 import argparse
 import calendar
 import contextlib
+import fcntl
 import hashlib
 import itertools
 import json
@@ -118,17 +119,23 @@ def roster_listing():
 
 
 def write_config(path, change):
-    """Applies `change` to the content of config.json and saves it, keeping every other key."""
+    """Applies `change` to the content of config.json and saves it, keeping every other key. The lock on its
+    folder is for the sign-in, which is another process: what both change at the same time is kept."""
+    folder = os.open(str(path.parent), os.O_RDONLY)
     try:
-        data = json.loads(path.read_text()) if path.is_file() else {}
-    except ValueError:
-        return False, "config.json is not valid JSON; fix it by hand first."
-    change(data)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    tmp.chmod(0o600)
-    tmp.replace(path)
-    return True, ""
+        fcntl.flock(folder, fcntl.LOCK_EX)
+        try:
+            data = json.loads(path.read_text()) if path.is_file() else {}
+        except ValueError:
+            return False, "config.json is not valid JSON; fix it by hand first."
+        change(data)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        tmp.chmod(0o600)
+        tmp.replace(path)
+        return True, ""
+    finally:
+        os.close(folder)
 
 
 def save_templates(entries, path=None):
@@ -3255,7 +3262,7 @@ def demo_customers(state):
                     store.put(record)
                     store.add_item(part, summary, key, [record], by="rule", group=group)
                 for part, group, number, ago, summary, text in DEMO_WORK_ITEMS:
-                    record = {"source": "devcenter", "key": "#%d/%s" % (number, part), "thread": str(number), "kind": "ticket", "author": "Erin",
+                    record = {"source": "devcenter", "key": "#%d/%s" % (number, part), "thread": str(number), "kind": "ticket", "author": "" if part == "waiting_on_you" else "Erin",
                               "mine": False, "ts": now - ago * 3600, "text": text, "data": {}, "link": "https://devcenter.example/%d" % number}
                     store.put(record)
                     store.add_item(part, summary, str(number), [record], by="rule", group=group)

@@ -149,7 +149,7 @@ export function createCustomers(ctx) {
       if (jira.okAt == null) return [["Not compared: Jira was not read yet.", "mid"]];
     }
     // an error about the key is old news once the key is there: only a check can clear it
-    if (s.key === "there" && /Keychain/.test(s.error) && !/server\.py sign-in/.test(s.error)) return [[there(SOURCES[s.name] || s.name), "mid"]];
+    if (s.key === "there" && /Keychain/.test(s.error) && !/server\.py sign-in|cannot save/.test(s.error)) return [[there(SOURCES[s.name] || s.name), "mid"]];
     let run = s.error ? [s.incomplete ? `not read completely: ${s.error}` : failed(s), "err"] : s.okAt == null ? ["never read yet", "mid"] : ["working", "good"];
     const unread = s.name === "boards" ? live.boardProblems.length : 0;
     if (unread && !s.error) run = [`${unread} ${unread === 1 ? "board was" : "boards were"} not read. The Inbox says why.`, "err"];
@@ -160,6 +160,7 @@ export function createCustomers(ctx) {
     }
     if (s.key === "missing") return [[s.name === "devcenter" ? `Not signed in: ${s.keyName} is not in the Keychain` : `The key is missing in the Keychain: ${s.keyName}`, "err"], [s.name === "devcenter" ? "Sign in as in the README under Dev Center." : "Add it as in the README under Setup.", "mid"],
       ...(run[1] === "good" || s.error ? [[`Last check: ${run[0]}`, "mid"]] : [])];
+    if (/^cannot save /.test(s.error)) return [run, ["Unlock the login keychain on the Mac of the office, then press Refresh in the Inbox.", "mid"]];
     if (s.key === "unknown") return [run, [`The Keychain could not be checked for ${s.keyName}.`, "mid"]];
     return [run];
   }

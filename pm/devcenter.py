@@ -26,6 +26,7 @@ TOOLS = {
     "dev_center_list_comments": frozenset({"workItemId"}),
     "dev_center_list_work_item_ask_rounds": frozenset({"workItemId", "state"}),
     "dev_center_list_mention_candidates": frozenset({"workItemId", "q", "limit"})}
+GUID = r"[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}"
 OPAQUE = re.compile(r"[A-Za-z0-9._~+/=-]{1,1000}")          # a client id, a code or a token
 AGENT = {"User-Agent": "agent-office"}
 _numbers = itertools.count(1)
@@ -37,11 +38,18 @@ def how_to_sign_in(customer_id):
     return "run python3 server.py sign-in %s devcenter in the folder of the office" % customer_id
 
 
+def _origin(url):
+    """The site that `url` names, as it is kept with the sign-in. Asks nobody."""
+    base = url.rstrip("/")
+    found = urllib.parse.urlsplit(http._url(base, "/", {}))
+    if found.path != "/":
+        raise SourceError("needs sources.devcenter.url in customer.json to be only https:// and the name of the site")
+    return "%s://%s" % (found.scheme, found.netloc.lower())
+
+
 def discover(url: str) -> Site:
     """The addresses that the service gives, each on the host of `url`. Sends no secret."""
-    base = url.rstrip("/")
-    if urllib.parse.urlsplit(base).path:
-        raise SourceError("needs sources.devcenter.url in customer.json to be only https:// and the name of the site")
+    base = _origin(url)
     resource = http.get_json(base, "/.well-known/oauth-protected-resource/api/mcp", {}, AGENT)[0]
     server = http.get_json(base, "/.well-known/oauth-authorization-server", {}, AGENT)[0]
     for issuer in (server["issuer"], *resource["authorization_servers"]):
@@ -84,16 +92,18 @@ def _tokens(site, form):
     return _opaque(got["access_token"]), _opaque(got["refresh_token"])
 
 
-def _keep(customer, client, refresh, sent=False):
-    """Saves the sign-in. sent: this refresh token is on its way to the service, which takes it only once."""
-    config.save_secret(customer["id"], SECRET, json.dumps({"client_id": client, "refresh_token": refresh, **({"sent": True} if sent else {})}))
+def _keep(customer, site, client, refresh, sent=False):
+    """Saves the sign-in, with the site it is for. sent: this refresh token is on its way to the service, which
+    takes it only once."""
+    config.save_secret(customer["id"], SECRET, json.dumps(
+        {"client_id": client, "refresh_token": refresh, "site": site, **({"sent": True} if sent else {})}))
 
 
 def redeem(customer: dict, site: Site, client: str, code: str, verifier: str, redirect: str):
     """The end of a sign-in: saves it, and returns a Session."""
     access, refresh = _tokens(site, {"grant_type": "authorization_code", "code": code, "client_id": client,
                                      "redirect_uri": redirect, "code_verifier": verifier})
-    _keep(customer, client, refresh)
+    _keep(customer, site.base, client, refresh)
     return Session(site, access)
 
 
@@ -104,9 +114,10 @@ def renew(customer: dict):
     on its way is saved before it is sent: whatever happens then, also to this computer, it is not sent again
     unless the service itself said that it did not use it."""
     again = "needs a new sign-in: " + how_to_sign_in(customer["id"])
-    client, refresh = _kept(customer, again)
-    site = discover(setting(customer, "devcenter", "url"))          # also shows that the service can be reached
-    _keep(customer, client, refresh, sent=True)
+    url = setting(customer, "devcenter", "url")
+    client, refresh = _kept(customer, _origin(url), again)
+    site = discover(url)            # also shows that the service can be reached
+    _keep(customer, site.base, client, refresh, sent=True)
     failed = wrong = None
     try:
         access, new = _tokens(site, {"grant_type": "refresh_token", "refresh_token": refresh, "client_id": client})
@@ -120,10 +131,10 @@ def renew(customer: dict):
         # 502 and 504 come from a machine in front of the service: that can have done its work
         if failed.status is None or failed.status < 300 or failed.status in (502, 504):
             raise SourceError("gave no usable answer to the renewal of the sign-in, so that is lost. It " + again)
-        _keep(customer, client, refresh)
+        _keep(customer, site.base, client, refresh)
         raise failed
     try:
-        _keep(customer, client, new)
+        _keep(customer, site.base, client, new)
     except config.ConfigError as e:
         wrong = str(e)
     if wrong:
@@ -131,13 +142,13 @@ def renew(customer: dict):
     return Session(site, access)
 
 
-def _kept(customer, again):
-    """(client id, refresh token) from the Keychain."""
+def _kept(customer, site, again):
+    """(client id, refresh token) from the Keychain, when they are for this site: another one could use them."""
     if config.has_secret(customer["id"], SECRET) is False:
         raise SourceError("is not signed in: " + how_to_sign_in(customer["id"]))
     try:
         kept = json.loads(config.secret(customer["id"], SECRET))
-        found = None if kept.get("sent") else (_opaque(kept["client_id"]), _opaque(kept["refresh_token"]))
+        found = None if kept.get("sent") or kept["site"] != site else (_opaque(kept["client_id"]), _opaque(kept["refresh_token"]))
     except (KeyError, TypeError, ValueError, AttributeError):
         found = None
     if not found:
@@ -189,7 +200,10 @@ def _data(answer):
         raise SourceError("gave an error")
     said = result.get("structuredContent")
     if said is None and not result.get("isError"):
-        said = json.loads(result["content"][0]["text"])
+        try:
+            said = json.loads(result["content"][0]["text"])
+        except RecursionError:
+            raise SourceError("sent an answer that cannot be read") from None
     if result.get("isError"):
         said = said if isinstance(said, dict) else {}
         if said.get("error") == "Work item not found":

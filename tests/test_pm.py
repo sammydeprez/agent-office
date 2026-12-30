@@ -164,6 +164,10 @@ print((here / "kept").read_text())
             shown = "".join(traceback.format_exception(type(e.exception), e.exception, e.exception.__traceback__))
             self.assertNotIn("hunter2", shown)
             self.assertEqual(str(e.exception), "cannot save agent-office-acme-devcenter in the Keychain")
+        (self.base / "arguments").unlink()          # a line break would start a second command
+        with mock.patch.object(config.getpass, "getuser", lambda: "kim\ndelete-generic-password"), self.assertRaises(config.ConfigError):
+            config.save_secret("acme", "devcenter", value)
+        self.assertFalse((self.base / "arguments").exists())
 
     def test_empty_secret_is_an_error(self):
         self.security("echo")
@@ -2139,7 +2143,7 @@ def work(number=1, status="backlog", assigned=ME, tester=None, creator=ANNA, upd
     return {"workItemId": "10000000-0000-4000-8000-%012d" % number, "itemNumber": number, "title": "Title %d" % number,
             "description": "never read", "status": status, "priority": 3, "assignedToPersonGuid": assigned,
             "assigneeName": "Kim" if assigned == ME else None, "testerPersonGuid": tester, "testerName": None, "createdBy": creator,
-            "creatorName": "Anna Smith", "createdAt": NOW - 5 * DAY, "updatedAt": updated, "handOff": None, **more}
+            "creatorName": "Anna Smith", "createdAt": NOW - 5 * DAY, "updatedAt": updated, "kind": "work", "triageState": None, "handOff": None, **more}
 
 
 def remark(cid, author=ANNA, body="can you check this", ts=NOW - 60, kind="person", mentions=(), edited=None):
@@ -2167,6 +2171,7 @@ class FakeCenter:
         self.token_answer = None        # what the token address does instead: (status, data) or "nothing"
         self.tool_answer = lambda tool, arguments: None         # the same for a tool: (status, data) or a result
         self.moved = {}                 # addresses in the discovery that are changed
+        self.blind = lambda asked: ""   # how it could not work out who acts, by the arguments: "null" or "missing"
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -2251,7 +2256,10 @@ class FakeCenter:
                  and (not myAreas or i["itemNumber"] in self.areas) and status in (None, i["status"])
                  and (ids is None or i["workItemId"] in ids)]
         found.sort(key=lambda i: -i["updatedAt"] if sort == "updated" else i["itemNumber"])
-        return {"items": found[offset:offset + limit], "total": len(found), "isAdmin": False}
+        page, blind = [dict(i) for i in found[offset:offset + limit]], self.blind({"mine": mine, "ids": ids, "sort": sort})
+        for item in page if blind else ():
+            item.pop("handOff") if blind == "missing" else item.update(handOff=None)
+        return {"items": page, "total": len(found), "isAdmin": False}
 
     def number(self, workItemId):
         return next((i["itemNumber"] for i in self.items if i["workItemId"] == workItemId), None)
@@ -2286,7 +2294,7 @@ class FakeKeychain:
     def save_secret(self, customer, name, value):
         if self.full(value):
             raise config.ConfigError("cannot save agent-office-%s-%s in the Keychain" % (customer, name))
-        self.log.append("saved " + " ".join(str(v) for v in list(json.loads(value).values())[1:]))
+        self.log.append("saved %(refresh_token)s" % json.loads(value) + " True" * json.loads(value).get("sent", False))
         self.entries["agent-office-%s-%s" % (customer, name)] = value
 
 
@@ -2307,7 +2315,7 @@ class CenterTest(CustomerTest):
 
     def signed_in(self, refresh="refresh-0", **more):
         self.center.refresh = refresh
-        self.keys.entries[KEEP] = json.dumps({"client_id": "client-1", "refresh_token": refresh, **more})
+        self.keys.entries[KEEP] = json.dumps({"client_id": "client-1", "refresh_token": refresh, "site": self.center.url, **more})
 
     def ask(self, customer, payload, budget):
         self.payloads.append(payload)
@@ -2347,8 +2355,12 @@ class CenterTest(CustomerTest):
         code = {str(p.relative_to(root)): p.read_text(encoding="utf-8")
                 for p in [*root.glob("*.py"), *root.glob("pm/**/*.py"), *root.glob("*.js"), *root.glob("ui/*.js")]}
         for word, files in (("access_token", {"pm/devcenter.py"}), ("tools/call", {"pm/devcenter.py", "pm/http.py"}),
-                            ("_access", {"pm/devcenter.py"}), ('"Bearer "', {"pm/devcenter.py", "pm/sources/azure.py"})):
+                            ("refresh_token", {"pm/devcenter.py"}), ("_access", {"pm/devcenter.py"}), ('"Bearer "', {"pm/devcenter.py", "pm/sources/azure.py"})):
             self.assertEqual({name for name, text in code.items() if word in text}, files, word)
+        # nor reads the sign-in: only sources with a key of their own call config.secret, each with a fixed name
+        read = {(name, found) for name, text in code.items() for found in re.findall(r"(?<!has_)(?<!save_)(?<!def )\bsecret\((.*?)\)", text)}
+        self.assertEqual(read, {("pm/config.py", "customer, name"), ("pm/devcenter.py", 'customer["id"], SECRET'),
+                                *(("pm/sources/%s.py" % name, 'customer["id"], config.SECRETS["%s"]' % name) for name in ("jira", "gitlab", "slack"))})
 
     def test_calls_are_spread_out(self):
         session, waits, clock = devcenter_client.renew(config.load("acme", self.base)), [], [100.0]
@@ -2408,10 +2420,12 @@ class CenterTest(CustomerTest):
             self.assertEqual(self.center.log.count("token refresh_token"), 2 if retry else 1, answer)
             self.assertRegex(self.error, "^$" if retry else again, answer)
         # what cannot be reached was not sent anything
-        self.signed_in()
+        self.signed_in(site="http://127.0.0.1:1")
         self.settings(url="http://127.0.0.1:1")
         self.check()
         self.assertEqual(self.error, "Dev Center could not be reached")
+        self.assertNotIn("sent", json.loads(self.keys.entries[KEEP]))
+        self.signed_in()
         self.settings()
         self.check()
         self.assertEqual(self.error, "")
@@ -2427,6 +2441,21 @@ class CenterTest(CustomerTest):
         self.check()
         self.assertRegex(self.error, "^Dev Center needs a new sign-in")
         self.assertEqual((self.center.spent, self.center.calls), (["refresh-0"], []))
+
+    def test_a_sign_in_is_for_one_site(self):
+        """Another address in customer.json gets nothing, not even a question where it signs people in."""
+        other = FakeCenter(self)
+        kept = json.loads(self.keys.entries[KEEP])
+        for site in (self.center.url, None):
+            self.keys.entries[KEEP] = entry = json.dumps({k: v for k, v in {**kept, "site": site}.items() if v})
+            self.customer(me={"devcenter": ME}, sources={"devcenter": {"url": other.url}})
+            self.check()
+            self.assertRegex(self.error, "^Dev Center needs a new sign-in: run ")
+            self.assertEqual((other.log, self.center.log, self.keys.entries[KEEP]), ([], [], entry))
+        self.settings(url=self.center.url + "/")        # the same site
+        self.signed_in()
+        self.check()
+        self.assertEqual(self.error, "")
 
     def test_no_sign_in_or_no_id(self):
         del self.keys.entries[KEEP]
@@ -2474,6 +2503,11 @@ class CenterTest(CustomerTest):
             self.check(60)
             self.assertEqual((self.error, self.position), ("Dev Center " + said, before))
             self.assertEqual(self.center.calls[-1][0], "dev_center_list_comments")          # it stops there
+        for deep in ("[" * 200000, '{"a":' * 200000):
+            session = devcenter_client.Session(None, "")
+            with mock.patch.object(session, "_send", lambda params: {"result": {"content": [{"text": deep}]}}):
+                with self.assertRaisesRegex(http.SourceError, "cannot be read"):
+                    session.call("dev_center_list_comments", {"workItemId": "x"})
         # an item that was archived while the run went on stops nothing
         self.center.tool_answer = lambda tool, arguments: {"isError": True, "structuredContent": {"error": "Work item not found"}} \
             if tool == "dev_center_list_comments" else None
@@ -2497,7 +2531,48 @@ class CenterTest(CustomerTest):
                                                         ("to_do", "assigned", "#7: Title 7"), ("news", "", "#7 is new: Title 7")]))
         asked = [arguments["ids"] for _, arguments in self.center.calls if "ids" in arguments]
         self.assertEqual([sorted(ids) for ids in asked], [[work(n)["workItemId"] for n in (1, 2, 3)]])
-        self.assertEqual(self.position["created"], ["4/" + work(4)["workItemId"]])
+        self.assertEqual(self.position["his"], ["%d/%s" % (n, work(n)["workItemId"]) for n in (7, 4)])
+
+    def act(self, summary, what="done"):
+        with contextlib.closing(store.Store(config.load("acme", self.base))) as s:
+            s.act(next(i["id"] for i in s.items(math.inf) if i["summary"] == summary), what)
+
+    def test_an_item_that_becomes_mine(self):
+        """Its comments of the last 14 days are read then, however often the others were read before."""
+        said = lambda: sorted(m["text"] for p in self.payloads for m in p["new"])
+        others = [work(1, assigned=BEN), work(2, "done"), work(3, assigned=BEN), work(4, assigned=BEN)]
+        self.center.items = [work(9), *others]
+        self.center.comments = {n: [remark("old%d" % n, body="too old", ts=NOW - 20 * DAY), remark("c%d" % n, body="for %d" % n, ts=NOW - 3 * DAY)] for n in (1, 2, 3)}
+        self.check()
+        self.assertEqual(said(), [])
+        # assigned, opened again, and as tester: each written long before this run
+        self.center.items = [work(9), work(1), work(2), work(3, "testing", BEN, ME), others[3]]
+        self.check(2 * DAY)
+        self.assertEqual(said(), ["for 1", "for 2", "for 3"])
+        self.assertEqual(sorted(self.listed("to_do")), ["#%d: Title %d" % (n, n) for n in (1, 2, 3, 9)])
+        # done here stays done while it stays mine
+        self.act("#1: Title 1")
+        for _ in range(2):
+            self.check(DAY)
+            self.assertEqual((said(), len(self.listed("to_do"))), ([], 3))
+        # Ben has it for a while, and then I have it again
+        self.center.items[1] = work(1, assigned=BEN)
+        self.center.comments[1].append(remark("c1b", body="yours again", ts=self.now + DAY))
+        self.check(DAY)
+        self.check(DAY)
+        self.assertEqual((said(), len(self.listed("to_do"))), ([], 3))
+        self.center.items[1] = work(1)
+        self.check(DAY)
+        self.assertEqual((said(), "#1: Title 1" in self.listed("to_do")), (["yours again"], True))
+        # a run that is cut off finds what I created later, with what was said meanwhile
+        (self.base / "acme" / "pm.db").unlink()
+        self.center.items = [work(n, assigned=BEN, updated=NOW - n) for n in range(10, 210)] + [work(300, "backlog", BEN, None, ME, updated=NOW - 3 * DAY)]
+        self.center.comments = {300: [remark("c300", body="can you decide?", ts=self.now - DAY)]}
+        with mock.patch.object(devcenter, "PAGES", 1):
+            self.check()
+            self.assertEqual((said(), self.error), ([], devcenter.INCOMPLETE))
+        self.check(2 * DAY)
+        self.assertEqual((said(), self.error), (["can you decide?"], ""))
 
     def test_all_pages_and_the_position(self):
         self.center.items = [work(n, updated=NOW - n * 60) for n in range(1, 251)] + \
@@ -2537,7 +2612,7 @@ class CenterTest(CustomerTest):
         self.check()
         new = self.payloads[0]["new"]
         self.assertEqual([(m["author"], m["mine"], m["text"]) for m in new], [
-            ("Anna Smith", False, "@you and @Anna Smith and @someone: look"), ("Kim", True, "I do that"), ("Ben", False, "@Kim, approve?\n(mentions you)")])
+            ("Anna Smith", False, "@you and @someone and @someone: look"), ("Kim", True, "I do that"), ("Ben", False, "@Kim, approve?\n@you")])
         self.assertEqual((len(self.payloads), self.payloads[0]["source"]), (1, "Dev Center"))
         self.assertEqual([a for t, a in self.center.calls if t == "dev_center_list_comments"], [{"workItemId": work(1)["workItemId"]}])
         with contextlib.closing(store.Store(config.load("acme", self.base))) as s:
@@ -2558,12 +2633,15 @@ class CenterTest(CustomerTest):
         off = lambda state, acts=False, why=None: {"state": state, "why": why, "viewerActs": acts}
         self.center.items = [work(1, handOff=off("decision", True)), work(2, "backlog", BEN, None, ME, handOff=off("decision")),
                              work(3, handOff=off("manual", True, "Ask\nthe bank")), work(4, handOff=off("blocked")),
-                             work(5, "backlog", None, handOff=off("missing-access", True), updated=NOW - 90 * DAY), work(6, "backlog", BEN, handOff=off("decision"))]
-        self.center.areas = [5, 6]
+                             work(5, "backlog", None, handOff=off("missing-access", True), updated=NOW - 90 * DAY), work(6, "backlog", BEN, handOff=off("decision")),
+                             work(7, "backlog", None, handOff=off("manual", True, "Ask\nthe bank")), work(8, handOff=off("failed", True))]
+        self.center.areas = [5, 6, 7]
         self.center.rounds = {1: [ask_round(1, "Old?", state="answered"), ask_round(2, "Which colour?", "Which size?")], 2: [ask_round(3, "Go on?")]}
         self.check()
         self.assertEqual(sorted(self.listed("waiting_on_you")), [
-            "#1: Which colour? (and 1 more) (Title 1)", "#2: Go on? (Title 2)", "#3: Ask (Title 3)", "#5: this needs access that you may have (Title 5)"])
+            "#1: Which colour? (and 1 more) (Title 1)", "#2: Go on? (Title 2)", "#5: this needs access that you may have (Title 5)",
+            "#7: Ask (Title 7)", "#8: a check failed (Title 8)"])
+        self.assertIn("#3: Title 3", self.listed("to_do"))      # only that a person has to do it: that is what To do is
         self.assertEqual([a for t, a in self.center.calls if t.endswith("ask_rounds")],
                          [{"workItemId": work(n)["workItemId"], "state": "open"} for n in (1, 2)])
         with contextlib.closing(store.Store(config.load("acme", self.base))) as s:
@@ -2574,10 +2652,11 @@ class CenterTest(CustomerTest):
         # a comment of mine is no answer; what I marked as done stays away while the question is the same
         self.center.comments = {1: [remark("c1", ME, "hm", ts=NOW + 60)]}
         self.check(DAY)
-        self.assertEqual(len(self.listed("waiting_on_you")), 3)
+        self.assertEqual(len(self.listed("waiting_on_you")), 4)
         # answered, or no longer waiting on me
         self.center.rounds = {1: [ask_round(2, "Which colour?", state="answered")], 2: [ask_round(3, "Go on?", state="answered")]}
-        self.center.items[2]["handOff"] = self.center.items[4]["handOff"] = None
+        for n in (4, 6, 7):
+            self.center.items[n]["handOff"] = None
         self.check(DAY)
         self.assertEqual(self.listed("waiting_on_you"), [])
         # the same words in a new round are asked again
@@ -2587,6 +2666,40 @@ class CenterTest(CustomerTest):
         self.center.items[0]["status"] = "done"
         self.check(DAY)
         self.assertEqual(self.listed("waiting_on_you"), ["#2: Go on? (Title 2)"])
+
+    def test_who_acts_could_not_be_worked_out(self):
+        """The service then answers without saying so. That closes nothing, and brings back nothing that I finished."""
+        off = lambda state, why=None: {"state": state, "why": why, "viewerActs": True}
+        access = lambda n, who=ME: work(n, assigned=who, handOff=off("missing-access", "Key %d" % n), triageState="ready-for-human")
+        self.center.items = [access(1), access(2), access(3, None), work(4, handOff=off("decision")), work(5)]
+        self.center.areas, self.center.rounds = [3], {4: [ask_round()]}
+        self.check()
+        waits = ["#1: Key 1 (Title 1)", "#3: Key 3 (Title 3)", "#4: Which colour? (Title 4)"]
+        self.act("#2: Key 2 (Title 2)")
+        self.assertEqual(sorted(self.listed("waiting_on_you")), waits)
+        for how in ("missing", "null"):
+            self.center.blind = lambda asked: how
+            for _ in range(2):
+                self.check(DAY)
+                self.assertEqual((sorted(self.listed("waiting_on_you")), self.error), (waits, devcenter.UNSURE), how)
+            self.center.blind = lambda asked: ""
+            self.check(DAY)
+            self.assertEqual((sorted(self.listed("waiting_on_you")), self.error), (waits, ""), how)
+        # one answer of the run is enough to know
+        self.center.blind = lambda asked: "null" if asked["mine"] else ""
+        self.check(DAY)
+        self.assertEqual((sorted(self.listed("waiting_on_you")), self.error), (waits, ""))
+        # nothing in the answer shows it: what waited is asked once more before it is believed
+        self.center.blind = lambda asked: ""
+        self.center.items = [self.center.items[3], work(5)]
+        self.check(DAY)
+        self.assertEqual(self.listed("waiting_on_you"), waits[2:])
+        self.center.blind = lambda asked: "" if asked["ids"] else "null"
+        self.check(DAY)
+        self.assertEqual((self.listed("waiting_on_you"), self.error), (waits[2:], ""))
+        self.center.items[0]["handOff"] = None
+        self.check(DAY)
+        self.assertEqual((self.listed("waiting_on_you"), self.error), ([], ""))
 
     def browser(self, change=None, more=()):
         """Approves: goes where the start page leads and comes back with an answer. change: of the answer."""
@@ -2601,6 +2714,7 @@ class CenterTest(CustomerTest):
         def browse(start):
             self.start, self.pages = start, []
             leads = get(start).headers["Location"]
+            self.assertIsNone(get(start).headers["Location"])           # it leads there once
             self.asked = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(leads).query))
             self.assertTrue(leads.startswith(self.center.url + "/api/mcp/oauth/authorize?"))
             self.center.challenge = self.asked["code_challenge"]
@@ -2615,7 +2729,7 @@ class CenterTest(CustomerTest):
         answers = iter(["", email])
         try:
             signin.sign_in("acme", self.base, server.write_config, ask=lambda text: (asked.append(text), next(answers))[1], say=said.append,
-                           browse=browse, **more)
+                           browse=browse, **{"wait": 5, **more})         # a check that fails in browse is not seen: then this ends it
             wrong = ""
         except (http.SourceError, config.ConfigError) as e:
             wrong = str(e)
@@ -2639,12 +2753,12 @@ class CenterTest(CustomerTest):
         self.assertRegex(self.asked["redirect_uri"], r"^http://127\.0\.0\.1:\d+/callback$")
         self.assertEqual((self.center.registered["client_name"], self.center.registered["redirect_uris"]),
                          ("Agent Office (reads only)", ["http://127.0.0.1/callback"]))
-        self.assertEqual(json.loads(self.keys.entries[KEEP]), {"client_id": "client-1", "refresh_token": "refresh-1"})
+        self.assertEqual(json.loads(self.keys.entries[KEEP]), {"client_id": "client-1", "refresh_token": "refresh-1", "site": self.center.url})
         log = [line for line in self.center.log if not line.startswith("GET")]
         self.assertEqual(log[:3], ["register", "token authorization_code", "saved refresh-1"])
         self.assertEqual(json.loads((self.base / "acme" / "customer.json").read_text())["me"], {"devcenter": ME})
         self.assertLessEqual({tool for tool, _ in self.center.calls}, ALLOWED)
-        for words in ("writing and deleting", "only to read", "Connected assistants", self.start):
+        for words in ("writing and deleting", "only to read", "Connected assistants", "MCP Connect", self.start):
             self.assertIn(words, self.said)
         status, page = self.pages[-1]
         self.assertEqual((status, "You can close this page" in page, "code-1" in page, self.asked["state"] in page), (200, True, False, False))
@@ -2662,9 +2776,19 @@ class CenterTest(CustomerTest):
             self.assertIn('"me": { "devcenter": "<', self.said)
             self.assertIn("refresh-", self.keys.entries[KEEP])
             self.assertEqual(json.loads((self.base / "acme" / "customer.json").read_text())["me"], {})
-        self.settings()                                 # known already: not asked again
-        self.assertEqual(self.sign_in(self.browser()), "")
-        self.assertNotIn("Your work email", self.said)
+        # the search fails, or gives something that is no id
+        for answer, people in (((500, {}), []), (None, [{"personGuid": "\x1b]0;x\x07 text", "email": "kim@acme.example"}])):
+            self.center.tool_answer, self.center.people = lambda tool, arguments: answer, people
+            self.assertEqual(self.sign_in(self.browser()), "")
+            self.assertIn('"me": { "devcenter": "<', self.said)
+            self.assertEqual(json.loads((self.base / "acme" / "customer.json").read_text())["me"], {})
+        # signed in as someone else: the id goes along, and that is said; nobody found leaves it
+        self.center.people = [{"personGuid": ME, "email": "kim@acme.example"}]
+        self.settings(me=BEN)
+        for email, me, said in (("no@acme.example", BEN, "still has the id"), ("kim@acme.example", ME, "another id"), ("kim@acme.example", ME, "already")):
+            self.assertEqual(self.sign_in(self.browser(), email), "")
+            self.assertEqual(json.loads((self.base / "acme" / "customer.json").read_text())["me"], {"devcenter": me})
+            self.assertIn(said, self.said)
 
     def test_answers_that_end_or_do_not_end_the_sign_in(self):
         kept = self.keys.entries[KEEP]
@@ -2672,20 +2796,35 @@ class CenterTest(CustomerTest):
                               ({"code": "a b"}, "sent an answer without a code"), ({"error": "access_denied"}, "was not approved"),
                               ({"state": "wrong"}, "got no approval in time"), ({"state": []}, "got no approval in time"),
                               ({"state": "\u00e9"}, "got no approval in time")):
-            self.assertIn("Dev Center " + wrong, self.sign_in(self.browser(change), wait=0.2), change)
+            told = self.sign_in(self.browser(change), wait=0.2)
+            self.assertIn("Dev Center " + wrong, told, change)
+            self.assertEqual("MCP Connect" in told, wrong != "sent an answer without a code", change)
             self.assertEqual((self.keys.entries[KEEP], self.center.count), (kept, 0), change)
         # a stranger's answer before the right one changes nothing, and the second one neither
         self.assertEqual(self.sign_in(self.browser(more=[{"code": "code-9", "state": "wrong"}])), "")
-        self.assertEqual([status for status, _ in self.pages], [302, 400, 200])
+        self.assertEqual([status for status, _ in self.pages], [302, 400, 400, 200])
         listener = signin._Listener("the-state")
         self.addCleanup(listener.close)
         self.assertEqual([listener.take("state=the-state&code=" + code) for code in ("one", "two")], [True, False])
         self.assertEqual(listener.code, "one")
         self.center.token_answer = (400, {"error": "invalid_grant", "error_description": "code-1"})
-        self.assertRegex(self.sign_in(self.browser()), "^Dev Center answered with an error")
+        self.assertRegex(self.sign_in(self.browser()), "^Dev Center answered with an error.* withdraw it .*Connected assistants")
+        self.center.token_answer = (200, {"access_token": "a"})
+        self.assertRegex(self.sign_in(self.browser()), "^Dev Center sent an answer that cannot be read.* withdraw it .*Connected assistants")
         self.center.token_answer = None
         self.keys.full = lambda value: True
-        self.assertEqual(self.sign_in(self.browser()), "cannot save %s in the Keychain" % KEEP)
+        self.assertRegex(self.sign_in(self.browser()), "^cannot save %s in the Keychain.* withdraw it .*Connected assistants" % KEEP)
+
+    def test_another_process_can_write_customer_json_at_the_same_time(self):
+        """The sign-in runs beside the office: what both change is kept."""
+        path = self.settings() / "customer.json"
+        code = "import sys; sys.path.insert(0, sys.argv[1]); import server, pathlib\nfor n in range(60): " \
+               "server.write_config(pathlib.Path(sys.argv[2]), lambda data: data.setdefault(sys.argv[3], []).append(n))"
+        root = str(Path(server.__file__).resolve().parent)
+        both = [subprocess.Popen([sys.executable, "-c", code, root, str(path), name]) for name in ("one", "two")]
+        self.assertEqual([p.wait(60) for p in both], [0, 0])
+        data = json.loads(path.read_text())
+        self.assertEqual((data["one"], data["two"], data["me"]), (list(range(60)), list(range(60)), {"devcenter": ME}))
 
     def test_no_secret_in_what_is_stored_or_shown(self):
         self.center.items, self.center.comments = [work()], {1: [remark("c1")]}

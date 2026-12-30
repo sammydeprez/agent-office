@@ -27,6 +27,8 @@ Your browser opens the sign-in page of %s. Read this first:
 - The office uses it only to read: work items, their comments and their open questions. It cannot call
   anything else (TOOLS in pm/devcenter.py).
 - The page calls this program "%s".
+- Your account needs two permissions on that site: MCP Connect and Dev Center. Without them the page
+  does not let you approve.
 - You can withdraw it on the Dev Center site at any time: open your profile, then Connected assistants.
 """
 PAGE = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
@@ -34,6 +36,10 @@ PAGE = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewp
 <script>history.replaceState(null, "", "/")</script><p>%s</p></html>"""         # the address had the code in it
 CLOSE = "You can close this page and go back to the terminal: it says whether it worked."
 NOT_IT = "This is not the answer the office waits for."
+ONCE = "This page opens once. Run the command again."
+PERMISSIONS = (". Nothing was saved. A possible cause: your account needs the permissions MCP Connect and Dev Center on "
+               "that site. Run the command again")
+WITHDRAW = ". The approval may still stand: withdraw it on the site, in your profile under Connected assistants, and sign in again"
 
 
 def sign_in(customer_id, base, write, ask=input, say=print, browse=None, wait=WAIT) -> None:
@@ -56,17 +62,19 @@ def sign_in(customer_id, base, write, ask=input, say=print, browse=None, wait=WA
     finally:
         os.close(lock)
     say("Signed in. It is kept in the Keychain as agent-office-%s-%s." % (customer_id, devcenter.SECRET))
-    if customer["me"].get("devcenter"):
+    mine, known = _my_id(session, ask, say), str(customer["me"].get("devcenter") or "")
+    if known and not mine:
+        say("customer.json still has the id that was there. If you signed in as someone else, that id is wrong:")
+    elif mine and mine.lower() == known.lower():
         say("Your id is already in customer.json. Press Refresh in the Inbox to read Dev Center.")
         return
-    mine = _my_id(session, ask, say)
     if mine:
         ok, wrong = write((customer["dir"] / "customer.json").resolve(), lambda data: data.setdefault("me", {}).update(devcenter=mine))
         if ok:
-            say("Your id is now in customer.json. Press Refresh in the Inbox to read Dev Center.")
+            say(("customer.json had another id, which is replaced by yours. " if known else "Your id is now in customer.json. ") + "Press Refresh in the Inbox to read Dev Center.")
             return
         say("Your id could not be saved in customer.json: %s" % wrong)
-    say('You stay signed in, but nothing is read without your id. Run this again with another address, or put it in\n'
+    say('You stay signed in, but only the right id finds your items. Run this again with another address, or put it in\n'
         '%s yourself: "me": { "devcenter": "<your person GUID in Dev Center>" }.\n'
         'Who manages Dev Center can tell you that GUID.' % (customer["dir"] / "customer.json"))
 
@@ -94,7 +102,14 @@ def _approve(customer, url, say, browse, wait):
         code = listener.answer(wait)
     finally:
         listener.close()
-    return devcenter.redeem(customer, site, client, code, verifier, listener.redirect)
+    failed = None
+    try:
+        return devcenter.redeem(customer, site, client, code, verifier, listener.redirect)
+    except (SourceError, config.ConfigError) as e:
+        failed = type(e)(str(e) + WITHDRAW)
+    except (KeyError, TypeError, ValueError):
+        failed = SourceError("sent an answer that cannot be read" + WITHDRAW)
+    raise failed
 
 
 class _Listener:
@@ -103,6 +118,7 @@ class _Listener:
     def __init__(self, state):
         self.target, self.state, self.code, self.wrong = "", state, "", ""
         self.lock, self.came, self.taken = threading.Lock(), threading.Event(), False
+        self.opened = False
         listener, first = self, "/" + secrets.token_urlsafe(12)
 
         class Handler(BaseHTTPRequestHandler):
@@ -113,7 +129,10 @@ class _Listener:
                 if self.headers.get("Host") != listener.host:
                     self.say(400, NOT_IT)
                 elif url.path == first:
-                    self.say(302, "", {"Location": listener.target})
+                    if listener.open():         # it holds the state, and other programs can see how a browser is started
+                        self.say(302, "", {"Location": listener.target})
+                    else:
+                        self.say(400, ONCE)
                 elif url.path != "/callback":
                     self.say(404, NOT_IT)
                 elif not listener.take(url.query):
@@ -147,6 +166,12 @@ class _Listener:
         self.start, self.redirect = "http://%s%s" % (self.host, first), "http://%s/callback" % self.host
         threading.Thread(target=self.server.serve_forever, args=(0.1,), daemon=True).start()
 
+    def open(self):
+        """Whether this is the first time that the start page is asked."""
+        with self.lock:
+            first, self.opened = not self.opened, True
+        return first
+
     def take(self, query):
         """Whether this is the answer: the first one with the right state."""
         got = urllib.parse.parse_qs(query, keep_blank_values=True)
@@ -159,18 +184,18 @@ class _Listener:
             self.taken = True
         code = got.get("code", [])
         if "error" in got:
-            self.wrong = "was not approved"
+            self.wrong = "was not approved" + PERMISSIONS
         elif len(code) != 1 or not re.fullmatch(devcenter.OPAQUE, code[0]):
-            self.wrong = "sent an answer without a code"
+            self.wrong = "sent an answer without a code. Nothing was saved: run the command again"
         else:
             self.code = code[0]
         return True
 
     def answer(self, wait):
         if not self.came.wait(wait):
-            raise SourceError("got no approval in time. Nothing was saved: run the command again")
+            raise SourceError("got no approval in time" + PERMISSIONS)
         if self.wrong:
-            raise SourceError(self.wrong + ". Nothing was saved: run the command again")
+            raise SourceError(self.wrong)
         return self.code
 
     def close(self):
@@ -182,14 +207,17 @@ def _my_id(session, ask, say):
     """The person GUID that belongs to his address, or ""."""
     email = ask("Your work email address, to find your own items: ").strip().lower()
     found = set()
-    if email:
+    try:
         with reading("Dev Center"):
             # the service only looks for people beside an item; any item will do
-            items = session.call("dev_center_list_work_items", {"limit": 1})["items"]
+            items = session.call("dev_center_list_work_items", {"limit": 1})["items"] if email else ()
             if items:
                 got = session.call("dev_center_list_mention_candidates", {"workItemId": items[0]["workItemId"], "q": email, "limit": 25})
                 found = {str(p["personGuid"]) for p in got["items"] if (p["email"] or "").strip().lower() == email}
-    if len(found) == 1:
+    except SourceError as e:
+        say("Your id could not be looked up: %s." % e)
+        return ""
+    if len(found) == 1 and re.fullmatch(devcenter.GUID, min(found)):
         return found.pop()
     say("Nobody with exactly that address was found." if email else "No address was given.")
     return ""
