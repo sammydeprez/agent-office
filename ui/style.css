@@ -24,12 +24,16 @@
   --seldot: light-dark(#ffc4bd, #ffc4bd);
   --body: Archivo, -apple-system, "Segoe UI", system-ui, sans-serif;
   --head: Montserrat, Archivo, -apple-system, "Segoe UI", system-ui, sans-serif;
+  /* the bottom bar, and what it keeps of the bottom safe area: only what the home line needs */
+  --bar: 60px;
+  --foot: min(env(safe-area-inset-bottom), max(8px, calc(env(safe-area-inset-bottom) - 12px)));
+  --sides: max(env(safe-area-inset-left), env(safe-area-inset-right));
 }
 :root[data-look="light"] { color-scheme: light; }
 :root[data-look="dark"] { color-scheme: dark; }
 
 * { box-sizing: border-box; min-width: 0; }
-html, body { height: 100%; }
+html, body { height: 100%; background: var(--bg); }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.45 var(--body); display: flex; flex-direction: column; overflow: hidden; }
 button, input, textarea, select { font: inherit; color: inherit; }
 button { cursor: pointer; background: none; border: 0; padding: 0; text-align: start; }
@@ -49,7 +53,7 @@ p, h2, b, strong, span, summary { overflow-wrap: anywhere; }
 
 /* header and views */
 header { flex: none; display: flex; align-items: center; gap: 18px; height: calc(56px + env(safe-area-inset-top));
-  padding: env(safe-area-inset-top) 20px 0; border-bottom: 1px solid var(--line); }
+  padding: env(safe-area-inset-top) max(20px, env(safe-area-inset-right)) 0 max(20px, env(safe-area-inset-left)); border-bottom: 1px solid var(--line); }
 header > b { font-size: 17px; white-space: nowrap; }
 header > b::after { content: "."; color: var(--dot); }
 header > b, nav, .end { flex: none; }
@@ -75,14 +79,14 @@ select { background: var(--up); border: 1px solid var(--line); border-radius: 9p
   padding: 4px 14px 10px; color: var(--ink); white-space: nowrap; }
 .pop p { padding-top: 8px; font-size: 14px; }
 .pop b { display: block; font-weight: 600; }
-#warn { flex: none; max-height: 30vh; overflow: auto; padding: 6px 20px; border-bottom: 1px solid var(--line); font-size: 14px; }
+#warn { flex: none; max-height: 30vh; overflow: auto; padding: 6px max(20px, env(safe-area-inset-right)) 6px max(20px, env(safe-area-inset-left)); border-bottom: 1px solid var(--line); font-size: 14px; }
 /* one sign for what folds open, on every view */
 .problems summary, #warn summary { cursor: pointer; list-style: none; }
 .problems summary::-webkit-details-marker, #warn summary::-webkit-details-marker { display: none; }
 .problems summary, #warn summary { padding-left: 16px; }        /* a second line starts under the first, not under the sign */
 .problems summary::before, #warn summary::before { content: "›"; display: inline-block; width: 8px; margin: 0 8px 0 -16px; color: var(--mid); }
 .problems[open] summary::before, #warn details[open] summary::before { transform: rotate(90deg); }
-main { flex: 1; min-height: 0; position: relative; }
+main { flex: 1; min-height: 0; position: relative; padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left); }
 main > section { height: 100%; overflow: auto; }
 .wrap { max-width: 1080px; margin: 0 auto; padding: 8px 20px 48px; }
 .wrap h1 { font-size: 18px; padding: 22px 0 8px; }
@@ -94,6 +98,8 @@ main > .inbox { overflow: hidden; }
 .parts { position: sticky; top: 0; z-index: 2; background: var(--bg); display: flex; gap: 4px; padding: 10px 12px 8px; overflow-x: auto; }
 .parts button { flex: none; padding: 7px 12px; border-radius: 9px; color: var(--mid); font-weight: 600; white-space: nowrap; }
 .parts button[aria-pressed="true"] { background: var(--hi); color: var(--ink); }
+.parts em { font-style: normal; }
+.parts .short { display: none; }
 .parts span { font-weight: 400; margin-left: 4px; color: var(--mid); }
 .find { margin: 0 12px 4px; display: block; }
 .find input { width: 100%; height: 40px; background: var(--up); border: 1px solid transparent; border-radius: 9px; padding: 0 12px; font-size: 16px; }
@@ -166,7 +172,7 @@ textarea { width: 100%; min-height: 104px; resize: vertical; background: var(--u
 .read .discuss .err { scroll-margin-bottom: 24px; }
 .about .link { text-align: left; overflow-wrap: anywhere; }
 
-#toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 9; width: max-content; max-width: calc(100vw - 32px);
+#toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 9; width: max-content; max-width: calc(100vw - 32px - 2 * var(--sides));
   display: flex; align-items: center; gap: 12px; padding: 6px 8px 6px 18px; min-height: 52px; border-radius: 12px; background: var(--ink);
   color: var(--bg); font-weight: 600; }
 #toast button { flex: none; min-height: 40px; padding: 0 12px; color: var(--bg); text-decoration: underline; font-weight: 600; }
@@ -174,19 +180,19 @@ textarea { width: 100%; min-height: 104px; resize: vertical; background: var(--u
 
 /* in the inbox the message covers no button: at the foot of the list column, which ends above it */
 @media (min-width: 821px) {
-  body:has(#view-inbox:not([hidden])) #toast { left: 12px; bottom: 12px; transform: none; justify-content: space-between;
+  body:has(#view-inbox:not([hidden])) #toast { left: max(12px, env(safe-area-inset-left)); bottom: 12px; transform: none; justify-content: space-between;
     width: calc(max(380px, 46vw) - 24px); }
   body:has(#view-inbox:not([hidden])):has(#toast:not([hidden])) .list { margin-bottom: 88px; }
 }
 
 @media (max-width: 820px) {
-  body { padding-bottom: calc(60px + env(safe-area-inset-bottom)); }
-  header { height: calc(52px + env(safe-area-inset-top)); padding-inline: 16px; gap: 10px; }
+  body { padding-bottom: calc(var(--bar) + var(--foot)); }
+  header { height: calc(52px + env(safe-area-inset-top)); padding-inline: max(16px, env(safe-area-inset-left)) max(16px, env(safe-area-inset-right)); gap: 10px; }
   header > b { font-size: 19px; margin-right: auto; }
   .end { display: none; }
   select { height: 44px; }
-  nav { position: fixed; left: 0; right: 0; bottom: 0; z-index: 7; height: calc(60px + env(safe-area-inset-bottom));
-    padding-bottom: env(safe-area-inset-bottom); border-top: 1px solid var(--line); background: var(--bg); justify-content: space-around; }
+  nav { position: fixed; left: 0; right: 0; bottom: 0; z-index: 7; height: calc(var(--bar) + var(--foot));
+    padding: 0 env(safe-area-inset-right) var(--foot) env(safe-area-inset-left); border-top: 1px solid var(--line); background: var(--bg); justify-content: space-around; }
   nav a { flex: 1; flex-direction: column; justify-content: center; gap: 1px; font-size: 13px; padding: 0; border: 0; position: relative; }
   nav svg { display: block; }
   nav i { position: absolute; top: 4px; left: calc(50% + 9px); background: var(--red); color: var(--onred); border-radius: 9px; padding: 0 5px;
@@ -211,8 +217,45 @@ textarea { width: 100%; min-height: 104px; resize: vertical; background: var(--u
   .problems[open] { padding-bottom: 8px; }
   .read h2 { font-size: 21px; }
   .read .do { bottom: -24px; }
-  #toast { bottom: calc(76px + env(safe-area-inset-bottom)); width: calc(100vw - 32px); justify-content: space-between; }
+  #toast { bottom: calc(var(--bar) + 16px + var(--foot)); width: calc(100vw - 32px - 2 * var(--sides)); justify-content: space-between; }
   /* in the inbox it is a line of its own under the header, so it lies over nothing */
   header { order: -2; }
   body:has(#view-inbox:not([hidden])) #toast { position: static; order: -1; flex: none; transform: none; width: auto; margin: 8px 12px 0; }
+}
+
+/* ---------- a finger, and a screen that folds. A computer with a mouse gets none of this. ---------- */
+@media (pointer: coarse) {
+  button, select, summary, input:not([type="checkbox"]), .link, .find input, .usage summary { min-height: 44px; }
+  summary { align-content: center; }
+  .list { container-type: inline-size; }
+  @container (max-width: 500px) {
+    .parts { gap: 0; padding-inline: 6px; }
+    .parts button { padding-inline: 8px; }
+    .parts .long { display: none; }
+    .parts .short { display: inline; }
+  }
+}
+/* opened in landscape: two halves, and the line between them on the fold */
+@media (pointer: coarse) and (min-width: 821px) and (max-width: 1100px) {
+  :root { --half: calc(50vw - env(safe-area-inset-left)); }
+  .inbox { grid-template-columns: var(--half) minmax(0, 1fr); }
+  #toast, body:has(#view-inbox:not([hidden])) #toast { left: max(12px, env(safe-area-inset-left)); bottom: 12px; transform: none;
+    width: calc(var(--half) - 24px); justify-content: space-between; }
+  .pop { right: auto; left: 0; }
+}
+/* low: the buttons of an item stay where they are, so that the text is not behind them */
+@media (pointer: coarse) and (max-height: 600px) {
+  .read { scroll-padding-bottom: 0; }
+  .read .do { position: static; }
+}
+@media (pointer: coarse) and (max-height: 480px) {
+  header { height: calc(46px + env(safe-area-inset-top)); }
+  .read { padding-top: 12px; }
+  .read h2 { font-size: 19px; }
+}
+@media (pointer: coarse) and (max-height: 480px) and (max-width: 820px) {
+  :root { --bar: 46px; }
+  nav a { flex-direction: row; gap: 6px; }
+  nav svg { width: 20px; height: 20px; }
+  nav i { position: static; }
 }

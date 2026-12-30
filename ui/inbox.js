@@ -10,7 +10,9 @@ import { guard } from "./guard.js";
 
 const UNDO_FOR = 3600 * 1000;
 
-const INBOX_PARTS = [["waiting_on_you", "Waiting on you"], ["to_do", "To do"], ["waiting_on_them", "Waiting on others"], ["news", "News"]];
+// the second name is for a narrow list on a touch screen, so that the four fit
+const INBOX_PARTS = [["waiting_on_you", "Waiting on you", "On you"], ["to_do", "To do", "To do"],
+                     ["waiting_on_them", "Waiting on others", "On others"], ["news", "News", "News"]];
 const many = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
 // The one number of the badge, the first filter and the customer select: agents that ask plus people not older than two weeks
@@ -88,6 +90,9 @@ export function createInbox(ctx) {
   const held = guard(), drafts = createDrafts();
   const forgets = new Map();                     // question id -> drops the half-typed answer when Undo is over
   let closing = false, dimmed = 0, unchosen = false;   // unchosen: what was asked for is closed, so nothing is picked for you
+  let picked = "";                               // the key you chose or typed in: it stays in front of you when the screen folds
+  let folded = false;                            // the screen folded while another view was shown
+  let blurred = null;                            // the field the browser took the focus from as the screen folded
 
   /* ---------- what has to wait after the page moved on by itself ---------- */
   // buttons that are held back look like it
@@ -102,7 +107,8 @@ export function createInbox(ctx) {
 
   /* ---------- the list column ---------- */
   const filters = h("div", { class: "parts", role: "group", "aria-label": "Part of the inbox" },
-    INBOX_PARTS.map(([id, name]) => h("button", { type: "button", "data-part": id, onclick: () => choosePart(id) }, name, h("span", {}))));
+    INBOX_PARTS.map(([id, name, short]) => h("button", { type: "button", "data-part": id, onclick: () => choosePart(id) },
+      h("em", { class: "long" }, name), h("em", { class: "short", "aria-hidden": "true" }, short), h("span", {}))));
   const box = h("input", { type: "search", placeholder: "Search", "aria-label": "Search", oninput: () => { search = box.value; render(); } });
   const problems = h("details", { class: "problems" }), groups = h("div", { class: "groups" }), checked = h("div", { class: "checked" });
   const showAll = h("button", { type: "button", onclick: () => {
@@ -143,7 +149,7 @@ export function createInbox(ctx) {
     return null;
   }
   function choosePart(id) {
-    part = id; list.scrollTop = 0; unchosen = false;
+    part = id; list.scrollTop = 0; unchosen = false; picked = "";
     const first = flat(view())[0];
     selected = first && !phone.matches ? { key: first.key, kind: first.kind, customer: first.customer } : null;
     render();
@@ -151,26 +157,73 @@ export function createInbox(ctx) {
 
   /* ---------- on a phone the item lies over the list, which stays where it was ---------- */
   if (history.state && history.state.office) history.replaceState(null, "");      // after a reload no item is open
-  function openPane() {
+  function openPane(focus = true) {
     if (!phone.matches || el.classList.contains("open")) return;
     // after Back from another view the entry of the item before is still there: a second one would need two Backs
     if (!(history.state && history.state.office === "item")) history.pushState({ office: "item" }, "");
     el.classList.add("open"); list.inert = true;
-    reading.focus();
+    if (focus) reading.focus();
   }
   function shut() {
     if (!el.classList.contains("open")) return;
     el.classList.remove("open"); list.inert = false;
     const row = selected && rowEls.get(selected.key);
     if (row && row.isConnected) row.focus({ preventScroll: true });
+    blurred = null;                            // closed by you, which is not the fold taking the focus
   }
   function closePane() {
     if (!el.classList.contains("open")) return;      // only once: history.back() answers later, and twice would leave the view
+    picked = "";
     shut();
     if (history.state && history.state.office === "item") history.back();
   }
-  addEventListener("popstate", () => { if (!history.state || history.state.office !== "item") shut(); });
-  phone.addEventListener("change", () => { if (!phone.matches) shut(); render(); });
+  addEventListener("popstate", () => {
+    if (history.state && history.state.office === "item") return;
+    if (el.classList.contains("open")) picked = "";
+    shut();
+  });
+
+  /* ---------- folding and unfolding ---------- */
+  // What you chose, typed in or have the focus in stays in front of you. What was only shown to you does not open.
+  // Chrome sometimes takes the focus from the pane that goes out of sight before the page hears of the new width.
+  // On a phone a pane that is not open has no focus to lose, so such a loss is the fold's.
+  reading.el.addEventListener("focusout", e => { blurred = phone.matches && !el.classList.contains("open") ? e.target : null; });
+  function stayOpen() {
+    const back = document.activeElement === document.body && blurred, at = back || document.activeElement;
+    blurred = null;
+    if (!selected || at === box || !(picked === selected.key || reading.el.contains(at))) return;
+    openPane(list.contains(at));               // the focus moves only when the list, which goes behind the item, had it
+    if (back) back.focus({ preventScroll: true });
+  }
+  // wide again: the list and the item stand side by side, and the focus stays where it is
+  function unfold() {
+    folded = false; blurred = null;
+    if (!el.classList.contains("open")) return;
+    const onBack = document.activeElement?.matches(".back");
+    el.classList.remove("open"); list.inert = false;
+    if (onBack && selected) rowEls.get(selected.key)?.focus({ preventScroll: true });
+  }
+  // the row at the top of the list stays there, though folding changes the height of the rows
+  let top = null, narrow = phone.matches;
+  const offset = node => node.getBoundingClientRect().top - list.getBoundingClientRect().top;
+  list.addEventListener("scroll", () => {
+    if (phone.matches !== narrow) return;      // moved by the new width itself
+    const under = filters.getBoundingClientRect().bottom, row = [...groups.children].find(n => n.getBoundingClientRect().bottom > under);
+    top = row && list.scrollTop ? { row, at: offset(row) } : null;
+  });
+  const keepPlace = () => {
+    narrow = phone.matches;
+    if (top && top.row.isConnected) list.scrollTop += offset(top.row) - top.at;
+  };
+
+  phone.addEventListener("change", () => {
+    if (!phone.matches) unfold();
+    else if (el.hidden) folded = true;         // no entry for Back while it is out of sight
+    else stayOpen();
+    render();
+    keepPlace();
+  });
+  for (const type of ["input", "change"]) reading.el.addEventListener(type, () => { if (selected) picked = selected.key; });
 
   function select(row, open) {
     unchosen = false;
@@ -210,7 +263,7 @@ export function createInbox(ctx) {
   // what you just took back is what you look at
   function showAgain(row, inPart, kind) {
     slide();
-    part = inPart; unchosen = false;
+    part = inPart; unchosen = false; picked = row.key;
     selected = { key: row.key, kind, customer: row.customer };
     render();
     if (!phone.matches && isFree()) focusRow(row.key);
@@ -315,7 +368,7 @@ export function createInbox(ctx) {
     }
     e.onclick = event => {
       if (rowsHeld()) return;
-      chose();
+      chose(); picked = r.key;
       select(r, true);
       if (event.detail === 0) reading.focusTitle();      // opened with the keyboard
     };
@@ -454,13 +507,13 @@ export function createInbox(ctx) {
       const next = shown[at < 0 ? 0 : at + (e.key === "ArrowDown" ? 1 : -1)];
       e.preventDefault();
       if (!next) return;
-      chose();
+      chose(); picked = next.key;
       select(next, false);
       rowEls.get(next.key).focus({ preventScroll: true });
       rowEls.get(next.key).scrollIntoView({ block: "nearest" });
     } else if (e.key === "Enter" && t === document.body && selected && !rowsHeld()) {
       const r = find(selected.key);
-      if (r) { e.preventDefault(); chose(); select(r, true); reading.focusTitle(); }
+      if (r) { e.preventDefault(); chose(); picked = r.key; select(r, true); reading.focusTitle(); }
     }
   });
 
@@ -481,6 +534,7 @@ export function createInbox(ctx) {
       box.value = search = "";
       part = p;
       unfolded.add(p + ":" + g.id);
+      picked = key;
       select(row, true);
       queueMicrotask(() => { rowEls.get(key)?.scrollIntoView({ block: "nearest" }); reading.focusTitle(); });
       return true;
@@ -506,6 +560,7 @@ export function createInbox(ctx) {
     part = "waiting_on_you";
     unfolded.add(part + ":" + found.group);
     selected = { ...found.selected };
+    picked = selected.key;
     render();
     openPane();
     // after the caller has shown the inbox, when it had not yet
@@ -517,7 +572,10 @@ export function createInbox(ctx) {
     el,
     openQuestion, openItem,
     update(next) { d = next; render(); },
-    show() { render(); },
+    show() {
+      render();
+      if (folded) { folded = false; stayOpen(); }
+    },
     // the question you look at; on a phone only when it is open
     question: () => (selected && selected.key.startsWith("q:") && (!phone.matches || el.classList.contains("open")) ? selected.key.slice(2) : ""),
     // half an answer to a question that can still be answered, or a search

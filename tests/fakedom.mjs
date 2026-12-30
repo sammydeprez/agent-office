@@ -99,8 +99,9 @@ const storage = () => {
 };
 
 /* A fresh page: globals a browser would have. state() answers /api/state, list(customer) /api/followups.
-   installed: "app" as other browsers say it, "iphone" as Safari does. session: the sessionStorage of the page before, after a reload. */
-export function browser({ state, list, settings = () => null, ticket = () => null, hash = "", phone = false, installed = "", session = storage() }) {
+   installed: "app" as other browsers say it, "iphone" as Safari does. session: the sessionStorage of the page before, after a reload.
+   touch: the pointer is a finger. page.width(phone) folds or unfolds the screen, page.type() types as a person does. */
+export function browser({ state, list, settings = () => null, ticket = () => null, hash = "", phone = false, touch = false, installed = "", session = storage() }) {
   const doc = {};
   const el = tag => new Element(tag, doc);
   doc.documentElement = el("html");
@@ -111,7 +112,7 @@ export function browser({ state, list, settings = () => null, ticket = () => nul
     ids[id] = el(tag);
     doc.body.append(ids[id]);
   }
-  const meta = el("meta");
+  const meta = el("meta"), widths = [];
   Object.assign(doc, { createElement: el, activeElement: doc.body, getElementById: id => ids[id] || null, hidden: false,
     addEventListener(type, f) { page.heard.push([type, f]); },
     querySelector: s => (s.startsWith("meta") ? meta : null), querySelectorAll: () => [] });
@@ -128,7 +129,12 @@ export function browser({ state, list, settings = () => null, ticket = () => nul
   Object.assign(globalThis, {
     document: doc, window, history, location, localStorage: storage(), sessionStorage: session,
     addEventListener: (type, f) => { page.heard.push([type, f]); }, confirm: () => true,
-    matchMedia: query => ({ matches: query.includes("standalone") ? installed === "app" : query.includes("max-width") && phone, addEventListener() {} }),
+    matchMedia: query => ({
+      get matches() {
+        return query.includes("standalone") ? installed === "app" : query.includes("pointer: coarse") ? touch : query.includes("max-width") && phone;
+      },
+      addEventListener(type, f) { if (query.includes("max-width")) widths.push(f); },
+    }),
     MutationObserver: class { observe() {} },
     setInterval: () => 0,
     setTimeout: Object.assign((f, ms) => { const t = real(f, ms); t.unref?.(); return t; }, { real }),
@@ -147,6 +153,19 @@ export function browser({ state, list, settings = () => null, ticket = () => nul
   Date.now = () => page.clock;
 
   doc.click = target => page.click(target);
+  // blurs: a field the browser takes the focus from before the page hears of the new width, as Chrome sometimes does
+  page.width = (narrow, blurs) => {
+    phone = narrow;
+    if (blurs) {
+      doc.activeElement = doc.body;
+      for (let at = blurs; at; at = at.parentNode) for (const f of at.listeners.focusout || []) f({ type: "focusout", target: blurs });
+    }
+    for (const f of widths) f({ matches: narrow }); page.fire("resize");
+  };
+  page.type = (field, text) => {
+    field.focus(); field.value = text; field.oninput?.({ target: field });
+    for (let at = field; at; at = at.parentNode) for (const f of at.listeners.input || []) f({ type: "input", target: field });
+  };
   page.fire = type => { for (const [t, f] of page.heard) if (t === type) f({ type }); };
   page.settle = async () => { for (let i = 0; i < 20; i++) await new Promise(done => setImmediate(done)); };
   /* One click, as a browser makes it: the window's capture listeners see each step first. false: it was swallowed. */

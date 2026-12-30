@@ -32,6 +32,8 @@ export function createReading(ctx, on) {
     if (on.locked() && e.target.closest(".do button:not(.free), .pick button, .until button")) { e.preventDefault(); e.stopPropagation(); }
   }, true);
 
+  // With a finger the buttons stick to the foot of the pane; the line that explains them stays in the text, after them.
+  const touch = matchMedia("(pointer: coarse)").matches;
   const back = () => h("button", { type: "button", class: "back", onclick: on.back }, "‹ Inbox");
   const button = (label, cls, onclick) => h("button", { type: "button", class: "b" + (cls ? " " + cls : ""), onclick }, label);
   const NOT_COPIED = "Not copied. Select the text and copy it yourself.";
@@ -59,7 +61,7 @@ export function createReading(ctx, on) {
     area.onkeydown = e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.repeat) sendBtn.click(); };
     more.onclick = () => { if (!full.delete(id)) full.add(id); on.redraw(); };
     const node = h("article", {}, back(), h("div", {}, meta, title, about), h("div", { class: "term" }, screen, more), note, pick, label,
-      h("div", { class: "do" }, sendBtn, focus, dismiss, mute, keeps, wait, err));
+      h("div", { class: "do" }, sendBtn, focus, dismiss, mute, touch ? null : keeps, wait, err), touch ? keeps : null);
     let mark;                                  // of the prompt that the choices are for
     return { node, update(row, d) {
       const q = row.q, blocked = q.kind === "blocked", talk = (d.discussions || []).some(t => t.address === q.address);
@@ -137,7 +139,8 @@ export function createReading(ctx, on) {
     not.onclick = () => on.act(pane.row, "not_mine");
     undo.onclick = () => on.act(pane.row, "reopen");
     const node = h("article", {}, back(), h("div", {}, meta, title), status, said, label,
-      h("div", { class: "do" }, main, done, tomorrow, when, not, talk.button, undo, here, wait, err), form, talk.box);     // a failure shows where the buttons are
+      h("div", { class: "do" }, main, done, tomorrow, when, not, talk.button, undo, touch ? null : here, wait, err),     // a failure shows where the buttons are
+      touch ? here : null, form, talk.box);
     return { node, busy(flag) {
       talk.update(flag);
       if (pane.row.kind !== "item") talk.button.hidden = talk.box.hidden = true;

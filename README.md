@@ -388,6 +388,15 @@ when a message, a task or a change of the team would be lost, and when the offic
 reached the page stays as it is. (**Refresh**, in the Inbox, is something else: it has a
 customer's sources checked.)
 
+After an update of the office that changes how the app sits on the screen (the status bar at the
+top, for one), remove the icon and add it again once: iOS reads that only when the icon is made.
+
+**Touch and folding screens.** With a finger everything to tap is at least 44 points high. When a
+screen folds, what you were reading or typing stays in front of you. Opened in landscape (821 to
+1100 wide), the Inbox, Work and Settings stand in two halves, one on each side of the fold. When
+something sits wrong on a device, **Settings**, **Advanced**, **Screen** says what the screen
+gives the page; send a picture of it. Nothing is sent from there.
+
 Under **History** in Work you also find the last night (`night_from` to `morning_at`, 19:00 to
 07:00 unless you set them) and the last 7 days. With `morning_at` set, for example `"07:30"`,
 you get one push at that time with the night's result.

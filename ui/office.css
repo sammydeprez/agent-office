@@ -56,3 +56,14 @@ main > .office { overflow: hidden; display: grid; grid-template-columns: minmax(
   .office .tag.person b { font-size: 9.5px; }
   .office .tag.person.pm b { max-width: min(110px, 29vw); }
 }
+
+/* a low phone screen: the room and the list side by side, so that the list can be reached */
+@media (pointer: coarse) and (max-height: 480px) and (min-width: 560px) and (max-width: 820px) {
+  main > .office { grid-template-columns: minmax(0, 1fr) 240px; grid-template-rows: minmax(0, 1fr); }
+  .office .stage { height: auto; }
+  .office .line { grid-template-columns: 8px minmax(0, 52px) minmax(0, 1fr) auto; gap: 8px; }
+  .office .tag.person b { font-size: 9px; padding: 0 4px; }
+}
+@media (pointer: coarse) {
+  .office .line { min-height: 44px; }
+}

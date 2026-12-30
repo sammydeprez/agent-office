@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- As an app on an iPhone: remove the icon and add it again once. The status bar is no longer see-through,
+  which closes the strip that stayed under the bar at the bottom.
+- Folding screens: what you chose, typed in or have the focus in stays open when the screen folds, with
+  "‹ Inbox" and Back. Opened in landscape, Inbox, Work and Settings stand in two halves around the fold.
+- With a finger everything to tap is at least 44 high, the four parts of the Inbox always fit, and on a
+  low screen the buttons of an item no longer stay over the text. Nothing changes with a mouse.
+- The page keeps clear of the side insets, and Settings, Advanced, shows the screen's measurements.
 - Restart the office after updating: the new page does not work with the old server.
 - Four views: Inbox, Office, Work and Settings, at the bottom on a phone. Old addresses such as
   `#needs` and `#board`, also in earlier pushes, still lead to the right one.

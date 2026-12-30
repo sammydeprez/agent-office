@@ -466,7 +466,7 @@ export function createWork(ctx) {
     startButtons();
   }
 
-  const ticketSection = h("section", {}, heading("Tickets, last 7 days", select), noTickets, ticketList, boards);
+  const ticketSection = h("section", { class: "tickets" }, heading("Tickets, last 7 days", select), noTickets, ticketList, boards);
   const el = h("section", { class: "work", id: "view-work" }, h("div", { class: "wrap" }, h("h1", { class: "sr" }, "Work"), figures, limits,
     h("section", {}, heading("Sessions", sessionCount), noSessions, sessionList), ticketSection, startSection, history.el, reader.el));
   const dim = dimmer(el);

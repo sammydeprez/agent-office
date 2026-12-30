@@ -43,10 +43,10 @@ const FILES = { id: "A-1", files: [
   { file: "reviewer-opus.md", mtime: NOW - 60, text: "a note", cut: false }, { file: "reviewer.md", mtime: NOW - 120, text: "Status: fail · 81aa03f", cut: false }] };
 
 /* The page as it is, opened on one view. room: what the Office gets instead of the 3D room. */
-async function open(view, { state = made(), phone = false, customer = "", loadRoom, build, installed, session, list = emptyList, settings } = {}) {
+async function open(view, { state = made(), phone = false, touch = false, customer = "", loadRoom, build, installed, session, list = emptyList, settings } = {}) {
   let current = state;
   const room = { visible: [], onSelect: null };
-  const page = browser({ state: () => current, list, settings, ticket: () => FILES, hash: "#" + view, phone, installed, session });
+  const page = browser({ state: () => current, list, settings, ticket: () => FILES, hash: "#" + view, phone, touch, installed, session });
   if (customer) localStorage.setItem("office.customer", customer);
   const createOffice = (stage, { onSelect }) => { room.onSelect = onSelect;
     return { update() {}, setFrontDesk() {}, setSelected() {}, resize() {}, dispose() {}, setVisible: v => room.visible.push(v) }; };
@@ -1014,4 +1014,119 @@ test("a_missing_key_says_when_it_was_checked_again_and_when_it_is_there", async 
   assert.deepEqual(said(page, "GitLab"), ["The key is there now. Refresh in the Inbox to read GitLab."]);
   assert.equal(factOf(page, "GitLab").querySelectorAll(".err").filter(x => x.textContent).length, 0, "nothing red");
   assert.equal(status(), "The key is there now. Refresh in the Inbox to read GitLab.");
+});
+
+/* ---------- a screen that folds ---------- */
+const drafted = () => ({ list: people([mail(1, { draft: "Hi Ann" }), mail(2, { draft: "Hello" })]) });
+const pane = page => { const el = page.view("inbox"); return [el.classList.contains("open"), !!el.querySelector(".list").inert]; };
+const draftArea = page => page.view("inbox").querySelector(".read textarea");
+
+test("folding_keeps_the_item_you_chose_or_typed_in_and_opens_no_other", async () => {
+  const row = page => page.view("inbox").querySelectorAll(".row").find(r => r.textContent.includes("Item 2"));
+  const cases = [
+    ["only preselected", () => {}, false],
+    ["chosen", page => chosen(page, "Item 2"), true],
+    ["typed in", page => page.type(draftArea(page), "Hi Ann, soon"), true],
+    ["with the focus", page => draftArea(page).focus(), true],
+    ["chosen, then typing in the search", page => { chosen(page, "Item 2"); later(page); page.view("inbox").querySelector(".find input").focus(); }, false],
+  ];
+  for (const [what, does, stays] of cases) {
+    const page = await itemPage(drafted());
+    does(page); later(page);
+    const had = document.activeElement, text = draftArea(page).value, inList = had === row(page);
+    // by identity: assert.equal would print the whole fake page when it fails
+    const focusStays = when => assert.ok(document.activeElement === had, `${what}${when}: the focus stays`);
+    page.width(true);
+    assert.deepEqual(pane(page), [stays, stays], what);
+    assert.deepEqual(page.history.entries, stays ? ["(item)"] : [], what);
+    assert.equal(draftArea(page).value, text, what);
+    // a row goes behind the item, so its focus goes to the way back
+    if (inList) assert.equal(document.activeElement.className, "back", what); else focusStays("");
+    page.width(false);
+    assert.deepEqual(pane(page), [false, false], what + ", unfolded");
+    assert.equal(draftArea(page).value, text, what);
+    if (inList) assert.ok(document.activeElement === row(page), what + ": back on the row"); else focusStays(", unfolded");
+    page.width(true);
+    assert.deepEqual(pane(page), [stays, stays], what + ", folded again");
+    assert.equal(page.history.entries.length, stays ? 1 : 0, what + ": never a second entry");
+  }
+});
+
+test("a_field_the_browser_blurs_as_it_folds_gets_the_focus_back", async () => {
+  const page = await itemPage(drafted()), area = draftArea(page);
+  area.focus();
+  page.width(true, area);
+  assert.deepEqual(pane(page), [true, true]);
+  assert.ok(document.activeElement === area);
+});
+
+test("the_list_keeps_its_top_row_when_the_rows_change_height", async () => {
+  const page = await itemPage(drafted()), list = page.view("inbox").querySelector(".list");
+  const [one, two] = list.querySelectorAll(".row");
+  const scrolled = () => { for (const f of list.listeners.scroll) f({ type: "scroll" }); };
+  one.top = -40; two.top = 10; list.scrollTop = 250; scrolled();
+  two.top = 100;                                   // the rows above it grew
+  page.width(true);
+  assert.equal(list.scrollTop, 340);
+  scrolled(); two.top = 10; page.width(false);
+  assert.equal(list.scrollTop, 250);
+});
+
+test("back_after_folding_is_one_step_and_the_item_stays_closed", async () => {
+  for (const back of [page => press(page, page.view("inbox"), "‹ Inbox"), page => { page.history.state = null; page.fire("popstate"); }]) {
+    const page = await itemPage(drafted());
+    chosen(page, "Item 2"); later(page);
+    page.width(true);
+    assert.equal(page.history.state.office, "item");
+    await back(page); later(page);
+    assert.deepEqual(pane(page), [false, false]);
+    page.width(false); page.width(true);
+    assert.deepEqual(pane(page), [false, false], "he closed it");
+  }
+});
+
+test("folding_behind_another_view_opens_the_item_when_you_come_back", async () => {
+  const page = await itemPage(drafted());
+  chosen(page, "Item 2"); later(page);
+  page.ctx.open("work"); later(page);
+  page.width(true);
+  assert.deepEqual(page.history.entries, ["#work"], "no entry for a pane that is not shown");
+  page.ctx.open("inbox"); later(page);
+  assert.deepEqual(pane(page), [true, true]);
+  assert.deepEqual(page.history.entries, ["#work", "#inbox", "(item)"]);
+});
+
+test("the_parts_of_the_inbox_have_a_short_name_for_a_narrow_list", async () => {
+  const page = await open("inbox");
+  const parts = page.view("inbox").querySelectorAll("[data-part]");
+  assert.deepEqual(parts.map(b => b.querySelector(".short").textContent), ["On you", "To do", "On others", "News"]);
+  assert.deepEqual(parts.map(b => b.querySelector(".short").getAttribute("aria-hidden")), ["true", "true", "true", "true"]);
+  assert.deepEqual(parts.map(b => b.getAttribute("aria-label").replace(/, .*/, "")), ["Waiting on you", "To do", "Waiting on others", "News"]);
+});
+
+test("on_a_touch_screen_the_line_that_explains_the_buttons_is_not_part_of_what_sticks", async () => {
+  for (const touch of [false, true]) {
+    const question = await open("inbox", { touch });
+    const read = () => question.view("inbox").querySelector(".read");
+    assert.equal(read().querySelectorAll(".do .why").length, touch ? 0 : 1);
+    assert.match(read().querySelector(".why").textContent, /Dismiss takes it off the list/);
+    const item = await itemPage({ touch, list: people([mail(1, { source: "jira" })]) });
+    assert.equal(item.view("inbox").querySelectorAll(".do .why").length, touch ? 0 : 1);
+    assert.equal(item.view("inbox").querySelectorAll(".why").length, 1);
+  }
+});
+
+test("settings_shows_the_screen_in_a_table_that_follows_a_resize", async () => {
+  Object.assign(globalThis, { innerWidth: 951, innerHeight: 585, devicePixelRatio: 3, screen: { width: 951, height: 669 },
+    visualViewport: { height: 585, addEventListener() {} },
+    getComputedStyle: () => ({ paddingTop: "0px", paddingRight: "47px", paddingBottom: "34px", paddingLeft: "47px" }) });
+  const page = await open("settings", { installed: "iphone" });
+  const rows = () => page.view("settings").querySelector(".screen-facts").querySelectorAll("tr").map(r => r.children.map(c => c.textContent));
+  assert.deepEqual(rows(), [["Screen", "951 × 669"], ["Window", "951 × 585"], ["Visible height", "585"], ["Safe area top", "0"],
+    ["Safe area right", "47"], ["Safe area bottom", "34"], ["Safe area left", "47"], ["Opened as", "Home Screen app"], ["Pixel ratio", "3"]]);
+  Object.assign(globalThis, { innerWidth: 382, innerHeight: 580 });
+  globalThis.visualViewport.height = 300.4;
+  page.fire("resize");
+  assert.deepEqual(rows().slice(1, 3), [["Window", "382 × 580"], ["Visible height", "300"]]);
+  assert.deepEqual(page.posted, [], "nothing is sent");
 });

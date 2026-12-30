@@ -142,19 +142,38 @@ export function createSettings(ctx) {
           [e.agent, e.note].filter(Boolean).join(" · ")].map(x => h("td", {}, x)))))) : h("p", { class: "mid" }, "Nothing matches."));
   }
 
+  /* ---------- the screen, to send as a picture when something sits wrong on a device. Nothing is sent from here. ---------- */
+  const facts = h("table", { class: "screen-facts" });
+  const insets = h("div", { style: "position:fixed;visibility:hidden;pointer-events:none;" +
+    ["top", "right", "bottom", "left"].map(side => `padding-${side}:env(safe-area-inset-${side})`).join(";") });
+  function drawScreen() {
+    if (!globalThis.screen) return;
+    const size = (w, h) => `${Math.round(w)} × ${Math.round(h)}`, edge = globalThis.getComputedStyle?.(insets);
+    const rows = [["Screen", size(screen.width, screen.height)], ["Window", size(innerWidth, innerHeight)],
+      ["Visible height", String(Math.round(globalThis.visualViewport?.height ?? innerHeight))],
+      ...["Top", "Right", "Bottom", "Left"].map(side => [`Safe area ${side.toLowerCase()}`, String(parseFloat(edge?.["padding" + side]) || 0)]),
+      ["Opened as", navigator.standalone || matchMedia("(display-mode: standalone)").matches ? "Home Screen app" : "Browser"],
+      ["Pixel ratio", String(Math.round(devicePixelRatio * 100) / 100)]];
+    once(facts, rows, () => rows.map(([name, value]) => h("tr", {}, h("th", {}, name), h("td", {}, value))));
+  }
+  addEventListener("resize", drawScreen);
+  globalThis.visualViewport?.addEventListener("resize", drawScreen);
+
   const el = h("section", { class: "settings", id: "view-settings" }, h("div", { class: "wrap" }, h("h1", { class: "sr" }, "Settings"),
-    h("section", {}, heading("Look"), h("p", { class: "mid" }, "Kept in this browser only."), look.row, start.row, colours.row, kept),
-    customers.el, team,
+    // two halves, which stand side by side on an opened screen
+    h("div", { class: "half" }, h("section", {}, heading("Look"), h("p", { class: "mid" }, "Kept in this browser only."), look.row, start.row, colours.row, kept),
+    customers.el), h("div", { class: "half" }, team,
     h("section", {}, heading("Phone pushes"), on, off),
     h("section", {}, h("details", { class: "advanced hooks" }, h("summary", {}, heading("Advanced")), h("h3", {}, "Hook events"),
       h("p", { class: "mid" }, "The last 300 events as the tools sent them: which tool, which event, which session and folder. No prompts and no replies. For when a session does not show up."),
-      h("div", { class: "block" }, filter, h("div", { class: "do" }, load), events)))));
+      h("div", { class: "block" }, filter, h("div", { class: "do" }, load), events),
+      h("h3", {}, "Screen"), h("p", { class: "mid" }, "What this device gives the page. Nothing is sent anywhere."), facts, insets)))));
 
   return {
     el,
     update(all) {
       d = all;
-      drawColours(); customers.update(all); drawTeam();
+      drawColours(); customers.update(all); drawTeam(); drawScreen();
       const notify = d.notify || {};
       on.hidden = !notify.enabled; off.hidden = !!notify.enabled;
       topic.textContent = notify.topic || "";

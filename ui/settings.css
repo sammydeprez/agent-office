@@ -37,6 +37,8 @@
 .settings table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .settings th, .settings td { text-align: start; padding: 4px 10px 4px 0; border-top: 1px solid var(--line); white-space: nowrap; }
 .settings th { color: var(--mid); font-weight: 600; border-top: 0; }
+.settings .screen-facts { width: auto; }
+.settings .screen-facts th, .settings .screen-facts tr:first-child > * { border-top: 1px solid var(--line); }
 
 /* a customer: what it is set up to do, one fact per line */
 /* what is there for a screen reader only is placed inside the part that scrolls, else the page grows past the window */
@@ -67,4 +69,10 @@
   .settings .card { padding-inline: 12px; }
   .settings .fact { grid-template-columns: 96px minmax(0, 1fr); }
   .settings .val .link { min-height: 44px; }
+}
+
+/* opened in landscape: two halves, so that no line of text crosses the fold */
+@media (pointer: coarse) and (min-width: 821px) and (max-width: 1100px) {
+  .settings .wrap { display: grid; grid-template-columns: var(--half) minmax(0, 1fr); align-items: start; max-width: none; padding-inline: 0; }
+  .settings .half { padding-inline: 20px; }
 }
