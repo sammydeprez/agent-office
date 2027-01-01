@@ -524,6 +524,13 @@ def by_customer(rows, configs):
 COST_SOURCES = [Path.home() / ".claude" / "metrics" / "costs.jsonl", STATE_DIR / "agent-office-cost.jsonl"]
 
 
+def main_sessions_only(sources=None):
+    """Whether the spend on the page lacks the subagents: the cost tracker of Claude Code's hooks sums a session's own
+    transcript. The status line's figure, used without it, is the whole session."""
+    path = next((p for p in sources or COST_SOURCES if p.is_file()), None)
+    return bool(path) and path.name == "costs.jsonl" and path.parent.name == "metrics"
+
+
 def read_costs(root: Path, now, sources=None, configs=()):
     """Spend per project and customer, from cumulative per-session cost snapshots. Prices are API list prices."""
     home = str(Path.home())
@@ -693,8 +700,16 @@ def read_codex(root: Path, now, sessions_dir=None, configs=()):
 
 def count_hours(root, store=HOURS_DIR):
     """Takes what is new in the logs into the record of hours. A job of its own, as the first one reads gigabytes."""
-    return hours.count(store, root, pm_config.customers(), customer_of, claude=CLAUDE_PROJECTS, codex=CODEX_SESSIONS,
-                       questions=QLOG, costs=COST_SOURCES, started_in=transcript_folder, coded=customer_of_coded)
+    configs, unread = pm_config.load_all(pm_config.BASE)
+    broken = [b["id"] for b in unread]
+    try:
+        os.listdir(pm_config.BASE)
+    except FileNotFoundError:
+        pass                        # no customers yet
+    except OSError:
+        broken = ["(the customers folder)"]
+    return hours.count(store, root, configs, customer_of, claude=CLAUDE_PROJECTS, codex=CODEX_SESSIONS,
+                       questions=QLOG, broken=broken)
 
 
 def duration(seconds):
@@ -706,19 +721,20 @@ def hours_text(report, names, wanted=None):
     counted = time.strftime("%d %b %H:%M", time.localtime(report["counted"])) if report["counted"] else "never"
     out = [f"Hours per customer, {report['month']} (record from {report['from'] or '-'}, last counted {counted})",
            "Active: an agent itself thinks, writes or runs a tool. Waiting for you, another agent or a timer is left out.",
-           report["costNote"], "",
+           report["costNote"], *([f"Counting stopped: the customer.json of {', '.join(report['stopped'])} cannot be read. "
+                                  "Nothing new is counted until it can."] if report["stopped"] else []), "",
            f"{'customer':24} {'active':>9} {'clock':>9} {'messages':>9} {'cost':>9}"]
     shown = [c for c in report["customers"] if wanted is None or c["customer"] == wanted]
     for c in shown:
         out.append(f"{names.get(c['customer'], c['customer'] or 'no customer')[:24]:24} {duration(c['active']):>9} "
-                   f"{duration(c['clock']):>9} {c['typed']:>9} {'$' + format(c['cost'], '.0f'):>9}")
+                   f"{duration(c['clock']):>9} {c['typed']:>9} {hours.money(c):>9}")
         if c["capped"] or c["leftOut"]:
             out.append(f"  {c['capped']} tool steps over 15 minutes counted as 15, {c['leftOut']} longer waits for a model left out")
         if wanted is None:
             continue
         out += ["", "  agents"] + [f"  {a['role'][:28]:28} {a['tool']:12} {duration(a['active']):>9} {a['runs']:>5} run{'s' if a['runs'] != 1 else ''}, "
-                                   f"{a['input'] + a['cacheRead'] + a['cacheWrite']:,} in and {a['output']:,} out tokens" for a in c["agents"]]
-        out += ["", "  tickets"] + [f"  {(t['ticket'] or 'no ticket')[:28]:28} {t['repo'][:28]:28} {duration(t['active']):>9}" for t in c["tickets"]]
+                                   f"{a['input'] + a['cacheRead'] + a['cacheWrite']:,} in and {a['output']:,} out tokens, {hours.money(a)}" for a in c["agents"]]
+        out += ["", "  tickets"] + [f"  {(t['ticket'] or 'no ticket')[:28]:28} {t['repo'][:28]:28} {duration(t['active']):>9}  {hours.money(t)}" for t in c["tickets"]]
     return "\n".join(out if shown else out + ["Nothing recorded."])
 
 
@@ -2858,6 +2874,7 @@ class State:
             cost = read_costs(self.root, now, self.cost_sources, configs)
             increments = cost.pop("increments", [])
             cost["unassigned"] = ticket_costs(increments, workspaces)
+            cost["mainOnly"] = main_sessions_only(self.cost_sources)
             usage, codex = read_usage(now, self.usage_file), read_codex(self.root, now, self.codex_dir, configs)
             warnings = self.warn(cost, usage, codex, workspaces, now) + (self.hook_silence(agent_terms, now) if self.herdr else [])
             if terminals is not None:          # a mute ends with its terminal
@@ -3526,7 +3543,7 @@ def demo_customers(state):
 
 def demo_hours(state, tmp):
     """A made-up record of hours: invented logs of five weeks, counted as real ones are. No text of yours is read."""
-    logs, now, costs = tmp / "projects", time.time(), []
+    logs, now = tmp / "projects", time.time()
     stamp = lambda at: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
     n = 0
     for back in range(35, -1, -1):
@@ -3541,17 +3558,14 @@ def demo_hours(state, tmp):
                      line(at, "user", message={"content": f"Brief: .agent-work/tickets/{ticket}/brief.md" if ticket else "What is next?"},
                           origin={"kind": "human"})]
             for step in range(minutes + back % 4):
-                lines.append(line(at + step * 300 + 40, "assistant", message={"id": f"{n}-{step}", "model": "claude-sonnet-demo", "stop_reason": "tool_use",
+                lines.append(line(at + step * 300 + 40, "assistant", message={"id": f"{n}-{step}", "model": "claude-sonnet-5-6", "stop_reason": "tool_use",
                                   "content": [{"type": "tool_use", "id": f"{n}t{step}", "name": "Bash", "input": {"command": "make test"}}],
                                   "usage": {"input_tokens": 900, "output_tokens": 700, "cache_read_input_tokens": 40000}}))
                 lines.append(line(at + step * 300 + 280, "user", message={"content": [{"type": "tool_result", "tool_use_id": f"{n}t{step}"}]}))
             log = logs / "demo" / f"session-{n}.jsonl"
             log.parent.mkdir(parents=True, exist_ok=True)
             log.write_text("".join(json.dumps(x) + "\n" for x in lines))
-            costs.append({"timestamp": at, "session_id": f"h{n}", "cwd": cwd, "estimated_cost_usd": 0.4 * minutes})
-    (tmp / "hours-cost.jsonl").write_text("".join(json.dumps(c) + "\n" for c in costs))
-    hours.count(state.hours_dir, state.root, pm_config.load_all(state.pm_base)[0], customer_of, claude=logs, codex=state.codex_dir,
-                costs=[tmp / "hours-cost.jsonl"])
+    hours.count(state.hours_dir, state.root, pm_config.load_all(state.pm_base)[0], customer_of, claude=logs, codex=state.codex_dir)
 
 
 def demo_sessions(state):

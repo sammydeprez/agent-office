@@ -214,6 +214,7 @@ test("today_in_figures_and_idle_sessions_folded", async () => {
   assert.match(figures[1], /^1failed$/);
   assert.equal(view.querySelector(".figures").children[1].querySelector("b").className, "red");
   assert.match(figures[2], /\$13\.55.*today · \$61\.20 in 7 days/);
+  assert.doesNotMatch(view.textContent, /main sessions only/i, "not said of figures that hold the subagents");
   assert.doesNotMatch(view.textContent, /need you/);
 
   assert.deepEqual(lines(page).map(l => l.querySelector("strong").textContent), ["alpha", "beta"]);
@@ -452,20 +453,24 @@ test("a_ticket_opens_on_the_report_that_decides_its_group", async () => {
 });
 
 test("history_has_spend_first_with_a_line_per_customer", async () => {
-  const page = await open("work"), history = page.view("work").querySelector("details.history");
+  const page = await open("work", { state: made(d => ({ ...d, cost: { ...d.cost, mainOnly: true }, night: { over: true, from: 0, to: 60, passed: [], failed: [], asked: 0, spend: 3 }, week: [] })) }), history = page.view("work").querySelector("details.history");
   history.open = true;
   history.listeners.toggle.forEach(f => f());
   const first = history.children.find(c => c.tagName === "DIV");
   assert.equal(first.querySelector("h3").textContent, "Spend");
+  assert.match(first.textContent, /Main sessions only\./);
+  assert.match(page.view("work").querySelector(".figures").textContent, /in 7 days · main sessions only/);
+  assert.match(history.textContent, /at API prices, main sessions only.*Spend: main sessions only\./s, "also last night and the last 7 days");
   const rows = first.querySelectorAll(".kv").map(k => k.textContent);
   assert.deepEqual(rows.slice(0, 3), ["Acme$11.00 today · $50.00 in 7 days", "Globex$2.55 today · $11.20 in 7 days", "api$13.55 today · $61.20 in 7 days"]);
   assert.deepEqual(history.querySelectorAll("h3").map(x => x.textContent).filter(x => /today|report|Timeline/i.test(x)), ["Waiting on you, today", "Timeline"]);
 });
 
 test("history_shows_the_hours_of_each_customer_and_of_the_chosen_one_only", async () => {
-  const row = (customer, active) => ({ customer, active, model: 60, tool: active - 60, clock: 3600, typed: 1, cost: 12.4, capped: 1, leftOut: 0,
-    agents: [{ role: "<b>builder</b>", tool: "Codex", active, runs: 2, input: 5, output: 1500, cacheRead: 2e6, cacheWrite: 0 }], tickets: [{ repo: "api", ticket: "", active }] });
-  const record = { month: "2026-01", months: ["2026-01", "2025-12"], from: "2025-12-22", counted: NOW, costNote: "Cost: of the main sessions only.",
+  const row = (customer, active) => ({ customer, active, model: 60, tool: active - 60, clock: 3600, typed: 1, cost: 12.4, unpriced: ["claude-x"], capped: 1, leftOut: 0,
+    agents: [{ role: "<b>builder</b>", tool: "Codex", active, runs: 2, input: 5, output: 1500, cacheRead: 2e6, cacheWrite: 0, cost: 3.5, unpriced: [] }],
+    tickets: [{ repo: "api", ticket: "", active, cost: 0, unpriced: ["claude-x"] }] });
+  const record = { month: "2026-01", months: ["2026-01", "2025-12"], from: "2025-12-22", counted: NOW, costNote: "Cost: at list prices.", stopped: ["globex"],
     customers: [row("acme", 7200), row("", 1800)] };
   for (const customer of ["", "acme"]) {
     const page = await open("work", { customer }), history = page.view("work").querySelector("details.history");
@@ -477,12 +482,13 @@ test("history_shows_the_hours_of_each_customer_and_of_the_chosen_one_only", asyn
     await page.settle();
     assert.deepEqual(page.got.filter(u => u.startsWith("/api/hours")), ["/api/hours?month=2026-01"]);
     const lines = history.querySelectorAll(".hrs summary").map(s => s.textContent);
-    assert.deepEqual(lines.slice(0, 1), ["Acme2.0 h active · 1.0 h clock · 1 message you typed · $12"]);
+    assert.deepEqual(lines.slice(0, 1), ["Acme2.0 h active · 1.0 h clock · 1 message you typed · $12.40 + no price for claude-x"]);
     assert.equal(lines.length, customer ? 1 : 2);
     if (!customer) assert.match(lines[1], /^No customer/);
     assert.match(history.textContent, /Waiting for you, for another agent or on a timer is left out/);
-    assert.match(history.textContent, /Record from .*Cost: of the main sessions only\./);
-    assert.match(history.querySelector(".hrs").textContent, /<b>builder<\/b>Codex2\.0 h22\.0M2k/, "as text, never as HTML");
+    assert.match(history.textContent, /Counting stopped: the customer\.json of globex cannot be read.*Record from .*Cost: at list prices\./);
+    assert.match(history.querySelector(".hrs").textContent, /<b>builder<\/b>Codex2\.0 h\$3\.5022\.0M2k/, "as text, never as HTML");
+    assert.match(history.querySelector(".hrs").textContent, /no ticketapi2\.0 hno price for claude-x/);
   }
 });
 

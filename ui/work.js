@@ -102,7 +102,7 @@ export function createWork(ctx) {
     failedBox.setAttribute("aria-label", failures ? `${failures} failed or blocked: show them` : "Nothing failed or blocked");
     const cost = d.cost && d.cost.today != null ? d.cost : null;
     set(spent, cost ? money(cost.today) : "–");
-    set(spentWords, cost ? `today · ${money(cost.week || 0)} in 7 days` : "spent today");
+    set(spentWords, cost ? `today · ${money(cost.week || 0)} in 7 days${cost.mainOnly ? " · main sessions only" : ""}` : "spent today");
     // the header has no room for the limits on a phone: they are here
     const u = d.usage || {}, windows = u.windows || [];
     once(limits, [windows, u.note], () => [...windows.map(w => h("p", {}, limitLine(w))), u.note ? h("p", {}, u.note) : null].filter(Boolean));

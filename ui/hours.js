@@ -5,6 +5,9 @@ import { h, once, dayClock, date } from "./dom.js";
 
 const FRESH = 300;        // seconds after which an open list is read again
 const hours = s => (s / 3600).toFixed(1) + " h";
+// a cost, with the models that have no price beside it: never a silent 0
+const money = x => [x.cost || !x.unpriced.length ? "$" + x.cost.toFixed(2) : "",
+  x.unpriced.length ? "no price for " + x.unpriced.join(", ") : ""].filter(Boolean).join(" + ");
 const many = n => (n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n));
 const thisMonth = now => { const t = new Date(now * 1000); return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}`; };
 const named = month => new Date(month + "-15T12:00").toLocaleDateString([], { month: "long", year: "numeric" });
@@ -36,13 +39,13 @@ export function createHours(ctx) {
   }
 
   function one(c, name) {
-    const parts = [`${hours(c.active)} active`, `${hours(c.clock)} clock`, `${c.typed} message${c.typed === 1 ? "" : "s"} you typed`, `$${Math.round(c.cost)}`];
+    const parts = [`${hours(c.active)} active`, `${hours(c.clock)} clock`, `${c.typed} message${c.typed === 1 ? "" : "s"} you typed`, money(c)];
     const flags = c.capped || c.leftOut ? `${c.capped} tool steps over 15 minutes are counted as 15. ${c.leftOut} longer waits for a model are left out.` : "";
     const box = h("details", { class: "hrs" }, h("summary", {}, h("b", {}, name), h("span", { class: "mid" }, parts.join(" · "))),
       h("p", { class: "mid" }, `${hours(c.model)} the model, ${hours(c.tool)} tools.${flags && " " + flags}`),
-      table(["Agent", "Tool", "Active", "Runs", "Tokens in", "Out"],
-        c.agents.map(a => [a.role, a.tool, hours(a.active), String(a.runs), many(a.input + a.cacheRead + a.cacheWrite), many(a.output)])),
-      table(["Ticket", "Repo", "Active"], c.tickets.map(t => [t.ticket || "no ticket", t.repo, hours(t.active)])));
+      table(["Agent", "Tool", "Active", "Cost", "Runs", "Tokens in", "Out"],
+        c.agents.map(a => [a.role, a.tool, hours(a.active), money(a), String(a.runs), many(a.input + a.cacheRead + a.cacheWrite), many(a.output)])),
+      table(["Ticket", "Repo", "Active", "Cost"], c.tickets.map(t => [t.ticket || "no ticket", t.repo, hours(t.active), money(t)])));
     box.open = shown.has(c.customer);
     box.addEventListener("toggle", () => { shown[box.open ? "add" : "delete"](c.customer); });
     return box;
@@ -52,9 +55,10 @@ export function createHours(ctx) {
     const now = thisMonth(d.now), months = [...new Set([now, ...(data?.months || [])])].sort().reverse();
     once(month, months, () => months.map(m => h("option", { value: m }, named(m))));
     month.value = chosen || now;
-    note.className = failed ? "err" : "mid";
+    note.className = failed || data?.stopped?.length ? "err" : "mid";
     note.textContent = failed ? "The record could not be read." : !data ? "Reading…"
-      : [data.counted ? `Last counted ${dayClock(data.counted)}.` : "Not counted yet: the office counts at its start and then every hour.",
+      : [data.stopped?.length ? `Counting stopped: the customer.json of ${data.stopped.join(", ")} cannot be read. Nothing new is counted until it can.` : "",
+        data.counted ? `Last counted ${dayClock(data.counted)}.` : "Not counted yet: the office counts at its start and then every hour.",
         data.from ? `Record from ${date(new Date(data.from + "T12:00"))}.` : "", data.costNote].filter(Boolean).join(" ");
     const names = new Map((d.customers || []).map(x => [x.id, x.name])), only = d.only && d.only.id;
     const rows = data && data.month === month.value ? data.customers.filter(c => !only || c.customer === only) : null;

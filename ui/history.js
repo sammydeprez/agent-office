@@ -178,10 +178,11 @@ function nightAndWeek(d) {
   if (d.only) return [];
   const n = d.night, week = d.week || [], top = Math.max(1, ...week.map(r => r.spend));
   const list = a => (a.length ? a.join(", ") : "none");
+  const main = d.cost?.mainOnly;
   return [n ? block(n.over ? "Last night" : "Tonight so far", `From ${clock(n.from)} to ${clock(n.to)}. A ticket counts by its last report in that time.`,
     kv("Ended on a pass", list(n.passed)), kv("Ended on a fail or block", list(n.failed)), kv("Questions for you", String(n.asked)),
-    kv("Spend", `${money(n.spend)} at API prices`)) : null,
-  block("Last 7 days", "Reports and waiting times are counted from the day the office first ran.",
+    kv("Spend", `${money(n.spend)} at API prices${main ? ", main sessions only" : ""}`)) : null,
+  block("Last 7 days", `Reports and waiting times are counted from the day the office first ran.${main ? " Spend: main sessions only." : ""}`,
     h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ...["Day", "Spend", "", "Reports", "Failed", "Waited on you"].map(x => h("th", {}, x)))),
       h("tbody", {}, ...week.map(r => h("tr", {},
         h("td", {}, new Date(r.day * 1000).toLocaleDateString([], { weekday: "short", day: "numeric" })),
@@ -202,7 +203,7 @@ function spend(d) {
   const c = d.cost || {}, x = d.codex;
   const costly = d.workspaces.flatMap(ws => ws.tickets).filter(t => t.cost >= 0.5).sort((a, b) => b.cost - a.cost).slice(0, 6);
   const projects = c.byProject || [];
-  const out = [block("Spend", c.note,
+  const out = [block("Spend", c.mainOnly ? `${c.note} Main sessions only.` : c.note,
     ...(c.today == null ? [] : d.only ? [onlyTotal(d, `${money(c.today || 0)} today · ${money(c.week || 0)} in 7 days`)] : perCustomer(d, c)),
     projects.length ? h("h3", {}, "By project") : null,
     ...projects.map(r => kv(r.project, `${money(r.today)} today · ${money(r.week)} in 7 days`)),

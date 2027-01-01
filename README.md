@@ -189,13 +189,29 @@ Nothing is sent anywhere by itself.
   model longer than that is left out. Both are counted and shown.
 - **Clock** is the time in which at least one agent was active: agents side by side count
   once.
-- A step belongs to the customer of its folder, a worktree to the customer of its repo. A
-  ticket is named only when that is certain: a folder or worktree named after it, or the
-  brief or description that an agent was started with. The rest is "no ticket".
-- The cost is the one the page already has, by the day. With the cost tracker of Claude
-  Code's hooks (`~/.claude/metrics/costs.jsonl`) that is each session's own transcript only:
-  what its subagents used is not in it, and the page says so. The token figures per agent
-  cover all of them.
+- A step belongs to the customer of its folder. A ticket is named only when that is
+  certain: a folder or worktree named after it, or the brief or description that an agent
+  was started with. The rest is "no ticket".
+- A worktree belongs to the customer of its repo, also when it lies in a folder that
+  another customer's settings list.
+- The time in which Claude Code compacts a conversation is left out.
+- A command that sleeps counts without the seconds it sleeps; one that only waits (a loop
+  with `sleep`, `hc wait`, `gh run watch`) not at all.
+- A permission prompt that you answered leaves out its whole tool step, also the time in
+  which the tool then ran: the log does not say when you answered.
+
+**Cost** is worked out when it is shown, from the counted tokens, subagents included, per
+customer, agent and ticket. It is what those tokens would cost at API list prices (`PRICES`
+in `hours.py`, dated there), not what your subscription costs. A model without a price is
+named beside the sum ("no price for ..."), never counted as 0. Also not in it: web
+searches, the calls that an app makes on the side and does not write in its logs, and the
+higher price of US-only inference. On four large sessions the
+sum was 3 to 5% under Claude Code's own total. Fast mode has no price in the table. The spend elsewhere
+on the page is another figure; with the cost tracker of Claude Code's hooks it says "main
+sessions only".
+
+If a `customer.json` cannot be read, nothing is counted, so that no time goes under another
+name; the page and the command say whose. The next count takes it all up.
 
 The office counts at its start and then every hour, in a process of its own at low
 priority, and reads only what is new in `~/.claude/projects` and `~/.codex/sessions`. The

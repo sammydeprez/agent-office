@@ -26,6 +26,31 @@ TOOL_CAP = 900          # a tool step longer than this counts for this long, and
 MODEL_LIMIT = 900       # a longer wait for the model is a session that broke off: left out, and counted as such
 KEPT_LOGS = 29          # days of logs that Claude Code surely still has: a new definition covers those fully
 
+# List prices in dollars per million tokens: (input, output, cache read, 5-minute cache write, 1-hour cache write).
+# As on PRICES_OF at platform.claude.com/docs/en/about-claude/pricing and developers.openai.com/api/docs/pricing.
+# OpenAI's writes are its 30-minute and 12-hour ones. Only exact models: another one has no price.
+PRICES_OF = "2027-01-01"
+PRICES = {
+    **dict.fromkeys(("claude-fable-5-2", "claude-mythos-5-2"), (8, 40, 0.20, 10, 16)),
+    **dict.fromkeys(("claude-fable-5-1", "claude-mythos-5-1"), (10, 50, 0.25, 12.50, 20)),
+    **dict.fromkeys(("claude-fable-5", "claude-mythos-5"), (10, 50, 1, 12.50, 20)),
+    **dict.fromkeys(("claude-opus-5-6", "claude-opus-5-5"), (4, 20, 0.20, 5, 8)),
+    **dict.fromkeys(("claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5"), (5, 25, 0.50, 6.25, 10)),
+    **dict.fromkeys(("claude-sonnet-5-6", "claude-sonnet-5-5"), (2, 10, 0.10, 2.50, 4)),
+    "claude-sonnet-5": (2, 10, 0.20, 2.50, 4),
+    "claude-sonnet-4-6": (3, 15, 0.30, 3.75, 6),
+    "claude-haiku-4-5": (1, 5, 0.10, 1.25, 2),
+    "claude-haiku-5-5": (0.10, 0.50, 0.01, 0.125, 0.20),
+    "claude-haiku-5-5 (long prompts)": (0.50, 2.50, 0.05, 0.625, 1),
+    "gpt-6.2-sol": (2, 10, 0.10, 2.50, 5),
+    "gpt-6.2-sol (long prompts)": (4, 15, 0.20, 5, 10),
+    "gpt-6.3-astra": (8, 40, 0.40, 10, 20),
+    "gpt-6.3-astra (long prompts)": (16, 60, 0.80, 20, 40),
+}
+# a request with a longer prompt than this costs more, as a whole; its tokens are kept apart
+LONG_OVER = {"claude-haiku-5-5": 100_000, "gpt-6.2-sol": 272_000, "gpt-6.3-astra": 272_000}
+TOKENS = ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h")      # in the order of a price
+
 # how each figure of a row is added up
 FIGURES = ("active", "model_s", "tool_s", "runs", "input", "output", "cache_read", "cache_write_5m", "cache_write_1h", "capped", "left_out")
 KEY = ("def", "day", "customer", "repo", "ticket", "tool", "role", "model")
@@ -34,9 +59,7 @@ create table if not exists rows ({", ".join(KEY)}, {", ".join(n + " real not nul
 create table if not exists spans (def, day, customer, a real, b real);
 create index if not exists spans_day on spans (def, day, customer);
 create table if not exists typed (def, day, customer, n integer, primary key (def, day, customer));
-create table if not exists money (def, day, customer, usd real, primary key (def, day, customer));
 create table if not exists seen (def, k blob, primary key (def, k)) without rowid;
-create table if not exists sessions (def, k blob, high real, customer text, primary key (def, k));
 create table if not exists files (def, k blob, size integer, mtime real, pos integer, head blob, state text, primary key (def, k));
 create table if not exists meta (k primary key, v);
 """
@@ -81,6 +104,28 @@ def _by_day(a, b):
 
 def _slug(text):
     return re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-")
+
+
+def _model(name):
+    """A model's name without the date of its snapshot."""
+    return re.sub(r"-\d{8}$", "", name or "")
+
+
+def _priced_as(model, figures, fast=False):
+    """The name that the tokens of one request are kept under: it says what else decides their price."""
+    name = _model(model)
+    if fast:                     # its price is not in the table
+        return name + " (fast)"
+    prompt = sum(figures[n] for n in TOKENS if n != "output")
+    return name + " (long prompts)" if prompt > LONG_OVER.get(name, float("inf")) else model
+
+
+def price_of(row):
+    """What the tokens of a row cost at list price; None when its model has no price."""
+    if not any(row[n] for n in TOKENS):
+        return 0.0
+    price = PRICES.get(_model(row["model"]))
+    return None if price is None else sum(row[n] * p for n, p in zip(TOKENS, price)) / 1e6
 
 
 def how_waits(name, given):
@@ -203,7 +248,7 @@ class Counter:
         self.clear()
 
     def clear(self):
-        self.rows, self.spans, self.typed, self.money = {}, {}, {}, {}
+        self.rows, self.spans, self.typed = {}, {}, {}
 
     # ----- what a step adds -----
 
@@ -292,9 +337,10 @@ class Counter:
             if usage and mid and self.new("message", mid):
                 written = usage.get("cache_creation") or {}
                 hour = written.get("ephemeral_1h_input_tokens") or 0
-                self.add(st, at, place, model, input=usage.get("input_tokens") or 0, output=usage.get("output_tokens") or 0,
-                         cache_read=usage.get("cache_read_input_tokens") or 0, cache_write_1h=hour,
-                         cache_write_5m=written.get("ephemeral_5m_input_tokens", (usage.get("cache_creation_input_tokens") or 0) - hour))
+                used = {"input": usage.get("input_tokens") or 0, "output": usage.get("output_tokens") or 0,
+                        "cache_read": usage.get("cache_read_input_tokens") or 0, "cache_write_1h": hour,
+                        "cache_write_5m": written.get("ephemeral_5m_input_tokens", (usage.get("cache_creation_input_tokens") or 0) - hour)}
+                self.add(st, at, place, _priced_as(model, used, usage.get("speed") == "fast"), **used)
             st.update(mid=mid, end=message.get("stop_reason") in ("end_turn", "stop_sequence", "refusal"), setup=None)
         elif results:
             waits, model = st["tools"].pop(results[0].get("tool_use_id"), [0, ""])
@@ -332,8 +378,9 @@ class Counter:
             usage = payload.get("usage") or {}
             if self.new("message", payload.get("response_id") or (st["agent"], d.get("timestamp"))):
                 cached, written = usage.get("cached_input_tokens") or 0, usage.get("cache_write_input_tokens") or 0
-                self.add(st, at, place, payload.get("model") or st["model"], input=max(0, (usage.get("input_tokens") or 0) - cached - written),
-                         output=usage.get("output_tokens") or 0, cache_read=cached, cache_write_5m=written)
+                used = {"input": max(0, (usage.get("input_tokens") or 0) - cached - written), "output": usage.get("output_tokens") or 0,
+                        "cache_read": cached, "cache_write_5m": written, "cache_write_1h": 0}
+                self.add(st, at, place, _priced_as(payload.get("model") or st["model"], used), **used)
             return
         if kind == "event_msg":
             if sub == "task_started":
@@ -376,31 +423,6 @@ class Counter:
         key = (_day(at), place[0])
         self.typed[key] = self.typed.get(key, 0) + 1
 
-    def cost(self, d, started_in, coded):
-        """A row of the cost tracker: the total of a session so far. The page gives it to where the session started."""
-        try:
-            usd = float(d.get("estimated_cost_usd", d.get("cost")) or 0)
-            stamp = d["timestamp"]
-            at = stamp if isinstance(stamp, (int, float)) else _at(stamp)
-            day = _day(at)
-        except (KeyError, TypeError, ValueError, OverflowError):
-            return
-        key = _hash("session", d.get("session_id"))
-        known = self.db.execute("select high, customer from sessions where def = ? and k = ?", (DEFINITION, key)).fetchone()
-        if known:
-            high, customer = known
-        else:
-            high, customer = 0.0, None
-            transcript = d.get("transcript_path") if isinstance(d.get("transcript_path"), str) else ""
-            folder = d.get("cwd") or (started_in(transcript) if transcript else "")
-            if not folder and transcript:
-                customer = coded(Path(transcript).parent.name, self.places.configs, self.places.root)
-            if customer is None:
-                customer = self.places(folder)[0]
-        if usd > high:
-            self.money[(day, customer)] = self.money.get((day, customer), 0) + usd - high
-        self.db.execute("insert or replace into sessions values (?, ?, ?, ?)", (DEFINITION, key, max(high, usd), customer))
-
     # ----- writing -----
 
     def save(self, key, size, mtime, pos, head, state):
@@ -420,9 +442,8 @@ class Counter:
                     merged.append([a, b])
             db.execute("delete from spans where def = ? and day = ? and customer = ?", where)
             db.executemany("insert into spans values (?, ?, ?, ?, ?)", [where + (a, b) for a, b in merged])
-        for table, column, found in (("typed", "n", self.typed), ("money", "usd", self.money)):
-            db.executemany(f"insert into {table} values (?, ?, ?, ?) on conflict (def, day, customer) do update set {column} = {column} + excluded.{column}",
-                           [(DEFINITION, day, customer, value) for (day, customer), value in found.items()])
+        db.executemany("insert into typed values (?, ?, ?, ?) on conflict (def, day, customer) do update set n = n + excluded.n",
+                       [(DEFINITION, day, customer, n) for (day, customer), n in self.typed.items()])
         db.execute("insert or replace into files values (?, ?, ?, ?, ?, ?, ?)", (DEFINITION, key, size, mtime, pos, head, json.dumps(state)))
 
     def take_in(self, path, start, feed):
@@ -491,10 +512,11 @@ def _open(store):
     return sqlite3.connect(Path(store) / "hours.db", timeout=60, isolation_level=None)
 
 
-def count(store, root, configs, customer_of, claude, codex, questions=None, costs=(), started_in=None, coded=None, now=None):
+def count(store, root, configs, customer_of, claude, codex, questions=None, now=None, broken=()):
     """Takes in what is new. claude: the projects folder of Claude Code; codex: the sessions folder of Codex;
-    questions: the office's questions.jsonl; costs: the files of the cost tracker, the first that is there counts,
-    as on the page. Returns how much was read, or None while another count is running."""
+    questions: the office's questions.jsonl. broken: the customers whose settings cannot be read; with one of them,
+    nothing is counted, as their time would go under another name. Returns how much was read, or None while another
+    count is running."""
     now = time.time() if now is None else now
     store, claude = Path(store), Path(claude)
     old = os.umask(0o077)
@@ -511,31 +533,20 @@ def count(store, root, configs, customer_of, claude, codex, questions=None, cost
                 db.execute("pragma journal_mode=wal")
                 db.executescript(SCHEMA)
                 (store / "hours.db").chmod(0o600)
+                db.execute("insert or replace into meta values ('stopped', ?)", (json.dumps(list(broken)),))
+                if broken:
+                    return {"files": 0, "read": 0, "stopped": list(broken)}
                 if not db.execute("select 1 from meta where k = ?", (f"whole_from {DEFINITION}",)).fetchone():
                     first = not db.execute("select 1 from meta where k like 'whole_from %'").fetchone()
                     db.execute("insert into meta values (?, ?)", (f"whole_from {DEFINITION}", "" if first else _day(now - KEPT_LOGS * 86400)))
-                return _count(db, Places(root, configs, customer_of), claude, Path(codex), questions, costs,
-                              started_in or _started_in, coded or (lambda *a: None), now)
+                return _count(db, Places(root, configs, customer_of), claude, Path(codex), questions, now)
         finally:
             os.close(lock)
     finally:
         os.umask(old)
 
 
-def _started_in(transcript):
-    try:
-        with open(transcript, errors="replace") as fh:
-            for _, line in zip(range(30), fh):
-                with contextlib.suppress(ValueError, AttributeError):
-                    cwd = json.loads(line).get("cwd")
-                    if isinstance(cwd, str):
-                        return cwd
-    except (OSError, ValueError):
-        pass
-    return ""
-
-
-def _count(db, places, claude, codex, questions, costs, started_in, coded, now):
+def _count(db, places, claude, codex, questions, now):
     counter = Counter(db, places, _windows(questions))
     done = {"files": 0, "read": 0}
 
@@ -563,11 +574,6 @@ def _count(db, places, claude, codex, questions, costs, started_in, coded, now):
         take(path, start, counter.claude)
     for path in sorted(codex.rglob("*.jsonl")):
         take(path, lambda: state(tool="Codex", role="codex", agent=path.stem, model="", place=["", "", ""], cwd="", waiting=False), counter.codex)
-    found = next((Path(p) for p in costs if Path(p).is_file()), None)
-    if found:
-        take(found, dict, lambda st, d: counter.cost(d, started_in, coded))
-        # the cost tracker of Claude Code's hooks sums a session's own transcript; the status line's figure is the whole of it
-        db.execute("insert or replace into meta values ('cost_main_only', ?)", (int(found.name == "costs.jsonl" and found.parent.name == "metrics"),))
     db.execute("insert or replace into meta values ('counted', ?)", (now,))
     return done
 
@@ -578,13 +584,13 @@ def _chosen(db):
     """{day: the definition whose figures count for it}: the newest that covers the day whole, else the oldest."""
     whole = {int(k.split()[1]): v for k, v in db.execute("select k, v from meta where k like 'whole_from %'")}
     days = {}
-    for d, day in db.execute("select def, day from rows union select def, day from money union select def, day from typed"):
+    for d, day in db.execute("select def, day from rows union select def, day from typed"):
         days.setdefault(day, []).append(d)
     return {day: max([d for d in found if day >= whole.get(d, "")] or [min(found)]) for day, found in days.items()}
 
 
 def _read(store, month):
-    """(rows as dicts, {(day, customer): [clock seconds, typed, usd]}, all days, what is kept under meta) of a month."""
+    """(rows as dicts, {(day, customer): [clock seconds, typed]}, all days, what is kept under meta) of a month."""
     if not (Path(store) / "hours.db").is_file():
         return [], {}, [], {}
     with contextlib.closing(_open(store)) as db:
@@ -596,17 +602,26 @@ def _read(store, month):
         rows = [r for r in (dict(zip(names, values)) for values in cursor) if mine(r["def"], r["day"])]
         days = {}
         for place, query in enumerate(("select def, day, customer, sum(b - a) from spans where day like ? group by def, day, customer",
-                                       "select def, day, customer, n from typed where day like ?",
-                                       "select def, day, customer, usd from money where day like ?")):
+                                       "select def, day, customer, n from typed where day like ?")):
             for d, day, customer, value in db.execute(query, (month + "%",)):
                 if mine(d, day):
-                    days.setdefault((day, customer), [0, 0, 0])[place] = value
+                    days.setdefault((day, customer), [0, 0])[place] = value
         return rows, days, sorted(chosen), dict(db.execute("select k, v from meta"))
 
 
-def cost_note(main_only):
-    return "Cost: list price of the main sessions only, as on this page; what their subagents used is not in it." if main_only \
-        else "Cost: list price of the sessions with their subagents, as on this page."
+def _add_cost(to, row):
+    usd = price_of(row)
+    if usd is None:
+        if "unpriced" in to:
+            to["unpriced"].add(row["model"] or "(unknown model)")
+    else:
+        to["cost"] += usd
+
+
+def money(found):
+    """The cost of a customer, agent or ticket, with the models that it lacks beside it."""
+    sums = ["$" + format(found["cost"], ".2f")] if found["cost"] or not found["unpriced"] else []
+    return " + ".join(sums + ([f"no price for {', '.join(found['unpriced'])}"] if found["unpriced"] else []))
 
 
 def report(store, month):
@@ -616,7 +631,7 @@ def report(store, month):
 
     def customer(cid):
         return customers.setdefault(cid, {"customer": cid, "active": 0, "model": 0, "tool": 0, "clock": 0, "typed": 0, "cost": 0,
-                                          "capped": 0, "leftOut": 0, "agents": {}, "tickets": {}})
+                                          "unpriced": set(), "capped": 0, "leftOut": 0, "agents": {}, "tickets": {}})
     for r in rows:
         c = customer(r["customer"])
         c["active"] += r["active"]
@@ -625,26 +640,33 @@ def report(store, month):
         c["capped"] += int(r["capped"])
         c["leftOut"] += int(r["left_out"])
         a = c["agents"].setdefault((r["role"], r["tool"]), {"role": r["role"], "tool": r["tool"], "active": 0, "runs": 0, "input": 0,
-                                                            "output": 0, "cacheRead": 0, "cacheWrite": 0})
+                                                            "output": 0, "cacheRead": 0, "cacheWrite": 0,
+                                                            "cost": 0, "unpriced": set()})
         a["active"] += r["active"]
         a["runs"] += int(r["runs"])
         a["input"] += int(r["input"])
         a["output"] += int(r["output"])
         a["cacheRead"] += int(r["cache_read"])
         a["cacheWrite"] += int(r["cache_write_5m"] + r["cache_write_1h"])
-        t = c["tickets"].setdefault((r["repo"], r["ticket"]), {"repo": r["repo"], "ticket": r["ticket"], "active": 0})
+        t = c["tickets"].setdefault((r["repo"], r["ticket"]), {"repo": r["repo"], "ticket": r["ticket"], "active": 0,
+                                                              "cost": 0, "unpriced": set()})
         t["active"] += r["active"]
-    for (day, cid), (clock, typed, usd) in days.items():
+        for found in (c, a, t):
+            _add_cost(found, r)
+    for (day, cid), (clock, typed) in days.items():
         c = customer(cid)
         c["clock"] += clock
         c["typed"] += int(typed)
-        c["cost"] += usd
     for c in customers.values():
         c["agents"] = sorted(c["agents"].values(), key=lambda a: -a["active"])
         c["tickets"] = sorted(c["tickets"].values(), key=lambda t: -t["active"])
-        c["cost"] = round(c["cost"], 2)
+        for found in (c, *c["agents"], *c["tickets"]):
+            found.update(cost=round(found["cost"], 6), unpriced=sorted(found["unpriced"]))
     return {"month": month, "months": sorted({d[:7] for d in all_days}, reverse=True), "from": all_days[0] if all_days else None,
-            "counted": meta.get("counted"), "definition": DEFINITION, "costNote": cost_note(meta.get("cost_main_only")), "customers": sorted(customers.values(), key=lambda c: (-c["active"], c["customer"]))}
+            "counted": meta.get("counted"), "definition": DEFINITION, "stopped": json.loads(meta.get("stopped") or "[]"),
+            "costNote": f"Cost: what the counted tokens, subagents included, would cost at API list prices of {PRICES_OF}; "
+                        "not what the subscription costs.",
+            "customers": sorted(customers.values(), key=lambda c: (-c["active"], c["customer"]))}
 
 
 def csv_text(store, month, customer=None):
@@ -660,14 +682,18 @@ def csv_text(store, month, customer=None):
     # a name that a spreadsheet would run as a formula stays a name
     safe = lambda text: "'" + text if text[:1] in ("=", "+", "-", "@") else text
     wanted = lambda cid: customer is None or cid == customer
+
+    def cost(row):
+        usd = price_of(row)
+        return f"no price for {row['model'] or '(unknown model)'}" if usd is None else round(usd, 6)
     for r in sorted(rows, key=lambda r: tuple(str(r[k]) for k in KEY[1:])):
         if wanted(r["customer"]):
             writer.writerow((r["day"], safe(r["customer"] or "no customer"), safe(r["repo"]), safe(r["ticket"]), r["tool"], safe(r["role"]),
                              safe(r["model"]), *(round(r[n], 1) if n in ("active", "model_s", "tool_s") else int(r[n]) for n in FIGURES),
-                             "", "", "", r["def"]))
+                             "", "", cost(r), r["def"]))
     chosen = {r["day"]: r["def"] for r in rows}
-    for (day, cid), (clock, typed, usd) in sorted(days.items()):
+    for (day, cid), (clock, typed) in sorted(days.items()):
         if wanted(cid):
             writer.writerow((day, safe(cid or "no customer"), "", "", "", "(day)", "", *[""] * len(FIGURES), round(clock, 1), int(typed),
-                             round(usd, 2), chosen.get(day, DEFINITION)))
+                             "", chosen.get(day, DEFINITION)))
     return out.getvalue()
