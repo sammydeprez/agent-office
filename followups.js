@@ -81,7 +81,6 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
     if (not) out.push(`${not} ${were(not)} not checked`);
     if (half) out.push(`${half} ${were(half)} not read completely`);
     if (d.left || d.notJudged) out.push("not every message was judged");
-    if (d.boardProblems.length) out.push("not every board was read");
     return out;
   }
   const complete = l => !unchecked(l).length;
@@ -254,9 +253,6 @@ export function createLists({ post, token, fetch, now = () => Date.now(), onChan
     if (d.left || d.notJudged) text(d.left ? `${some(d.left, "message")} not judged yet` : "Not every message was judged", sentence(d.notJudged),
       `${d.left === 1 ? "It is" : "They are"} not in the list below.`,
       d.notJudged.startsWith("budget_usd") ? "Raise the budget in Settings, then Refresh." : "The next check tries again; Refresh does it now.");
-    for (const b of d.boardProblems)
-      text(`The board of ${b.path.replace(/\/\.agent-work\/board\.md$/, "").split("/").slice(-2).join("/")} was not read`, `${b.path} · ${sentence(b.error)}`,
-        "Where it differs from Jira is not in the list below. Correct the file, then Refresh.");
     return out;
   }
 

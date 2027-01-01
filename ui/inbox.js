@@ -51,10 +51,13 @@ export function rows(d, lists, part, customer, search) {
   // a discussion goes by what it is about: its session's name is cut off, and its question says little next to another one
   const asked = q => {
     const about = aboutOf(d, lists, q.address);
-    return { key: "q:" + q.id, kind: q.ask ? "agent" : "told", who: about ? about.who : q.name, text: about ? lineOf(about, q) : q.title,
+    const who = about ? about.who : q.name;
+    return { key: "q:" + q.id, kind: q.ask ? "agent" : "told", who, first: who, text: about ? lineOf(about, q) : q.title,
              ts: q.askedAt, customer: q.customer || "", customerName: nameOf(q.customer), q, about };
   };
+  // first: the name in the row. In To do, and for your own message, your name says nothing: then the source
   const of = (kind, item, what) => ({ key: `i:${item.customer}:${item.id}`, kind, who: item.author || SOURCES[item.source] || item.source,
+    first: (part !== "to_do" && !item.byMe && item.author) || SOURCES[item.source] || item.source,
     text: item.summary, ts: item.since ?? item.at, customer: item.customer, customerName: item.customerName, item, what });
   const newest = (a, b) => b.ts - a.ts;
   const groups = [];
@@ -170,6 +173,7 @@ export function createInbox(ctx) {
     if (!phone.matches || el.classList.contains("open")) return;
     if (fold) owed = true; else entry();
     el.classList.add("open"); list.inert = true;
+    reading.fit();                               // only now it has a size
     if (focus) reading.focus();
   }
   function shut() {
@@ -216,15 +220,26 @@ export function createInbox(ctx) {
   // the row at the top of the list stays there, though folding changes the height of the rows
   let top = null, narrow = phone.matches;
   const offset = node => node.getBoundingClientRect().top - list.getBoundingClientRect().top;
+  let width = globalThis.innerWidth;
   list.addEventListener("scroll", () => {
-    if (phone.matches !== narrow) return;      // moved by the new width itself
+    if (phone.matches !== narrow || globalThis.innerWidth !== width) return;      // moved by the new width itself
     const under = filters.getBoundingClientRect().bottom, row = [...groups.children].find(n => n.getBoundingClientRect().bottom > under);
     top = row && list.scrollTop ? { row, at: offset(row) } : null;
   });
   const keepPlace = () => {
     narrow = phone.matches;
-    if (top && top.row.isConnected) list.scrollTop += offset(top.row) - top.at;
+    if (!top || !top.row.isConnected) return;
+    // a row that was partly above the top and is lower now stays in sight
+    const under = filters.getBoundingClientRect().bottom - list.getBoundingClientRect().top;
+    const at = Math.max(top.at, under - top.row.getBoundingClientRect().height / 2);
+    list.scrollTop += offset(top.row) - (top.row.getBoundingClientRect().height ? at : top.at);
   };
+  // another width wraps the rows anew, also without crossing the line of the phone
+  addEventListener("resize", () => {
+    if (globalThis.innerWidth !== width && phone.matches === narrow) keepPlace();
+    width = globalThis.innerWidth;
+    reading.fit();
+  });
 
   phone.addEventListener("change", () => {
     if (!phone.matches) unfold();
@@ -371,9 +386,9 @@ export function createInbox(ctx) {
   function rowEl(r) {
     let e = rowEls.get(r.key);
     if (!e) {
-      const dot = h("u", { "aria-hidden": "true" }), who = h("strong", {}), text = h("span", {}), when = h("small", {});
-      const button = h("button", { type: "button", class: "row", "data-key": r.key }, dot, who, text, when);
-      e = Object.assign(button, { dot, who, textEl: text, when });
+      const dot = h("u", { "aria-hidden": "true" }), who = h("strong", {}), text = h("span", {}), where = h("em", {}), when = h("small", {});
+      const button = h("button", { type: "button", class: "row", "data-key": r.key }, dot, who, text, where, when);
+      e = Object.assign(button, { dot, who, textEl: text, where, when });
       rowEls.set(r.key, e);
     }
     e.onclick = event => {
@@ -383,7 +398,9 @@ export function createInbox(ctx) {
       if (event.detail === 0) reading.focusTitle();      // opened with the keyboard
     };
     const set = (node, value) => { if (node.textContent !== value) node.textContent = value; };
-    set(e.who, r.who); set(e.textEl, r.text); set(e.when, age(r.ts, d.now));
+    set(e.who, r.first); set(e.textEl, r.text); set(e.when, age(r.ts, d.now));
+    // under all customers a person's row says whose it is
+    set(e.where, (r.item && !ctx.customer() && r.customerName) || ""); e.where.hidden = !e.where.textContent;
     e.dot.className = r.kind === "agent" ? "" : "no";
     if (selected && selected.key === r.key) e.setAttribute("aria-current", "true"); else e.removeAttribute("aria-current");
     return e;

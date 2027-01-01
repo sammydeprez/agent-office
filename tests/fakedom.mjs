@@ -86,7 +86,7 @@ class Element {
   addEventListener(type, f) { (this.listeners[type] ||= []).push(f); }
   focus() { this.doc.activeElement = this; }
   click() { this.doc.click(this); }
-  getBoundingClientRect() { return { top: this.top, bottom: this.top, left: 0, right: 0, width: 0, height: 0 }; }
+  getBoundingClientRect() { return { top: this.top, bottom: this.top + (this.height || 0), left: 0, right: 0, width: 0, height: this.height || 0 }; }
   scrollIntoView() { this.scrolledTo = true; for (let at = this.parentNode; at; at = at.parentNode) if (at.tagName === "SECTION") at.scrollTop = this.scrolls ?? at.scrollTop + 100; }
   showModal() { this.open = true; }
   close() { this.open = false; }

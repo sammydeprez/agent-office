@@ -220,13 +220,17 @@ test("what_was_not_checked_is_said_and_the_desk_agrees", async () => {
   assert.deepEqual(page.followups.problems("acme").map(p => p.join(" ")), [
     "Jira failed Jira answered (401). Tickets may be missing or out of date. Renew the token in the Keychain, then Refresh.",
     "2 messages not judged yet They are not in the list below. The next check tries again; Refresh does it now.",
-    "The board of w/shop was not read /w/shop/.agent-work/board.md · No table. Where it differs from Jira is not in the list below. Correct the file, then Refresh.",
   ]);
-  assert.deepEqual(page.followups.unchecked("acme"), ["Jira was not checked", "not every message was judged", "not every board was read"]);
+  assert.deepEqual(page.followups.unchecked("acme"), ["Jira was not checked", "not every message was judged"]);
   assert.deepEqual(page.followups.desk("acme"), { id: "pm:acme", name: "Acme PM", state: "present", says: "1+ wait on you" });
   page.server.lists.acme.notJudged = "budget_usd ran out";
   await page.update();
   assert.match(page.followups.problems("acme")[1].join(" "), /Raise the budget in Settings, then Refresh\.$/);
+  // a board that cannot be read is no alarm: the card in Settings tells it, and the count stays sure
+  Object.assign(page.server.lists.acme, { left: 0, notJudged: "", sources: [] });
+  await page.update();
+  assert.deepEqual([page.followups.problems("acme"), page.followups.unchecked("acme"), page.followups.count("acme").sure], [[], [], true]);
+  assert.equal(page.followups.desk("acme").says, "1 waits on you");
   // Azure DevOps has no token in the Keychain to renew
   Object.assign(page.server.lists.acme, { left: 0, notJudged: "", boardProblems: [], sources: [
     source("azure", "Azure DevOps is not signed in: run az login in a terminal")] });

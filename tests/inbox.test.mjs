@@ -64,6 +64,16 @@ test("search_looks_in_name_summary_source_and_customer", () => {
   assert.equal(rows(d, lists, "waiting_on_you", "", "gitlab").groups[0].folded, false, "what is searched for is not folded away");
 });
 
+test("the_first_column_names_the_source_in_to_do_and_for_your_own_message", () => {
+  const lists = fakeLists([item(1, 1, { part: "to_do", source: "devcenter" }), item(2, 2, { byMe: true, source: "jira" }), item(3, 3)]);
+  const first = (part, search = "") => rows(state(), lists, part, "", search).groups.flatMap(g => g.rows.map(r => [r.first, r.who]));
+  assert.deepEqual(first("to_do"), [["Dev Center", "Ann"]]);
+  assert.deepEqual(first("waiting_on_you"), [["Ann", "Ann"], ["Jira", "Ann"]]);
+  assert.deepEqual(first("to_do", "ann"), [["Dev Center", "Ann"]], "the search keeps finding by author");
+  const asked = rows(state([question(4, 4)]), fakeLists(), "waiting_on_you", "", "").groups[0].rows[0];
+  assert.equal(asked.first, "Bo4");
+});
+
 test("board_lines_are_not_in_the_inbox", () => {
   const d = state([], { workspaces: [{ repo: "api", needs: [{ text: "API-77 waits for the user", section: "Blocked" }], tickets: [] }] });
   for (const part of ["waiting_on_you", "to_do", "waiting_on_them", "news"])

@@ -1303,8 +1303,60 @@ def question_title(item) -> str:
         for sentence in reversed(re.split(r"(?<=[.!?])(?<!e\.g\.)(?<!i\.e\.)\s+", " ".join(paragraph))):
             if re.search(r"\w.*\?[\"')*_`]*$", sentence):
                 title = sentence[:sentence.rindex("?") + 1].lstrip(PROMPT_MARKS)
-                return title if len(title) <= 140 else title[:139] + "…"
+                return one_line(title)
     return "Stopped on a prompt" if item["kind"] == "blocked" else "Waits for your reply"
+
+
+def one_line(text):
+    return text if len(text) <= 140 else text[:139] + "…"
+
+
+# what the terminal draws over or under what the agent said
+OVERLAY_RE = re.compile(r"Jump to bottom \([^()]*\) ↓|※.*$")
+# a line of the terminal itself: a status or "done" line, a key hint, the status bar
+FURNITURE_RE = re.compile(r"^\s*[·✢✳✶✻✽⏵▸⠁-⣿]|esc to interrupt|ctrl\+\w to |shift\+tab|\? for shortcuts|disable recaps|ctx \d+%"
+                          r"|( [·|] .*){2}")
+# a tool that the agent ran, and what it printed: "⏺ Bash(npm test)", "⎿  42 passed"
+TOOL_RE = re.compile(r"^\s*([⎿└]|[●⏺•]\s*[A-Za-z][\w-]*\()")
+# a table, a frame, or a line of code
+NOT_PROSE_RE = re.compile(r"[│┃┌┐└┘├┤┬┴┼╭╮╰╯─━═]|^\s*(\||\$ |>>> )|[;{}]\s*$")
+
+
+def last_said(item):
+    """The last sentence of the last paragraph on the screen that the agent wrote as text, "" when there is none.
+    It is terminal text, so it is for the page only: never for a push."""
+    paragraphs, skip, fenced = [[]], "", False
+    for line in agent_lines(item):
+        text = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if text.startswith("```"):
+            fenced, text = not fenced, ""
+        # a recap runs to the next blank line, what a tool printed for as long as it stands further in
+        if skip == "recap" and text and not text.startswith(OUTPUT) or skip == "tool" and (not text or indent >= 4):
+            continue
+        skip = "recap" if text.startswith("※") else "tool" if TOOL_RE.match(line) else ""
+        text = OVERLAY_RE.sub("", text).strip()
+        if skip or fenced or not text or text.startswith(MARKED) or TIMER_RE.match(text) or FURNITURE_RE.search(text) \
+                or NOT_PROSE_RE.search(text):
+            paragraphs.append([])
+            continue
+        if BLOCK_RE.match(text):
+            paragraphs.append([])
+        paragraphs[-1].append(text)
+    for paragraph in reversed(paragraphs):
+        words = " ".join(paragraph).replace("**", "").replace("`", "")
+        for sentence in reversed(re.split(r"(?<=[.!?…])(?<!e\.g\.)(?<!i\.e\.)\s+", words)):
+            sentence = sentence.lstrip(PROMPT_MARKS + "#")
+            if re.search(r"[.!…][\"')\]_]*$", sentence) and re.search(r"[^\W\d_]{2}", sentence):
+                return one_line(sentence)
+    return ""
+
+
+def list_title(item) -> str:
+    """The title of a question as the page shows it. A finished turn that asks nothing in so many words shows
+    the last thing the agent said. Pushes keep to question_title."""
+    title = question_title(item)
+    return last_said(item) or title if title == "Waits for your reply" else title
 
 
 def tidy_reply(lines, tool=None):
@@ -1653,7 +1705,7 @@ class Questions:
         opened = [i for i in self.items if i["status"] == "open"]
         done = [i for i in self.items if i["status"] != "open"][-40:]
         public = lambda i, drop: {k: v for k, v in i.items() if k not in drop}
-        return {"open": [{**public(i, ("pushSecret",)), "ask": self.wants(i), "title": question_title(i),
+        return {"open": [{**public(i, ("pushSecret",)), "ask": self.wants(i), "title": list_title(i),
                           "trust": asks_trust(i), "mark": prompt_mark(i["screen"]) if i["kind"] == "blocked" else "",
                           "options": prompt_options(i["screen"]) if i["kind"] == "blocked" and not i.get("viewOnly") and not asks_trust(i) else []}
                          for i in opened],
@@ -1824,6 +1876,7 @@ def pm_item(item, level, now):
     return {"id": item["id"], "part": item["part"], "summary": item["summary"], "draft": "" if level == "read" else item["draft"],
             "link": https_only(item["link"]), "source": item["source"], "author": item["author"],
             "at": item["ts"], "until": item["until"], "group": item["group"], "madeBy": item["made_by"],
+            "byMe": item.get("byMe", False),        # its newest message is the user's own: the page then names the source
             "since": pm_rules.since(item, now), "old": pm_rules.is_old(item, now)}
 
 
@@ -2323,6 +2376,9 @@ class State:
             items, sources = store.items(now), store.sources()
             mine, later = store.closed_by_me(now, PM_UNDO), store.later(now)
             problems, channels = store.meta("board_problems", []), pm_channels(cfg, store)
+            for item in (*items, *mine):
+                newest = store.messages(item["id"], 1)
+                item["byMe"] = bool(newest and newest[-1]["mine"])
             # a source that failed after an incomplete run has another error than the one kept here
             incomplete = {n for n, s in sources.items() if s["error"] and s["error"] == store.meta("incomplete_" + n)}
         if error and worked and error["at"] < worked["at"] <= now:      # one started by hand: the office did not see it

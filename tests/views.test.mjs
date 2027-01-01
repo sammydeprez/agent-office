@@ -871,6 +871,14 @@ test("a_card_says_per_customer_what_is_set_up_and_whether_it_works", async () =>
   assert.equal(said(stuck, "Dev Center", 1)[1], "Unlock the login keychain on the Mac of the office, then press Refresh in the Inbox.");
 });
 
+test("a_card_tells_which_board_cannot_be_read_and_what_to_do", async () => {
+  const boardProblems = [{ path: "/w/globex/portal/.agent-work/board.md", error: "no table" }];
+  const page = await cards({ settings: id => ({ ...cardOf(id), boardProblems }), list: id => ({ ...cardList(id), boardProblems }) });
+  assert.deepEqual(said(page, "Boards", 1), ["Not compared: that needs Jira.", "1 board was not read.",
+    "/w/globex/portal/.agent-work/board.md: no table.",
+    "Where it differs from Jira is not in the list. Correct the file, then press Refresh in the Inbox."]);
+});
+
 test("a_change_of_a_setting_is_kept_until_it_is_saved_or_cancelled", async () => {
   const page = await cards({ installed: "app" });
   const open = async label => { later(page); await press(page, factOf(page, label), "Change"); return factOf(page, label).querySelector(".edit"); };
@@ -1087,6 +1095,11 @@ test("the_list_keeps_its_top_row_when_the_rows_change_height", async () => {
   assert.equal(list.scrollTop, 340);
   scrolled(); two.top = 10; page.width(false);
   assert.equal(list.scrollTop, 250);
+  // another width on the same side of the line wraps the rows too; what the browser scrolls by itself then does not count
+  globalThis.innerWidth = 951; page.fire("resize");
+  two.top = 10; scrolled();
+  globalThis.innerWidth = 1100; two.top = 70; scrolled(); page.fire("resize");
+  assert.equal(list.scrollTop, 220);
 });
 
 const paneTitle = page => page.view("inbox").querySelector(".read h2");
@@ -1507,4 +1520,87 @@ test("a_tap_goes_to_the_open_app_and_else_opens_it", async () => {
   assert.deepEqual(await worker().tap("http://[x"), [["close"], ["open", "https://office.example/#inbox"]], "one that cannot be read");
   const stuck = page("https://office.example/", { focus: async () => { throw new Error("no"); } });
   assert.deepEqual(await worker({ pages: [stuck] }).tap(at), [["close"]], "also when the browser does not bring it to the front");
+});
+
+/* ---------- the rows of the inbox, and the reply within reach ---------- */
+test("a_row_names_the_source_for_your_own_message_and_the_customer_only_under_all", async () => {
+  const page = await itemPage({ list: people([mail(1, { byMe: true }), mail(2)]) });
+  const cells = () => page.view("inbox").querySelectorAll(".row").map(r => [r.querySelector("strong").textContent, r.querySelector("em").hidden ? "" : r.querySelector("em").textContent]);
+  assert.deepEqual(cells(), [["Slack", "Acme"], ["Ann", "Acme"]]);
+  page.ctx.choose("acme"); await page.settle();
+  assert.deepEqual(cells(), [["Slack", ""], ["Ann", ""]]);
+});
+
+test("the_pane_says_that_a_finished_turn_waits_for_a_reply_and_drops_what_the_terminal_drew_over_it", async () => {
+  const screen = "I pushed it.      Jump to bottom (click) ↓   and more\n※ recap: The cart is fixed. Next is the\n  mail. (disable recaps in /config)\nShall I merge it?";
+  const asked = question("q2", "t2", "beta", { kind: "reply", options: [], title: "Shall I merge it?", screen });
+  const page = await open("inbox", { state: calm(d => ({ ...d, questions: { open: [asked], history: [] } })) });
+  const read = () => page.view("inbox").querySelector(".read");
+  assert.match(read().querySelector(".meta").textContent, /waits for your reply/);
+  assert.equal(read().querySelector(".screen").textContent, "I pushed it. and more\nShall I merge it?");
+  await page.next(d => ({ ...d, questions: { open: [{ ...asked, ask: false }], history: [] } }));
+  page.click(page.buttons(page.view("inbox"), "Show")[0]);
+  page.click(page.view("inbox").querySelector(".row")); await page.settle();
+  assert.match(read().querySelector(".meta").textContent, /finished/);
+  assert.doesNotMatch(read().querySelector(".meta").textContent, /reply/);
+});
+
+// a pane of 700 high in which the Send button ends at `send` and the screen text is 400 high
+const measured = async (page, send) => {
+  const read = page.view("inbox").querySelector(".read");
+  read.clientHeight = 700;
+  const pre = read.querySelector(".screen"), button = read.querySelectorAll(".do button").find(b => !b.hidden);
+  if (pre) pre.height = 400;
+  button.top = send - 44; button.height = 44;
+  page.fire("resize"); await page.settle();
+  return { read, pre, replies: () => page.buttons(read, "Reply") };
+};
+const longScreen = Array.from({ length: 30 }, (_, n) => "line " + n).join("\n");
+const replying = more => calm(d => ({ ...d, questions: { open: [question("q2", "t2", "beta", { kind: "reply", options: [], title: "Merge?", screen: longScreen, ...more })], history: [] } }));
+
+test("on_a_phone_the_screen_text_gives_way_so_that_the_reply_field_and_send_show", async () => {
+  const page = await open("inbox", { state: replying(), phone: true, touch: true });
+  page.click(page.view("inbox").querySelector(".row")); await page.settle(); later(page);
+  const { read, pre, replies } = await measured(page, 900);
+  assert.equal(pre.style.maxHeight, "192px");
+  assert.ok(pre.classList.contains("cut"));
+  assert.equal(replies().length, 0);
+  assert.match(read.textContent, /Show all 30 lines/);
+  await press(page, read, "Show all 30 lines");
+  assert.equal(pre.style.maxHeight, "");
+  assert.equal(replies().length, 1, "all of it: the field is out of sight");
+});
+
+test("where_field_and_send_cannot_fit_Reply_goes_to_the_field", async () => {
+  for (const narrow of [true, false]) {
+    const page = await open("inbox", { state: replying(), phone: narrow, touch: true });
+    page.click(page.view("inbox").querySelector(".row")); await page.settle(); later(page);
+    const { read, pre, replies } = await measured(page, 1200);
+    assert.equal(pre.style.maxHeight, "", "too little room to shorten the text");
+    const [reply] = replies(), area = read.querySelector("textarea");
+    assert.ok(reply.parentNode === read.querySelector(narrow ? ".top" : ".titled"), narrow ? "beside ‹ Inbox" : "beside the title");
+    assert.ok(read.querySelector("article").classList.contains("loose"), "nothing sticks over the field");
+    await press(page, read, "Reply");
+    assert.ok(document.activeElement === area);
+    assert.equal(area.closest("label").scrolledTo, true);
+    assert.equal((await measured(page, 600)).replies().length, 1, "while you type nothing moves");
+    document.activeElement = document.body;
+    const fits = await measured(page, 600);
+    assert.equal(fits.replies().length, 0);
+    assert.ok(!read.querySelector("article").classList.contains("loose"));
+  }
+});
+
+test("no_Reply_without_a_field_nor_with_a_mouse_and_a_draft_out_of_sight_has_one", async () => {
+  const blocked = await open("inbox", { touch: true, phone: true });
+  blocked.click(blocked.view("inbox").querySelector(".row")); await blocked.settle();
+  assert.equal((await measured(blocked, 1200)).replies().length, 0);
+  const mouse = await open("inbox", { state: replying() });
+  const got = await measured(mouse, 1200);
+  assert.deepEqual([got.replies().length, got.pre.style.maxHeight || ""], [0, ""]);
+  for (const [more, count] of [[{ draft: "Hi Ann" }, 1], [{}, 0]]) {
+    const page = await itemPage({ touch: true, phone: true, list: people([mail(1, more)]) });
+    chosen(page, "Item 1"); later(page);
+    assert.equal((await measured(page, 1200)).replies().length, count);
+  }
 });
