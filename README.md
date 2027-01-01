@@ -184,34 +184,43 @@ Nothing is sent anywhere by itself.
 - **Active** is the time from one step to the next inside a turn: the model thinks or
   writes, or a tool runs. Left out: the time before a message (yours, or the report of
   another agent), a question to you, a permission prompt that you answered, waiting for
-  another agent or on a timer (`hc wait`, `sleep`, a foreground agent), and what comes after
-  a session broke off. A tool step longer than 15 minutes counts for 15; a wait for the
-  model longer than that is left out. Both are counted and shown.
+  another agent or on a timer, and what comes after a session broke off. A tool step longer
+  than 15 minutes counts for 15; a wait for the model longer than that is left out. Both
+  are counted and shown.
+- A command that sleeps counts without the seconds it sleeps. One that only waits (`for`,
+  `while` or `until` with a `sleep` inside, also inside `bash -c`, `hc wait`, `gh run watch`,
+  a foreground agent) does not count at all.
+- A permission prompt leaves out the whole tool step it was about, also the time in which
+  the tool then ran: the log does not say when you answered. It is tied to a step by the
+  command on the prompt or by the session that asked. A prompt that cannot be tied takes
+  out nothing; the row says how many steps had one nearby.
 - **Clock** is the time in which at least one agent was active: agents side by side count
-  once.
+  once. **Messages** are what you typed in Claude Code, not what you typed in Codex or
+  answered on a prompt.
 - A step belongs to the customer of its folder. A ticket is named only when that is
   certain: a folder or worktree named after it, or the brief or description that an agent
-  was started with. The rest is "no ticket".
+  was started with, in the workspace of that brief. The rest is "no ticket".
 - A worktree belongs to the customer of its repo, also when it lies in a folder that
   another customer's settings list.
 - The time in which Claude Code compacts a conversation is left out.
-- A command that sleeps counts without the seconds it sleeps; one that only waits (a loop
-  with `sleep`, `hc wait`, `gh run watch`) not at all.
-- A permission prompt that you answered leaves out its whole tool step, also the time in
-  which the tool then ran: the log does not say when you answered.
+- A month that is not recorded whole says from and to which day.
 
-**Cost** is worked out when it is shown, from the counted tokens, subagents included, per
-customer, agent and ticket. It is what those tokens would cost at API list prices (`PRICES`
-in `hours.py`, dated there), not what your subscription costs. A model without a price is
-named beside the sum ("no price for ..."), never counted as 0. Also not in it: web
-searches, the calls that an app makes on the side and does not write in its logs, and the
-higher price of US-only inference. On four large sessions the
-sum was 3 to 5% under Claude Code's own total. Fast mode has no price in the table. The spend elsewhere
-on the page is another figure; with the cost tracker of Claude Code's hooks it says "main
-sessions only".
+**List price** is worked out when it is shown, from the counted tokens, subagents included,
+per customer, agent and ticket. It is what those tokens would cost at API list prices
+(`PRICES` in `hours.py`, dated there), not what your subscription costs. A model without a
+price is named beside the sum ("no price for ..."), never counted as 0; in the CSV its cost
+is empty, `price_known` is "no" and its tokens are in `unpriced_tokens`. Also not in it:
+web searches, the calls that an app makes on the side and does not write in its logs, and
+the higher price of US-only inference. Fast mode has no price in the table. On four large
+sessions the sum was 3 to 5% under Claude Code's own total. The spend elsewhere on the
+page is another figure; with the cost tracker of Claude Code's hooks it says "main sessions
+only".
 
 If a `customer.json` cannot be read, nothing is counted, so that no time goes under another
-name; the page and the command say whose. The next count takes it all up.
+name. A count that stopped or failed is said with its time, on the page and by the command
+(with `--csv` on stderr, and the command then fails); the next count takes it all up. While
+the first count goes on there are no figures and no CSV, and after a change of the rules the
+earlier figures stay until the new count is complete.
 
 The office counts at its start and then every hour, in a process of its own at low
 priority, and reads only what is new in `~/.claude/projects` and `~/.codex/sessions`. The

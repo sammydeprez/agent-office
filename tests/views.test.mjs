@@ -467,11 +467,11 @@ test("history_has_spend_first_with_a_line_per_customer", async () => {
 });
 
 test("history_shows_the_hours_of_each_customer_and_of_the_chosen_one_only", async () => {
-  const row = (customer, active) => ({ customer, active, model: 60, tool: active - 60, clock: 3600, typed: 1, cost: 12.4, unpriced: ["claude-x"], capped: 1, leftOut: 0,
-    agents: [{ role: "<b>builder</b>", tool: "Codex", active, runs: 2, input: 5, output: 1500, cacheRead: 2e6, cacheWrite: 0, cost: 3.5, unpriced: [] }],
-    tickets: [{ repo: "api", ticket: "", active, cost: 0, unpriced: ["claude-x"] }] });
-  const record = { month: "2026-01", months: ["2026-01", "2025-12"], from: "2025-12-22", counted: NOW, costNote: "Cost: at list prices.", stopped: ["globex"],
-    customers: [row("acme", 7200), row("", 1800)] };
+  const row = (customer, min) => ({ customer, min, modelMin: 1, toolMin: min - 1, clockMin: 60, typed: 1, cost: 1234.4, unpriced: ["claude-x"], capped: 1, leftOut: 0, unsure: 0,
+    agents: [{ role: "<b>builder</b>", tool: "Codex", min, runs: 2, input: 5, output: 1500, cacheRead: 2e6, cacheWrite: 0, cost: 3.5, unpriced: [] }],
+    tickets: Array.from({ length: 12 }, (_, i) => ({ repo: "api", ticket: i ? "T-" + "ABCDEFGHIJKL"[i] : "", min, cost: 0, unpriced: ["claude-x"] })) });
+  const record = { month: "2026-01", months: ["2026-01", "2025-12"], from: "2025-12-22", counted: NOW, pricesOf: "2027-01-01", first: false, running: false,
+    partial: true, recorded: ["2026-01-01", "2026-01-12"], problem: { kind: "stopped", at: NOW, who: ["globex"] }, customers: [row("acme", 78), row("", 30)] };
   for (const customer of ["", "acme"]) {
     const page = await open("work", { customer }), history = page.view("work").querySelector("details.history");
     const real = globalThis.fetch;
@@ -482,14 +482,47 @@ test("history_shows_the_hours_of_each_customer_and_of_the_chosen_one_only", asyn
     await page.settle();
     assert.deepEqual(page.got.filter(u => u.startsWith("/api/hours")), ["/api/hours?month=2026-01"]);
     const lines = history.querySelectorAll(".hrs summary").map(s => s.textContent);
-    assert.deepEqual(lines.slice(0, 1), ["Acme2.0 h active · 1.0 h clock · 1 message you typed · $12.40 + no price for claude-x"]);
+    assert.deepEqual(lines.slice(0, 1), ["Acme1 h 18 min active$1,234 + no price for claude-x list price1 h clock1 message"]);
     assert.equal(lines.length, customer ? 1 : 2);
     if (!customer) assert.match(lines[1], /^No customer/);
     assert.match(history.textContent, /Waiting for you, for another agent or on a timer is left out/);
-    assert.match(history.textContent, /Counting stopped: the customer\.json of globex cannot be read.*Record from .*Cost: at list prices\./);
-    assert.match(history.querySelector(".hrs").textContent, /<b>builder<\/b>Codex2\.0 h\$3\.5022\.0M2k/, "as text, never as HTML");
-    assert.match(history.querySelector(".hrs").textContent, /no ticketapi2\.0 hno price for claude-x/);
+    const status = history.querySelector(".hours").querySelector('[role="status"]');
+    assert.match(status.textContent, /^Counting stopped .*: the customer\.json of globex cannot be read\./);
+    assert.equal(status.className, "err");
+    assert.match(history.textContent, /Record from .*January 2026, up to /, "the part of the month right above its figures");
+    assert.equal(history.textContent.includes("1 h 48 min agent hours · 2 messages from you · $2,469 + no price for claude-x at list price"), !customer);
+    const first = history.querySelector(".hrs");
+    assert.match(first.textContent, /<b>builder<\/b>1 h 18 min\$3\.5022\.0M2kCodex/, "as text, never as HTML");
+    assert.match(first.textContent, /no ticket1 h 18 minno price for claude-xapi.*No ticket: work that could not be tied/);
+    assert.doesNotMatch(first.textContent, /T-L/, "the ten largest first");
+    await press(page, first, "Show all 12");
+    assert.match(first.textContent, /T-L/);
   }
+});
+
+test("hours_that_are_not_there_yet_or_cannot_be_read_say_so_and_are_looked_for_again", async () => {
+  const page = await open("work"), history = page.view("work").querySelector("details.history"), real = globalThis.fetch, wait = globalThis.setTimeout;
+  let record = { month: "2026-01", months: [], first: true, running: true, problem: null, counted: null, customers: [] }, later = null;
+  globalThis.fetch = (url, opts) => (url.startsWith("/api/hours") ? Promise.resolve({ ok: Boolean(record), json: async () => record }) : real(url, opts));
+  globalThis.setTimeout = Object.assign((f, ms) => (ms === 4000 ? (later = f, 1) : wait(f, ms)), { real: wait.real });
+  history.open = true;
+  history.listeners.toggle.forEach(f => f());
+  await page.settle();
+  const section = history.querySelector(".hours"), save = page.buttons(section, "Download CSV")[0], month = section.querySelector("select");
+  assert.match(section.textContent, /First count going on/);
+  assert.equal(save.disabled, true);
+  assert.equal(section.querySelector(".hrs"), null);
+  record = { ...record, first: false, counted: NOW, months: ["2026-01", "2025-12"], partial: false };
+  later(); await page.settle();
+  assert.match(section.textContent, /Nothing recorded in January 2026\./);
+  record = null;
+  month.value = "2025-12"; month.onchange(); await page.settle();
+  assert.match(section.textContent, /December 2025 could not be read\. Check that the office is running\./);
+  assert.equal(month.options.length, 2, "the months stay");
+  record = { month: "2025-12", months: ["2026-01", "2025-12"], first: false, counted: NOW - 9000, problem: null, customers: [] };
+  await press(page, section, "Try again");
+  assert.match(section.textContent, /Not counted since .*Nothing recorded in December 2025\./);
+  globalThis.setTimeout = wait;
 });
 
 test("a_long_group_of_tickets_shows_the_rest_on_a_click", async () => {

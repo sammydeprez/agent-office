@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Hours per customer (Work, History, and `python3 server.py hours`): how long the agents themselves worked, without the
-  time they waited for you, for another agent or on a timer; with clock hours, your own messages, the list-price
+  time they waited for you, for another agent or on a timer; with clock hours, the messages you typed, the list-price
   cost of the counted tokens, agents, tickets and a CSV. The spend elsewhere on the page says "main sessions only" where
   it lacks the subagents. The record is kept in `~/.agent-office/hours/`, without any text, and outlives the logs.
 - Inbox: an agent that finished its turn shows the last thing it said, not only that it waits. Where that

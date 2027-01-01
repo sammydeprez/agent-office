@@ -128,6 +128,10 @@ class ActiveTest(Case):
                 ("Bash", "cd /x && timeout 600 hc wait bo", {}, 0),
                 ("Bash", "until grep -q done log; do sleep 5; done", {}, 0),
                 ("Bash", "gh run watch 12", {}, 0),
+                ("Bash", "for i in $(seq 60); do gh pr view 1 && break; sleep 10; done", {}, 0),
+                ("Bash", "cd /x && timeout 300 bash -c 'until grep -q done log; do sleep 5; done'", {}, 0),
+                ("Bash", "make; while true\ndo\n  check\n  sleep 5\ndone", {}, 0),
+                ("Bash", "for f in *.py; do wc $f; done; sleep 540", {}, 60),
                 ("Bash", "sleep 540 && tail log", {}, 60),
                 ("Bash", "sleep 9m", {}, 60),
                 ("Bash", "make a & make b & wait", {}, 600),          # its own two jobs are work
@@ -139,12 +143,21 @@ class ActiveTest(Case):
                 self.count()
                 self.assertEqual(self.active(), 10 + tool_seconds)
 
-    def test_a_prompt_that_the_office_saw_and_he_answered_is_not_active(self):
-        self.write("a", Log(self.shop).msg(0).run(0, seconds=600))
-        self.questions.write_text(json.dumps({"kind": "blocked", "status": "answered", "cwd": str(self.shop),
-                                              "askedAt": DAY + 12, "answeredAt": DAY + 512}) + "\n")
-        self.count()
-        self.assertEqual(self.active(), 110)
+    def test_a_prompt_of_the_office_takes_out_only_the_step_it_is_tied_to(self):
+        # two sessions in one folder, each 10 s of model and a step of 600 s; one prompt: (what the office kept, active, unsure)
+        for name, prompt, active, unsure in (
+                ("its command is on the screen", {"address": "t1", "screen": "Bash command\n  │ deploy --to pro│duction\n 1. Yes"}, 620, 1),
+                ("the session that the hook named", {"address": "a", "screen": "Claude needs your permission to use Bash"}, 620, 1),
+                ("neither", {"address": "t1", "screen": "Do you want to proceed?"}, 1220, 2),
+                ("another folder", {"address": "a", "screen": "Bash", "cwd": str(self.portal)}, 1220, 0)):
+            with self.subTest(name):
+                shutil.rmtree(self.store, True)
+                self.write("a", Log(self.shop).msg(0).run(0, seconds=600, command="deploy --to production"))
+                self.write("b", Log(self.shop).msg(0).run(0, seconds=600, command="run the long checks"))
+                self.questions.write_text(json.dumps({"kind": "blocked", "status": "answered", "cwd": str(self.shop),
+                                                      "askedAt": DAY + 12, "answeredAt": DAY + 512, **prompt}) + "\n")
+                self.count()
+                self.assertEqual((self.active(), self.report()["unsure"]), (active, unsure))
 
     def test_a_session_that_broke_off(self):
         log = Log(self.shop).msg(0).says(10, stop="tool_use").says(7210)               # two hours without a word
@@ -183,6 +196,15 @@ class OnceTest(Case):
         self.assertEqual(sorted((a["role"], round(a["active"])) for a in row["agents"]), [("builder", 30), ("main session", 30)])
         self.assertEqual(sorted((t["ticket"], round(t["active"])) for t in row["tickets"]), [("", 30), ("SHOP-142", 30)])
 
+    def test_minutes_add_up_to_the_sum_as_shown(self):
+        for n, ticket in enumerate(("SHOP-142", "", "")):             # three times 100 s: 5 minutes, not 3 x 2
+            self.write(f"s/subagents/agent-{n}", Log(self.shop, True).msg(0, who="coordinator").run(0, seconds=90),
+                       {"agentType": f"a{n}", "description": ticket})
+        self.count()
+        row = self.report()
+        self.assertEqual((row["min"], row["modelMin"] + row["toolMin"], sum(a["min"] for a in row["agents"]),
+                          sum(t["min"] for t in row["tickets"])), (5, 5, 5, 5))
+
     def test_midnight_splits_the_day(self):
         night = time.mktime((2026, 3, 11, 0, 0, 0, 0, 0, -1)) - DAY
         self.write("a", Log(self.shop).msg(night - 60).says(night + 40))
@@ -218,6 +240,21 @@ class OnceTest(Case):
         self.count()
         self.assertEqual(self.active(), 35)
 
+    def test_a_log_written_anew_behind_the_same_start_is_read_again(self):
+        log = Log(self.shop).msg(0).run(0)
+        path = self.write("a", log)
+        self.count()
+        log.lines[1:] = []                                            # the first line stays, the rest is another and longer
+        log.msg(100, "x" * 400).run(100).msg(200).run(200)
+        path.write_text(log.text())
+        self.count()
+        self.assertEqual(self.active(), 30 + 30 + 30)
+        again = path.with_suffix(".new")                              # another file under the same name, grown
+        again.write_text(log.msg(300).run(300).text())
+        again.replace(path)
+        self.count()
+        self.assertEqual(self.active(), 120)
+
     def test_a_crash_halfway_loses_and_doubles_nothing(self):
         for name, at in (("a", 0), ("b", 100), ("c", 200)):
             self.write(name, Log(self.shop).msg(at).run(at))
@@ -230,9 +267,14 @@ class OnceTest(Case):
                 raise KeyboardInterrupt
         with mock.patch.object(hours.Counter, "save", breaks), self.assertRaises(KeyboardInterrupt):
             self.count()
-        self.assertEqual(self.active(), 30)
+        got = hours.report(self.store, "2026-03")                     # the first count is not complete: no figures
+        self.assertEqual((got["first"], got["customers"], got["problem"]["kind"], got["problem"]["at"]),
+                         (True, [], "failed", DAY + 86400))
+        self.assertEqual(len(hours.csv_text(self.store, "2026-03").splitlines()), 1)
         self.count()
         self.assertEqual((self.active(), round(self.report()["clock"]), self.report()["agents"][0]["runs"]), (90, 90, 3))
+        got = hours.report(self.store, "2026-03")
+        self.assertEqual((got["first"], got["problem"], got["running"]), (False, None, False))
 
 
 class PlaceTest(Case):
@@ -258,6 +300,7 @@ class PlaceTest(Case):
         self.assertEqual([(t["repo"], t["ticket"]) for t in self.report()["tickets"]], [("shop", "SHOP-142")])
 
     def test_a_ticket_from_the_first_brief_path(self):
+        (self.root / "C-Acme" / "shop" / ".agent-work" / "tickets" / "SHOP-7").mkdir()
         brief = f"Build it, brief {self.shop}/.agent-work/tickets/SHOP-7/brief.md"
         self.write("s/subagents/agent-1", Log(self.shop, True).msg(0, brief, who="coordinator").run(0), {"agentType": "builder"})
         self.write("s/subagents/agent-2", Log(self.shop, True).msg(0, "no path", who="coordinator").run(0),
@@ -265,6 +308,17 @@ class PlaceTest(Case):
         self.write("c", Log(self.shop).msg(50, brief).run(50))                       # what you say to your own session names no ticket
         self.count()
         self.assertEqual(sorted(t["ticket"] for t in self.report()["tickets"]), ["", "SHOP-142", "SHOP-7"])
+        # a ticket stays in its workspace, and one that is not there is none
+        moved = Log(self.shop, True).msg(0, brief, who="coordinator")
+        moved.cwd = str(self.portal)
+        self.write("s/subagents/agent-3", moved.run(400), {"agentType": "builder"})
+        self.write("s/subagents/agent-4", Log(self.portal, True).msg(0, "", who="coordinator").run(500),
+                   {"agentType": "builder", "description": "like SHOP-142"})
+        self.write("s/subagents/agent-5", Log(self.shop, True).msg(0, "see .agent-work/tickets/NOT-THERE/old.md", who="coordinator")
+                   .run(600), {"agentType": "builder"})
+        self.count()
+        self.assertEqual([t["ticket"] for t in self.report("globex")["tickets"]], [""])
+        self.assertNotIn("NOT-THERE", [t["ticket"] for t in self.report()["tickets"]])
 
 
 class TypedTest(Case):
@@ -292,6 +346,8 @@ class CodexTest(Case):
             + call(31, "2", 'exec_command({cmd:"hc wait bo"})', 500) + line(505, "response_item", type="reasoning", id="r1") \
             + line(505, "token_usage_record", response_id="p1", model="gpt-6.2-sol",
                    usage={"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 7}) \
+            + line(505, "event_msg", type="token_count", info={"total_token_usage": {"total_tokens": 107}, "last_token_usage":
+                   {"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 7}}) \
             + line(506, "event_msg", type="task_complete") + line(900, "response_item", type="reasoning", id="r2")
         self.codex.mkdir()
         (self.codex / "rollout.jsonl").write_text(text)
@@ -300,6 +356,26 @@ class CodexTest(Case):
         self.assertEqual((agent["tool"], agent["role"], round(agent["active"]), agent["input"], agent["cacheRead"], agent["output"]),
                          ("Codex", "codex", 10 + 20 + 1 + 5, 40, 60, 7))
         self.assertAlmostEqual(agent["cost"], (40 * 2 + 60 * 0.10 + 7 * 10) / 1e6)
+
+
+    def test_a_fork_and_the_old_form_of_usage(self):
+        def line(at, kind, **payload):
+            return json.dumps({"timestamp": stamp(DAY + at), "type": kind, "payload": payload}) + "\n"
+
+        def snapshot(at, total, out):
+            return line(at, "event_msg", type="token_count", info={"total_token_usage": {"total_tokens": total},
+                        "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": out}})
+        copied = line(0, "event_msg", type="task_started") + line(10, "response_item", type="reasoning", id="r1") \
+            + snapshot(10, 107, 7) + snapshot(11, 107, 7)             # the same snapshot again
+        head = lambda sid: line(0, "session_meta", session_id=sid, cwd=str(self.shop)) \
+            + line(0, "turn_context", cwd=str(self.shop), model="gpt-6.2-sol")
+        self.codex.mkdir()
+        (self.codex / "a.jsonl").write_text(head("c1") + copied)
+        (self.codex / "b.jsonl").write_text(head("c2") + copied + line(20, "response_item", type="reasoning", id="r2")
+                                            + snapshot(20, 216, 9))
+        self.count()
+        row = self.report()
+        self.assertEqual((self.active(), sum(a["output"] for a in row["agents"])), (20, 16))
 
 
 class KeptTest(Case):
@@ -314,7 +390,19 @@ class KeptTest(Case):
     def test_a_newer_definition_replaces_a_day_and_does_not_add_to_it(self):
         path = self.write("a", Log(self.shop).msg(0).run(0))
         self.count()
+        self.write("b", Log(self.portal).msg(0).run(0))
+        self.count()
+        real, calls = hours.Counter.save, []
+
+        def breaks(counter, *args):
+            calls.append(1)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            real(counter, *args)
         with mock.patch.object(hours, "DEFINITION", hours.DEFINITION + 1):
+            with mock.patch.object(hours.Counter, "save", breaks), self.assertRaises(KeyboardInterrupt):
+                self.count()
+            self.assertEqual([self.active("acme"), self.active("globex")], [30, 30])     # until complete: the old one
             self.count()
             self.assertEqual(self.active(), 30)
             path.unlink()
@@ -322,11 +410,25 @@ class KeptTest(Case):
 
     def test_csv(self):
         self.write("a", Log(self.shop).msg(0).run(0))
+        self.write("s/subagents/agent-1", Log(self.shop, True).msg(0, who="coordinator").says(5, model="claude-opus-5-6"),
+                   {"agentType": "x\r=1+1"})
+        self.write("s/subagents/agent-2", Log(self.shop, True).msg(0, who="coordinator").says(5), {"agentType": " \t=2"})
         self.count()
-        lines = hours.csv_text(self.store, "2026-03").splitlines()
-        self.assertTrue(lines[0].startswith("day,customer,repo,ticket,tool,role,model,active_seconds"))
-        self.assertEqual(len(lines), 3)                                # one row of work, one of the day
-        self.assertIn("no price for claude-x", lines[1])
+        text = hours.csv_text(self.store, "2026-03")
+        rows = list(csv.DictReader(io.StringIO(text, newline="")))
+        self.assertEqual(len(rows), 4)                                 # a row of each agent, one of the day
+        by = {r["role"]: r for r in rows}
+        self.assertEqual(sorted(by), ["' \t=2", "all agents, whole day", "main session", "x\r=1+1"])
+        self.assertIn('"x\r=1+1"', text)                              # a return inside a name stays inside its field
+        main, priced, day = by["main session"], by["x\r=1+1"], by["all agents, whole day"]
+        self.assertEqual((main["cost_usd_list_price"], main["price_known"], main["unpriced_tokens"], main["active_seconds"],
+                          main["active_hours"]), ("", "no", "11", "30.0", "0.0083"))
+        self.assertEqual((priced["price_known"], priced["unpriced_tokens"]), ("yes", "0"))
+        self.assertGreater(float(priced["cost_usd_list_price"]), 0)
+        self.assertEqual((day["clock_seconds"], day["recorded_from"], day["recorded_to"], day["definition"]),
+                         ("30.0", "2026-03-10", "2026-03-11", "1"))
+        got = hours.report(self.store, "2026-03")
+        self.assertEqual((got["recorded"], got["partial"]), (["2026-03-10", "2026-03-11"], True))
         self.assertEqual(hours.csv_text(self.store, "2026-03", "globex").splitlines()[1:], [])
 
 
@@ -350,10 +452,9 @@ class CostTest(Case):
         ticket = next(t for t in row["tickets"] if t["ticket"] == "SHOP-142")
         self.assertEqual([(round(x["cost"], 2), x["unpriced"]) for x in (builder, ticket)], [(1.0, [])] * 2)
         text = hours.csv_text(self.store, "2026-03")
-        self.assertIn(",no price for claude-x,", text)
-        priced = [float(r["cost_usd"]) for r in csv.DictReader(io.StringIO(text)) if r["cost_usd"][:1].isdigit()]
+        priced = [float(r["cost_usd_list_price"]) for r in csv.DictReader(io.StringIO(text)) if r["cost_usd_list_price"]]
         self.assertAlmostEqual(sum(priced), row["cost"], places=3)
-        self.assertRegex(hours.report(self.store, "2026-03")["costNote"], r"list prices of \d{4}-\d\d-\d\d.*not what the subscription costs")
+        self.assertRegex(hours.report(self.store, "2026-03")["pricesOf"], r"^\d{4}-\d\d-\d\d$")
 
     def test_a_customer_json_that_cannot_be_read_stops_the_count(self):
         base = self.tmp / "customers"
@@ -364,10 +465,21 @@ class CostTest(Case):
         self.write("a", Log(self.portal).msg(0).run(0))
         with mock.patch.object(pm_config, "BASE", base), mock.patch.object(server, "CLAUDE_PROJECTS", self.claude), \
                 mock.patch.object(server, "CODEX_SESSIONS", self.codex), mock.patch.object(server, "QLOG", self.questions):
+            def command(*more):
+                out, err, code = io.StringIO(), io.StringIO(), 0
+                with mock.patch.object(server, "HOURS_DIR", self.store), mock.patch.object(server, "load_config"), \
+                        mock.patch.object(sys, "argv", ["server.py", "hours", "--month", "2026-03", "--root", str(self.root), *more]), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    try:
+                        server.main()
+                    except SystemExit as e:
+                        code = e.code
+                return out.getvalue(), err.getvalue(), code
+
             def run():
                 server.count_hours(self.root, self.store)
                 got = hours.report(self.store, "2026-03")
-                return got["stopped"], [c["customer"] for c in got["customers"]]
+                return (got["problem"] or {}).get("who", []), [c["customer"] for c in got["customers"]]
             self.assertEqual(run(), (["globex"], []))
             os.chmod(base, 0)                                          # not even the list of customers
             self.addCleanup(os.chmod, base, 0o700)
@@ -375,6 +487,19 @@ class CostTest(Case):
             os.chmod(base, 0o700)
             (base / "globex" / "customer.json").write_text(good["globex"])
             self.assertEqual(run(), ([], ["globex"]))                  # taken up in the next run
+            (base / "globex" / "customer.json").write_text("{")
+            out, err, code = command("--csv")
+            self.assertTrue(out.startswith("day,customer"))
+            self.assertRegex(err, r"Counting stopped at \d.*customer\.json of globex")
+            self.assertEqual(code, 1)
+            self.assertRegex(command()[0], r"Counting stopped at \d.*globex")
+            (base / "globex" / "customer.json").write_text(good["globex"])
+            with mock.patch.object(hours.Counter, "take_in", side_effect=PermissionError):
+                out, err, code = command("--csv")
+                self.assertRegex(err, r"The count of \d.* failed")
+                self.assertEqual(code, 1)
+                self.assertRegex(command()[0], r"The count of \d.* failed")
+            self.assertEqual(command("--csv")[1:], ("", 0))
 
 
 class ShownTest(Case):
@@ -399,6 +524,13 @@ class ShownTest(Case):
             with self.assertRaises(urllib.error.HTTPError) as refused:
                 get("/api/hours", token="wrong")
             refused.exception.close()
+            state.hours_dir = self.tmp / "none"                        # nothing counted yet: no CSV
+            self.assertTrue(json.loads(get("/api/hours?month=2026-03"))["first"])
+            with self.assertRaises(urllib.error.HTTPError) as early:
+                get("/api/hours.csv?month=2026-03")
+            self.assertEqual(early.exception.code, 409)
+            early.exception.close()
+            state.hours_dir = self.store
         with mock.patch.object(server.subprocess, "Popen") as job:
             job.return_value.poll.return_value = None
             for at in (DAY, DAY + 10, DAY + 7200):                   # at the start, and not again while one runs
@@ -413,7 +545,9 @@ class ShownTest(Case):
                 mock.patch.object(server, "load_config"), mock.patch.object(pm_config, "customers", return_value=self.configs), \
                 contextlib.redirect_stdout(said):
             server.main()
-        self.assertRegex(said.getvalue(), r"Acme +0\.0 h +0\.0 h +1 +no price for claude-x")
+        self.assertRegex(said.getvalue(), r"Acme +1 min +no price for claude-x +1 min +1\n")
+        self.assertIn("Only 10 to 11 March 2026 is recorded.", said.getvalue())
+        self.assertRegex(said.getvalue(), r"List price: .*list prices of \d{4}-\d\d-\d\d, not what the subscription costs")
         # the cost tracker of the hooks sums main sessions only; what the status line writes is all of a session
         tracker, line = self.tmp / "metrics" / "costs.jsonl", self.tmp / "agent-office-cost.jsonl"
         tracker.parent.mkdir()

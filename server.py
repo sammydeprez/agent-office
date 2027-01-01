@@ -712,29 +712,31 @@ def count_hours(root, store=HOURS_DIR):
                        questions=QLOG, broken=broken)
 
 
-def duration(seconds):
-    return f"{seconds / 3600:.1f} h"
-
-
 def hours_text(report, names, wanted=None):
     """The report of a month as lines for the terminal. wanted: a customer's id, to also see its agents and tickets."""
     counted = time.strftime("%d %b %H:%M", time.localtime(report["counted"])) if report["counted"] else "never"
-    out = [f"Hours per customer, {report['month']} (record from {report['from'] or '-'}, last counted {counted})",
-           "Active: an agent itself thinks, writes or runs a tool. Waiting for you, another agent or a timer is left out.",
-           report["costNote"], *([f"Counting stopped: the customer.json of {', '.join(report['stopped'])} cannot be read. "
-                                  "Nothing new is counted until it can."] if report["stopped"] else []), "",
-           f"{'customer':24} {'active':>9} {'clock':>9} {'messages':>9} {'cost':>9}"]
+    out = [f"Hours per customer, {report['month']} (record from {report['from'] or '-'}, last counted {counted})"]
+    out += [hours.problem_text(report)] if report["problem"] else []
+    if report["first"]:
+        return "\n".join(out + ["No figures yet: the first count is not complete."])
+    out += ["Active: an agent itself thinks, writes or runs a tool. Waiting for you, another agent or a timer is left out.",
+            f"List price: what the counted tokens would cost at API list prices of {report['pricesOf']}, not what the subscription costs.",
+            "Messages: what you typed in Claude Code."]
+    out += [f"Only {hours.span_text(*report['recorded'])} is recorded."] if report["partial"] else []
+    out += ["", f"{'customer':24} {'active':>11} {'list price':>11} {'clock':>11} {'messages':>9}"]
     shown = [c for c in report["customers"] if wanted is None or c["customer"] == wanted]
     for c in shown:
-        out.append(f"{names.get(c['customer'], c['customer'] or 'no customer')[:24]:24} {duration(c['active']):>9} "
-                   f"{duration(c['clock']):>9} {c['typed']:>9} {hours.money(c):>9}")
-        if c["capped"] or c["leftOut"]:
-            out.append(f"  {c['capped']} tool steps over 15 minutes counted as 15, {c['leftOut']} longer waits for a model left out")
+        out.append(f"{names.get(c['customer'], c['customer'] or 'no customer')[:24]:24} {hours.hm(c['min']):>11} {hours.money(c):>11} "
+                   f"{hours.hm(c['clockMin']):>11} {c['typed']:>9}")
+        for n, what in ((c["capped"], "tool steps over 15 minutes counted as 15"), (c["leftOut"], "longer waits for a model left out"),
+                        (c["unsure"], "tool steps with a permission prompt nearby that could not be tied to them, counted in full")):
+            if n:
+                out.append(f"  {what}: {n}")
         if wanted is None:
             continue
-        out += ["", "  agents"] + [f"  {a['role'][:28]:28} {a['tool']:12} {duration(a['active']):>9} {a['runs']:>5} run{'s' if a['runs'] != 1 else ''}, "
+        out += ["", "  agents"] + [f"  {a['role'][:28]:28} {a['tool']:12} {hours.hm(a['min']):>11} {a['runs']:>5} run{'s' if a['runs'] != 1 else ''}, "
                                    f"{a['input'] + a['cacheRead'] + a['cacheWrite']:,} in and {a['output']:,} out tokens, {hours.money(a)}" for a in c["agents"]]
-        out += ["", "  tickets"] + [f"  {(t['ticket'] or 'no ticket')[:28]:28} {t['repo'][:28]:28} {duration(t['active']):>9}  {hours.money(t)}" for t in c["tickets"]]
+        out += ["", "  tickets"] + [f"  {(t['ticket'] or 'no ticket')[:28]:28} {t['repo'][:28]:28} {hours.hm(t['min']):>11}  {hours.money(t)}" for t in c["tickets"]]
     return "\n".join(out if shown else out + ["Nothing recorded."])
 
 
@@ -3049,6 +3051,8 @@ def make_handler(state: State, tailnet: Tailnet):
                     month = time.strftime("%Y-%m")
                 if path == "/api/hours":
                     return self._send(200, json.dumps(state.hours(month)).encode(), "application/json")
+                if state.hours(month)["first"]:             # a part would look like the whole
+                    return self._send(409, b'{"error": "The first count is not complete."}', "application/json")
                 text = hours.csv_text(state.hours_dir, month, q["customer"][0] if "customer" in q else None)
                 self._send(200, text.encode(), "text/csv; charset=utf-8")
             elif path == "/api/followups":
@@ -3548,17 +3552,19 @@ def demo_hours(state, tmp):
     n = 0
     for back in range(35, -1, -1):
         for repo, role, ticket, minutes in (("acme/webshop", "builder", "SHOP-142", 9), ("acme/webshop", "reviewer", "SHOP-139", 4),
-                                            ("acme/api", "coordinator", "", 3), ("globex/portal", "builder", "PORT-12", 6)):
+                                            ("acme/api", "coordinator", "", 3), ("globex/portal", "builder", "PORT-12", 6),
+                                            ("tools/scripts", "researcher", "", 2)):
             if (back + len(role)) % 3 == 0 and back:          # not every agent every day
                 continue
             n += 1
-            at, cwd = now - back * 86400 - 3600 * (1 + n % 7), str(state.root / repo)
+            # close together, so that agents work side by side
+            at, cwd = now - back * 86400 - 3600 - 120 * (n % 5), str(state.root / repo)
             line = lambda at, kind, **more: {"type": kind, "timestamp": stamp(at), "uuid": f"{n}-{at}-{kind}", "cwd": cwd, **more}
             lines = [{"type": "agent-setting", "agentSetting": role},
                      line(at, "user", message={"content": f"Brief: .agent-work/tickets/{ticket}/brief.md" if ticket else "What is next?"},
                           origin={"kind": "human"})]
             for step in range(minutes + back % 4):
-                lines.append(line(at + step * 300 + 40, "assistant", message={"id": f"{n}-{step}", "model": "claude-sonnet-5-6", "stop_reason": "tool_use",
+                lines.append(line(at + step * 300 + 40, "assistant", message={"id": f"{n}-{step}", "model": "claude-next-1" if role == "researcher" else "claude-sonnet-5-6", "stop_reason": "tool_use",
                                   "content": [{"type": "tool_use", "id": f"{n}t{step}", "name": "Bash", "input": {"command": "make test"}}],
                                   "usage": {"input_tokens": 900, "output_tokens": 700, "cache_read_input_tokens": 40000}}))
                 lines.append(line(at + step * 300 + 280, "user", message={"content": [{"type": "tool_result", "tool_use_id": f"{n}t{step}"}]}))
@@ -3701,11 +3707,15 @@ def hours_command(ap, args, store=None):
     if args.count:
         with contextlib.suppress(OSError):
             os.nice(15)
+    failed = False
     try:
         busy = count_hours(root, store) is None
     except Exception as e:           # a path or a line of a log stays out of the office's own log
-        sys.exit(f"hours: counting did not work ({type(e).__name__})")
+        print(f"hours: counting did not work ({type(e).__name__})", file=sys.stderr)
+        busy, failed = False, True
     if args.count:
+        if failed:
+            sys.exit(1)
         return
     if busy:
         print("Another count is running; this is what is recorded so far.", file=sys.stderr)
@@ -3717,9 +3727,18 @@ def hours_command(ap, args, store=None):
         wanted = next((c for c in sorted(known) if said in (c.lower(), names.get(c, "").lower(), "" if c else "no customer")), None)
         if wanted is None:
             ap.error("no such customer in that month: " + args.what[0])
-    if args.csv:
-        return print(hours.csv_text(store, month, wanted), end="")
-    print(hours_text(hours.report(store, month), names, wanted))
+    report = hours.report(store, month)
+    if not args.csv:
+        return print(hours_text(report, names, wanted))
+    # the CSV holds no warnings: they go beside it, and the command says that it is behind
+    if report["first"]:
+        print("hours: no figures yet, the first count is not complete.", file=sys.stderr)
+    else:
+        print(hours.csv_text(store, month, wanted), end="")
+    if report["problem"]:
+        print(hours.problem_text(report), file=sys.stderr)
+    if failed or report["first"] or report["problem"]:
+        sys.exit(1)
 
 
 def main():

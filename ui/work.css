@@ -65,10 +65,36 @@
 /* hours per customer: a customer's line is a summary of its own, with its own arrow */
 .history .hours .do { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding-block: 4px; }
 .history .hrs { border-top: 1px solid var(--line); }
-.history .hrs summary { flex-wrap: wrap; row-gap: 2px; padding-block: 6px; }
+.history .hours .do select { height: 44px; }
+.history .hours { container-type: inline-size; }
+.history .hours .err { max-width: 70ch; }
+.history .hours [aria-busy="true"] { opacity: .5; }
+.history .hours .total { font-weight: 600; margin-bottom: 4px; }
+/* a customer's line: the name and the active hours first; in a narrow place the rest goes on a second line */
+.history .cols { font-variant-numeric: tabular-nums; }
+.history .cols .unit { font-style: normal; font-weight: 400; }
+.history .cols.heads { display: none; }
+.history .cols .active { font-weight: 600; color: var(--ink); }
+.history .cols .cost, .history .cols .clock, .history .cols .typed { color: var(--mid); }
+.history .hrs summary { flex-wrap: wrap; column-gap: 10px; row-gap: 2px; padding: 6px 0 6px 16px; }
+.history .hrs summary::before { margin-left: -16px; width: 6px; }
+.history .hrs summary b { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.history .hrs summary::after { content: ""; flex-basis: 100%; order: 1; }     /* the break after the active hours */
+.history .hrs summary .cost, .history .hrs summary .clock, .history .hrs summary .typed { order: 2; }
+@container (min-width: 560px) {
+  .history .cols { display: grid; grid-template-columns: minmax(0, 1fr) 7.5em 8em 7.5em 5em; column-gap: 12px; align-items: baseline; padding-left: 16px; }
+  .history .hrs summary { position: relative; }
+  .history .hrs summary::after { content: none; }
+  .history .hrs summary::before { position: absolute; left: 0; top: 12px; margin: 0; }
+  .history .cols.heads { display: grid; color: var(--mid); font-size: 14px; font-weight: 600; padding-block: 4px; }
+  .history .cols .num { text-align: end; }
+  .history .cols .unit { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
 .history .hrs summary::before { transform: none; }
 .history .hrs[open] summary::before { transform: rotate(90deg); }
 .history .hrs .scroll { margin-bottom: 10px; }
+.history .hours th.num, .history .hours td.num { text-align: end; font-variant-numeric: tabular-nums; }
+.history .hours th:first-child, .history .hours td:first-child { white-space: normal; overflow-wrap: anywhere; min-width: 12ch; }
 .history table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .history th, .history td { text-align: start; padding: 5px 10px 5px 0; border-top: 1px solid var(--line); white-space: nowrap; }
 .history th { color: var(--mid); font-weight: 600; border-top: 0; }
@@ -170,6 +196,8 @@
   .reader { margin: 0 0 0 auto; width: 50vw; max-width: none; height: 100dvh; max-height: 100dvh; border-width: 0 0 0 1px; border-radius: 0;
     padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) 0; }
 }
+/* a phone in landscape has no fold: the hours take the whole width */
+@media (pointer: coarse) and (min-width: 821px) and (max-width: 1100px) and (max-height: 500px) { .history .hours { max-width: none; } }
 /* A finger: 44 by 44, 8 between two that do different things, nothing only under a hover, and a scroll stays where it
    starts. What buttons and fields do in general is in style.css. */
 @media (pointer: coarse) {

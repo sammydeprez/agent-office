@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 DEFINITION = 1          # of "active" and of the other figures; count again under a new number when a rule changes
@@ -52,7 +53,8 @@ LONG_OVER = {"claude-haiku-5-5": 100_000, "gpt-6.2-sol": 272_000, "gpt-6.3-astra
 TOKENS = ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h")      # in the order of a price
 
 # how each figure of a row is added up
-FIGURES = ("active", "model_s", "tool_s", "runs", "input", "output", "cache_read", "cache_write_5m", "cache_write_1h", "capped", "left_out")
+FIGURES = ("active", "model_s", "tool_s", "runs", "input", "output", "cache_read", "cache_write_5m", "cache_write_1h", "capped", "left_out",
+           "unsure")
 KEY = ("def", "day", "customer", "repo", "ticket", "tool", "role", "model")
 SCHEMA = f"""
 create table if not exists rows ({", ".join(KEY)}, {", ".join(n + " real not null default 0" for n in FIGURES)}, primary key ({", ".join(KEY)}));
@@ -69,13 +71,17 @@ WAITING_TOOLS = ("Agent", "Task", "TaskOutput", "sleep", "wait_agent")
 MANAGERS = ("main session", "coordinator")       # whose first message is yours, and who work on many tickets
 SETUP = ("session_context", "prompt_snapshot", "instructions")      # written when a request is set up
 
-# a command at the start of a line or after ; & | ( or, in what Codex runs, after `cmd:`
-_AT = r"""(?:^|[;&|(\n]\s*|\bcmd["']?\s*:\s*["'`]\s*)(?:\w+=\S+\s+)*(?:timeout\s+\S+\s+)?"""
+# a command at the start of a line or after ; & | ( or, in what Codex runs, after `cmd:`, or given to another shell
+_AT = (r"""(?:^|[;&|(\n]\s*|\bcmd["']?\s*:\s*["'`]\s*|\b(?:ba|z|da)?sh\s+-[a-z]*c\s+\\?["']\s*)(?:(?:do|then)\s+)?"""
+       r"""(?:\w+=\S+\s+)*(?:timeout\s+\S+\s+)?""")
+_BREAK = r"(?:;|\n|\\n)"                                                 # also as Codex writes a new line inside its code
+_IN_LOOP = r"(?:(?!" + _BREAK + r"\s*done\b)[\s\S]){0,600}?"
 WAITS = re.compile(_AT + r"(?:hc\s+wait\b|hc\s+run\b(?![^;&|\n]*--bg)|gh\s+(?:run\s+watch\b|pr\s+checks\b[^;&|\n]*--watch)|"
                          r"glab\s+ci\s+status\b[^;&|\n]*--live|codex\s+exec\b|claude\s+-p\b)")
-LOOP = re.compile(_AT + r"(?:until|while)\b[^\n]*?(?:\n[^\n]*?){0,8}?\bsleep\s")
+LOOP = re.compile(_AT + r"(?:for|until|while)\b" + _IN_LOOP + _BREAK + r"\s*(?=do\b)" + _IN_LOOP +
+                  r"(?:[;&|\n({]|\\n|\bdo|\bthen)\s*sleep\s")
 SLEEPS = re.compile(_AT + r"(?:do\s+|then\s+)?sleep\s+([0-9.]+)([smh]?)")
-BRIEF = re.compile(r"\.agent-work/(?:tickets|archive)/([A-Za-z0-9][A-Za-z0-9._-]*)/")
+BRIEF = re.compile(r"""([^\s"'`()<>\[\]=:,]*)\.agent-work/(?:tickets|archive)/([A-Za-z0-9][A-Za-z0-9._-]*)/""")
 
 
 def _hash(*parts):
@@ -136,9 +142,41 @@ def how_waits(name, given):
     if not isinstance(command, str) or not ("sleep" in command or "wait" in command or "watch" in command or "--live" in command
                                              or "hc " in command or "codex" in command or "claude" in command):
         return 0
-    if WAITS.search(command) or LOOP.search(command):
+    if WAITS.search(command) or "sleep" in command and LOOP.search(command):
         return "skip"
     return sum(float(n.rstrip(".") or 0) * {"m": 60, "h": 3600}.get(unit, 1) for n, unit in SLEEPS.findall(command) if n.count(".") < 2)
+
+
+def _usage(usage):
+    """[input that no cache held, read from the cache, written to it, output] of one request of Codex."""
+    cached, written = usage.get("cached_input_tokens") or 0, usage.get("cache_write_input_tokens") or 0
+    return [max(0, (usage.get("input_tokens") or 0) - cached - written), cached, written, usage.get("output_tokens") or 0]
+
+
+def _squeeze(text):
+    """Without spaces, line breaks and the frame of a box: a command as a screen wraps it."""
+    return re.sub(r"[\s│┃|]+", "", str(text))
+
+
+def _mark(name, given):
+    """What a prompt on a screen can be matched against: the tool's name, and the length and a hash of the start of what
+    it was asked to run or change."""
+    if isinstance(given, dict):
+        text = given.get("command") or given.get("file_path") or given.get("url") or ""
+    else:                       # Codex: code that holds the command
+        found = re.search(r"""\bcmd["']?\s*:\s*["'`]((?:\\.|[^"'`\\])*)""", str(given))
+        text = found.group(1) if found else ""
+    text = _squeeze(text)[:40]
+    return [str(name), len(text), _hash(text).hex() if len(text) >= 8 else ""]
+
+
+def _tied(window, st, mark):
+    """Whether a prompt is surely about this step: its command is on the screen, or the hook named this session."""
+    _, _, _, address, screen = window
+    name, size, command = mark
+    if command and any(_hash(screen[i:i + size]).hex() == command for i in range(len(screen) - size + 1)):
+        return True
+    return st.get("main", True) and address == str(st["agent"])[:8] and _squeeze(name) in screen
 
 
 class Places:
@@ -146,7 +184,7 @@ class Places:
 
     def __init__(self, root, configs, customer_of):
         self.root, self.configs, self.customer_of = Path(root), configs, customer_of
-        self.memo, self.known, self._repos = {}, {}, None
+        self.memo, self.known, self._repos, self._spaces = {}, {}, None, None
 
     def repos(self):
         if self._repos is None:
@@ -166,8 +204,21 @@ class Places:
             self.known[repo] = found
         return self.known[repo]
 
-    def all_tickets(self):
-        return set().union(*(self.tickets(r) for r in [self.root, *self.repos()]))
+    def workspaces(self):
+        """{ticket: the folders that have it in their own .agent-work}, of the root, the folders in it and the repos."""
+        if self._spaces is None:
+            self._spaces = {}
+            for folder in {self.root, *self.repos(), *(d for d in self.root.glob("*") if d.is_dir())}:
+                for part in ("tickets", "archive"):
+                    with contextlib.suppress(OSError):
+                        for e in os.scandir(folder / ".agent-work" / part):
+                            if e.is_dir():
+                                self._spaces.setdefault(e.name, set()).add(folder)
+        return self._spaces
+
+    def main_folder(self, cwd):
+        """The folder that a step belongs to: of a worktree its repo."""
+        return self._worktree(Path(cwd))[0] or Path(cwd)
 
     def _main_of(self, folder):
         """The repo that a folder with a .git file is a worktree of."""
@@ -204,8 +255,13 @@ class Places:
         return None, ""
 
     def __call__(self, cwd):
+        """(customer, repo, ticket, the hashes of the folders that the step lies in)."""
         if cwd not in self.memo:
-            self.memo[cwd] = self._place(cwd)
+            lineage = set()
+            if cwd:
+                for folder in (Path(cwd), self.main_folder(cwd)):
+                    lineage.update(_hash(f).hex() for f in (folder, *folder.parents))
+            self.memo[cwd] = (*self._place(cwd), sorted(lineage))
         return self.memo[cwd]
 
     def _place(self, cwd):
@@ -244,7 +300,7 @@ class Counter:
 
     def __init__(self, db, places, windows):
         self.db, self.places, self.windows = db, places, windows
-        self.tickets = None
+        self.folders = {}                 # per Codex session, the folder it is in; not kept
         self.clear()
 
     def clear(self):
@@ -256,9 +312,10 @@ class Counter:
         return self.db.execute("insert or ignore into seen values (?, ?)", (DEFINITION, _hash(*parts))).rowcount == 1
 
     def add(self, st, at, place, model, **figures):
-        customer, repo, ticket = place
-        if not ticket and len(st["tickets"]) == 1:
-            ticket = st["tickets"][0]
+        customer, repo, ticket, lineage = place
+        if not ticket:
+            here = {t for workspace, t in st["tickets"] if workspace in lineage}
+            ticket = here.pop() if len(here) == 1 else ""
         row = self.rows.setdefault((DEFINITION, _day(at), customer, repo, ticket, st["tool"], st["role"], model or ""), dict.fromkeys(FIGURES, 0))
         for name, value in figures.items():
             row[name] += value
@@ -271,24 +328,35 @@ class Counter:
             self.add(st, x, place, model, active=y - x, **{kind + "_s": y - x}, capped=int(capped and y == b))
             self.spans.setdefault((day, place[0]), []).append((x, y))
 
-    def brief(self, st, text):
-        """The first message of an agent that another one sent: the ticket whose folder it names."""
-        st["tickets"] = sorted(set(st["tickets"]) | set(BRIEF.findall(text)))
+    def brief(self, st, text, cwd):
+        """The first message of an agent that another one sent: the ticket whose folder it names, in that workspace."""
+        found = {tuple(x) for x in st["tickets"]}
+        for prefix, ticket in BRIEF.findall(text):
+            if prefix.startswith(("/", "~")):
+                folder = Path(os.path.expanduser(prefix))
+            elif cwd:
+                folder = self.places.main_folder(cwd) / prefix
+            else:
+                continue
+            if any((folder / ".agent-work" / part / ticket).is_dir() for part in ("tickets", "archive")):
+                found.add((_hash(folder).hex(), ticket))
+        st["tickets"] = sorted(map(list, found))
 
-    def tool_step(self, st, a, b, place, model, waits, cwd_key):
+    def tool_step(self, st, a, b, place, model, waits, mark, cwd_key):
         if waits == "skip":
             return
+        # prompts that the office saw in this folder while the step ran: a tied one drops it, as you answered by hand
+        seen = [w for w in self.windows if w[0] == cwd_key and a <= w[1] + 5 and b >= w[2] - 5]
+        if any(_tied(w, st, mark) for w in seen):
+            return
+        if seen:
+            self.add(st, a, place, model, unsure=1)
         capped = b - a - waits > TOOL_CAP
         if capped:
             end = a + TOOL_CAP
         else:
             a, end = min(b, a + waits), b
-        parts = [(a, end)]
-        for folder, asked, answered in self.windows:      # a prompt that the office saw, inside this step
-            if folder == cwd_key and parts and parts[0][0] <= asked + 5 and parts[-1][1] >= answered - 5:
-                parts = [(x, y) for p, q in parts for x, y in ((p, min(q, asked)), (max(p, answered), q)) if x < y]
-        for i, (x, y) in enumerate(parts):
-            self.work(st, x, y, place, model, "tool", capped and i == len(parts) - 1)
+        self.work(st, a, end, place, model, "tool", capped)
 
     # ----- the logs -----
 
@@ -332,7 +400,7 @@ class Counter:
                     self.work(st, start, at, place, model, "model")
             for b in blocks:
                 if isinstance(b, dict) and b.get("type") == "tool_use":
-                    st["tools"][b.get("id")] = [how_waits(b.get("name"), b.get("input")), model]
+                    st["tools"][b.get("id")] = [how_waits(b.get("name"), b.get("input")), model, _mark(b.get("name"), b.get("input"))]
             usage = message.get("usage")
             if usage and mid and self.new("message", mid):
                 written = usage.get("cache_creation") or {}
@@ -343,16 +411,16 @@ class Counter:
                 self.add(st, at, place, _priced_as(model, used, usage.get("speed") == "fast"), **used)
             st.update(mid=mid, end=message.get("stop_reason") in ("end_turn", "stop_sequence", "refusal"), setup=None)
         elif results:
-            waits, model = st["tools"].pop(results[0].get("tool_use_id"), [0, ""])
+            waits, model, mark = st["tools"].pop(results[0].get("tool_use_id"), [0, "", ["", 0, ""]])
             by_hand = str((d.get("permissionDecision") or {}).get("source", "")).startswith("user") or d.get("toolDenialKind") == "user-rejected"
             if new and last is not None and at > last and not by_hand:
-                self.tool_step(st, last, at, place, model, waits, _hash(cwd))
+                self.tool_step(st, last, at, place, model, waits, mark, _hash(cwd))
             st.update(mid=None, end=bool(d.get("toolEndsTurn")), setup=None)
         else:                                   # a message: what came before it was waiting
             text = _text(content)
             if not st["heard"]:
                 if st["role"] not in MANAGERS or not st["main"]:
-                    self.brief(st, text)
+                    self.brief(st, text, cwd)
             if new and st["main"] and (d.get("origin") or {}).get("kind") == "human" and not text.lstrip().startswith("<hc") \
                     and (st["heard"] or st["role"] in MANAGERS):
                 self.count_typed(at, place)
@@ -370,17 +438,25 @@ class Counter:
                 st["agent"] = payload.get("session_id") or payload.get("id") or st["agent"]
             if payload.get("cwd"):
                 st["place"], st["cwd"] = list(self.places(payload["cwd"])), _hash(payload["cwd"]).hex()
+                self.folders[st["agent"]] = payload["cwd"]
             if payload.get("model"):
                 st["model"] = payload["model"]
             return
         place = tuple(st["place"])
         if kind == "token_usage_record":
             usage = payload.get("usage") or {}
-            if self.new("message", payload.get("response_id") or (st["agent"], d.get("timestamp"))):
-                cached, written = usage.get("cached_input_tokens") or 0, usage.get("cache_write_input_tokens") or 0
-                used = {"input": max(0, (usage.get("input_tokens") or 0) - cached - written), "output": usage.get("output_tokens") or 0,
-                        "cache_read": cached, "cache_write_5m": written, "cache_write_1h": 0}
-                self.add(st, at, place, _priced_as(payload.get("model") or st["model"], used), **used)
+            # an older form of Codex writes token_count only; when that of this request came first, it is counted
+            st["records"], before = True, st.pop("snapshot", None)
+            if self.new("message", payload.get("response_id") or (st["agent"], d.get("timestamp"))) and before != _usage(usage):
+                self.codex_tokens(st, at, place, payload.get("model") or st["model"], usage)
+            return
+        if kind == "event_msg" and sub == "token_count":
+            info = payload.get("info") or {}
+            total, usage = info.get("total_token_usage"), info.get("last_token_usage")
+            # the same snapshot is written again and again
+            if not st.get("records") and total and usage and self.new("count", json.dumps([total, usage], sort_keys=True)):
+                st["snapshot"] = _usage(usage)
+                self.codex_tokens(st, at, place, st["model"], usage)
             return
         if kind == "event_msg":
             if sub == "task_started":
@@ -390,19 +466,21 @@ class Counter:
             return
         if kind != "response_item":
             return
-        new = self.new("codex", st["agent"], sub, payload.get("call_id") or payload.get("id") or d.get("timestamp"))
+        # a fork carries a copy of the steps it started from: their own identity counts them once
+        ident = payload.get("id") or payload.get("call_id")
+        new = self.new("codex", sub, ident) if ident else self.new("codex", st["agent"], sub, d.get("timestamp"))
         last = st["t"]
         if last is None:
             if sub == "message" and payload.get("role") == "user" and not st["heard"]:
-                self.brief(st, _text(payload.get("content")))
+                self.brief(st, _text(payload.get("content")), self.folders.get(st["agent"]))
             return
         if sub == "message" and payload.get("role") != "assistant":      # said to it during a turn
             if payload.get("role") == "user" and not st["heard"]:
-                self.brief(st, _text(payload.get("content")))
+                self.brief(st, _text(payload.get("content")), self.folders.get(st["agent"]))
         elif str(sub).endswith("_output"):
-            waits = st["tools"].pop(payload.get("call_id"), 0)
+            waits, mark = st["tools"].pop(payload.get("call_id"), [0, ["", 0, ""]])
             if new and at > last:
-                self.tool_step(st, last, at, place, st["model"], waits, bytes.fromhex(st["cwd"]))
+                self.tool_step(st, last, at, place, st["model"], waits, mark, bytes.fromhex(st["cwd"]))
         elif sub in ("reasoning", "message", "function_call", "custom_tool_call"):
             st["heard"] = True
             if new and at - last > MODEL_LIMIT:
@@ -416,8 +494,13 @@ class Counter:
                     waits = "skip" if st["waiting"] else 0
                 else:
                     st["waiting"] = waits == "skip"
-                st["tools"][payload.get("call_id")] = waits
+                st["tools"][payload.get("call_id")] = [waits, _mark(payload.get("name"), given)]
         st["t"] = max(at, last)
+
+    def codex_tokens(self, st, at, place, model, usage):
+        plain, cached, written, output = _usage(usage)
+        used = {"input": plain, "output": output, "cache_read": cached, "cache_write_5m": written, "cache_write_1h": 0}
+        self.add(st, at, place, _priced_as(model, used), **used)
 
     def count_typed(self, at, place):
         key = (_day(at), place[0])
@@ -458,8 +541,13 @@ class Counter:
         except OSError:
             return 0
         with fh:
+            identity = os.fstat(fh.fileno()).st_ino
+
+            def mark(end, size):                  # of the file and of the last line that was taken from it
+                fh.seek(end - size)
+                return _hash(identity, hashlib.blake2b(fh.read(size)).hexdigest())
             pos, state = (known[2], json.loads(known[4])) if known else (0, start())
-            if known and (stat.st_size < pos or _hash(fh.read(min(pos, 256))) != known[3]):
+            if known and (stat.st_size < pos or mark(pos, state.get("tail", 0)) != known[3]):
                 pos, state = 0, start()           # written anew: read it all, what was counted stays counted once
             fh.seek(pos)
             read = pos
@@ -470,14 +558,14 @@ class Counter:
                     if not line.endswith(b"\n"):
                         break                     # still being written
                     pos += len(line)
+                    state["tail"] = len(line)
                     try:
                         d = json.loads(line)
                         if isinstance(d, dict):
                             feed(state, d)
                     except (ValueError, AttributeError, TypeError, KeyError, RecursionError):
                         continue
-                fh.seek(0)
-                self.save(key, stat.st_size, stat.st_mtime, pos, _hash(fh.read(min(pos, 256))), state)
+                self.save(key, stat.st_size, stat.st_mtime, pos, mark(pos, state.get("tail", 0)), state)
                 self.db.execute("commit")
             except BaseException:
                 self.db.execute("rollback")
@@ -492,7 +580,8 @@ def _text(content):
 
 
 def _windows(path):
-    """(folder, from, to) of the prompts that the office saw stop an agent. The folder as a hash, as the states keep it."""
+    """(folder, from, to, address, screen) of the prompts that the office saw stop an agent. The folder as a hash, as the
+    states keep it. The screen is only looked at, never kept."""
     found = []
     try:
         lines = Path(path).read_text(errors="replace").splitlines() if path else []
@@ -502,7 +591,7 @@ def _windows(path):
         try:
             q = json.loads(line)
             if q["kind"] == "blocked" and q["status"] in ("answered", "closed") and q["cwd"]:
-                found.append((_hash(q["cwd"]), float(q["askedAt"]), float(q["answeredAt"])))
+                found.append((_hash(q["cwd"]), float(q["askedAt"]), float(q["answeredAt"]), q.get("address"), _squeeze(q.get("screen") or "")))
         except (ValueError, KeyError, TypeError):
             continue
     return found
@@ -510,6 +599,13 @@ def _windows(path):
 
 def _open(store):
     return sqlite3.connect(Path(store) / "hours.db", timeout=60, isolation_level=None)
+
+
+def _meta(db, k, v):
+    if v is None:
+        db.execute("delete from meta where k = ?", (k,))
+    else:
+        db.execute("insert or replace into meta values (?, ?)", (k, v))
 
 
 def count(store, root, configs, customer_of, claude, codex, questions=None, now=None, broken=()):
@@ -533,20 +629,31 @@ def count(store, root, configs, customer_of, claude, codex, questions=None, now=
                 db.execute("pragma journal_mode=wal")
                 db.executescript(SCHEMA)
                 (store / "hours.db").chmod(0o600)
-                db.execute("insert or replace into meta values ('stopped', ?)", (json.dumps(list(broken)),))
+                _meta(db, "stopped", json.dumps({"at": now, "who": list(broken)}) if broken else None)
                 if broken:
                     return {"files": 0, "read": 0, "stopped": list(broken)}
                 if not db.execute("select 1 from meta where k = ?", (f"whole_from {DEFINITION}",)).fetchone():
                     first = not db.execute("select 1 from meta where k like 'whole_from %'").fetchone()
                     db.execute("insert into meta values (?, ?)", (f"whole_from {DEFINITION}", "" if first else _day(now - KEPT_LOGS * 86400)))
-                return _count(db, Places(root, configs, customer_of), claude, Path(codex), questions, now)
+                _meta(db, "run", now)
+                try:
+                    done = _count(db, Places(root, configs, customer_of), claude, Path(codex), questions)
+                except BaseException as e:
+                    _meta(db, "failed", json.dumps({"at": now, "why": type(e).__name__}))
+                    _meta(db, "run", None)
+                    raise
+                db.execute("begin immediate")        # a new definition is shown from here on, whole
+                for k, v in ((f"complete {DEFINITION}", now), ("counted", now), ("failed", None), ("run", None)):
+                    _meta(db, k, v)
+                db.execute("commit")
+                return done
         finally:
             os.close(lock)
     finally:
         os.umask(old)
 
 
-def _count(db, places, claude, codex, questions, now):
+def _count(db, places, claude, codex, questions):
     counter = Counter(db, places, _windows(questions))
     done = {"files": 0, "read": 0}
 
@@ -556,7 +663,7 @@ def _count(db, places, claude, codex, questions, now):
         done["read"] += read
 
     def state(**more):
-        return {"t": None, "mid": None, "end": False, "setup": None, "tools": {}, "heard": False, "tickets": [], **more}
+        return {"t": None, "mid": None, "end": False, "setup": None, "tools": {}, "heard": False, "tickets": [], "tail": 0, **more}
     # the sessions first: a forked agent carries a copy of its session's lines, and they are the session's
     for path in sorted(claude.glob("*/*.jsonl")):
         take(path, lambda: state(tool="Claude Code", role="main session", agent=path.stem, main=True), counter.claude)
@@ -567,26 +674,57 @@ def _count(db, places, claude, codex, questions, now):
             except (OSError, ValueError):
                 meta = {}
             said = str(meta.get("description") or "")
-            if counter.tickets is None:
-                counter.tickets = places.all_tickets()
-            named = [t for t in counter.tickets if len(t) >= 4 and re.search(rf"(?<![\w-]){re.escape(t)}(?![\w-])", said)]
+            named = [[_hash(folder).hex(), t] for t, folders in places.workspaces().items()
+                     if len(t) >= 4 and re.search(rf"(?<![\w-]){re.escape(t)}(?![\w-])", said) for folder in folders]
             return state(tool="Claude Code", role=str(meta.get("agentType") or "agent"), agent=path.stem, main=False, tickets=sorted(named))
         take(path, start, counter.claude)
     for path in sorted(codex.rglob("*.jsonl")):
-        take(path, lambda: state(tool="Codex", role="codex", agent=path.stem, model="", place=["", "", ""], cwd="", waiting=False), counter.codex)
-    db.execute("insert or replace into meta values ('counted', ?)", (now,))
+        take(path, lambda: state(tool="Codex", role="codex", main=True, agent=path.stem, model="", place=["", "", "", []], cwd="",
+                                 waiting=False), counter.codex)
     return done
 
 
 # ----- what is shown -----
 
 def _chosen(db):
-    """{day: the definition whose figures count for it}: the newest that covers the day whole, else the oldest."""
-    whole = {int(k.split()[1]): v for k, v in db.execute("select k, v from meta where k like 'whole_from %'")}
+    """{day: the definition whose figures count for it}: the newest that was counted completely and covers the day
+    whole, else the oldest that has it."""
+    meta = dict(db.execute("select k, v from meta"))
+    complete = {int(k.split()[1]) for k in meta if str(k).startswith("complete ")}
     days = {}
     for d, day in db.execute("select def, day from rows union select def, day from typed"):
-        days.setdefault(day, []).append(d)
-    return {day: max([d for d in found if day >= whole.get(d, "")] or [min(found)]) for day, found in days.items()}
+        if d in complete:
+            days.setdefault(day, []).append(d)
+    return {day: max([d for d in found if day >= meta.get(f"whole_from {d}", "")] or [min(found)]) for day, found in days.items()}
+
+
+def _counting(store):
+    """Whether a count holds the lock now."""
+    try:
+        lock = os.open(Path(store) / "lock", os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(lock)
+
+
+def _state(store, meta):
+    """(no count is complete yet, one runs, what keeps the record from being counted)."""
+    first = not any(str(k).startswith("complete ") for k in meta)
+    running = "run" in meta and _counting(store)
+    problem = None
+    if "stopped" in meta:
+        problem = {"kind": "stopped", **json.loads(meta["stopped"])}
+    elif "failed" in meta:
+        problem = {"kind": "failed", **json.loads(meta["failed"])}
+    elif "run" in meta and not running:             # killed halfway
+        problem = {"kind": "failed", "at": meta["run"], "why": "broke off"}
+    return first, running, problem
 
 
 def _read(store, month):
@@ -609,6 +747,46 @@ def _read(store, month):
         return rows, days, sorted(chosen), dict(db.execute("select k, v from meta"))
 
 
+def _recorded(month, all_days, counted):
+    """(first and last day of a month that the record covers, whether that is less than the month)."""
+    if not all_days or not counted:
+        return None, False
+    start = date.fromisoformat(month + "-01")
+    end = (start + timedelta(days=31)).replace(day=1) - timedelta(days=1)
+    first, last = max(start.isoformat(), all_days[0]), min(end.isoformat(), _day(counted))
+    if first > last:
+        return None, False
+    # the day of the count itself is not over
+    return [first, last], first != start.isoformat() or last != end.isoformat() or last == _day(counted)
+
+
+def whole_minutes(seconds):
+    return int(seconds / 60 + 0.5)
+
+
+def _minutes(seconds, total=None):
+    """Whole minutes of each, adding up to the minutes of their sum: what is left over goes to the largest remainders."""
+    total = whole_minutes(sum(seconds)) if total is None else total
+    whole = [int(s // 60) for s in seconds]
+    for i in sorted(range(len(seconds)), key=lambda i: whole[i] - seconds[i] / 60)[:max(0, total - sum(whole))]:
+        whole[i] += 1
+    return whole
+
+
+def hm(minutes):
+    h, m = divmod(int(minutes), 60)
+    return " ".join([f"{h} h"] * bool(h) + [f"{m} min"] * bool(m or not h))
+
+
+def dollars(usd):
+    return f"${usd:,.0f}" if usd >= 100 else f"${usd:,.2f}"
+
+
+def span_text(first, last):
+    a, b = date.fromisoformat(first), date.fromisoformat(last)
+    return f"{a.day} to {b.day} {b:%B %Y}" if a != b else f"{b.day} {b:%B %Y}"
+
+
 def _add_cost(to, row):
     usd = price_of(row)
     if usd is None:
@@ -620,18 +798,22 @@ def _add_cost(to, row):
 
 def money(found):
     """The cost of a customer, agent or ticket, with the models that it lacks beside it."""
-    sums = ["$" + format(found["cost"], ".2f")] if found["cost"] or not found["unpriced"] else []
+    sums = [dollars(found["cost"])] if found["cost"] or not found["unpriced"] else []
     return " + ".join(sums + ([f"no price for {', '.join(found['unpriced'])}"] if found["unpriced"] else []))
 
 
 def report(store, month):
-    """The month per customer, the most active first, with its agents and tickets."""
+    """The month per customer, the most active first, with its agents and tickets. While no count is complete there are
+    no figures: a part would look like the whole."""
     rows, days, all_days, meta = _read(store, month)
+    first, running, problem = _state(store, meta)
+    counted = meta.get("counted")
+    recorded, partial = _recorded(month, all_days, counted)
     customers = {}
 
     def customer(cid):
         return customers.setdefault(cid, {"customer": cid, "active": 0, "model": 0, "tool": 0, "clock": 0, "typed": 0, "cost": 0,
-                                          "unpriced": set(), "capped": 0, "leftOut": 0, "agents": {}, "tickets": {}})
+                                          "unpriced": set(), "capped": 0, "leftOut": 0, "unsure": 0, "agents": {}, "tickets": {}})
     for r in rows:
         c = customer(r["customer"])
         c["active"] += r["active"]
@@ -639,6 +821,7 @@ def report(store, month):
         c["tool"] += r["tool_s"]
         c["capped"] += int(r["capped"])
         c["leftOut"] += int(r["left_out"])
+        c["unsure"] += int(r["unsure"])
         a = c["agents"].setdefault((r["role"], r["tool"]), {"role": r["role"], "tool": r["tool"], "active": 0, "runs": 0, "input": 0,
                                                             "output": 0, "cacheRead": 0, "cacheWrite": 0,
                                                             "cost": 0, "unpriced": set()})
@@ -662,38 +845,56 @@ def report(store, month):
         c["tickets"] = sorted(c["tickets"].values(), key=lambda t: -t["active"])
         for found in (c, *c["agents"], *c["tickets"]):
             found.update(cost=round(found["cost"], 6), unpriced=sorted(found["unpriced"]))
+        c["min"], c["clockMin"] = whole_minutes(c["active"]), whole_minutes(c["clock"])
+        c["modelMin"], c["toolMin"] = _minutes([c["model"], c["tool"]], c["min"])
+        for parts in (c["agents"], c["tickets"]):
+            for part, minutes in zip(parts, _minutes([x["active"] for x in parts], c["min"])):
+                part["min"] = minutes
     return {"month": month, "months": sorted({d[:7] for d in all_days}, reverse=True), "from": all_days[0] if all_days else None,
-            "counted": meta.get("counted"), "definition": DEFINITION, "stopped": json.loads(meta.get("stopped") or "[]"),
-            "costNote": f"Cost: what the counted tokens, subagents included, would cost at API list prices of {PRICES_OF}; "
-                        "not what the subscription costs.",
+            "counted": counted, "definition": DEFINITION, "first": first, "running": running, "problem": problem,
+            "recorded": recorded, "partial": partial, "pricesOf": PRICES_OF,
             "customers": sorted(customers.values(), key=lambda c: (-c["active"], c["customer"]))}
+
+
+def problem_text(report):
+    """Why the record is behind, with the time, or an empty string."""
+    p = report["problem"]
+    if not p:
+        return ""
+    at = time.strftime("%d %b %H:%M", time.localtime(p["at"]))
+    if p["kind"] == "stopped":
+        what = "the customers folder" if p["who"][0].startswith("(") else f"the customer.json of {', '.join(p['who'])}"
+        return f"Counting stopped at {at}: {what} cannot be read. Correct that; the next count takes up everything since."
+    return f"The count of {at} failed ({p['why']}). What came after the last complete count is missing."
 
 
 def csv_text(store, month, customer=None):
     """A row per day, customer, repo, ticket, tool, role and model; and a row per day and customer with what is only known
     for the whole day. The columns of the two do not overlap, so that every column can be added up."""
-    rows, days, _, _ = _read(store, month)
-    out = io.StringIO()
-    writer = csv.writer(out, lineterminator="\n")
-    columns = ("active_seconds", "model_seconds", "tool_seconds", "runs", "input_tokens", "output_tokens", "cache_read_tokens",
-               "cache_write_5m_tokens", "cache_write_1h_tokens", "capped_steps", "left_out_steps")
-    writer.writerow(("day", "customer", "repo", "ticket", "tool", "role", "model", *columns,
-                     "clock_seconds", "messages_typed", "cost_usd", "definition"))
-    # a name that a spreadsheet would run as a formula stays a name
-    safe = lambda text: "'" + text if text[:1] in ("=", "+", "-", "@") else text
+    rows, days, all_days, meta = _read(store, month)
+    recorded, _ = _recorded(month, all_days, meta.get("counted"))
+    recorded = recorded or ["", ""]
+    out = io.StringIO(newline="")
+    writer = csv.writer(out, lineterminator="\r\n")        # so that a field with either kind of line break is quoted
+    columns = ("active_seconds", "active_hours", "model_seconds", "tool_seconds", "runs", "input_tokens", "output_tokens",
+               "cache_read_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens", "capped_steps", "left_out_steps", "unsure_steps")
+    writer.writerow(("day", "customer", "repo", "ticket", "tool", "role", "model", *columns, "clock_seconds", "messages_typed",
+                     "cost_usd_list_price", "price_known", "unpriced_tokens", "recorded_from", "recorded_to", "definition"))
+    # a name that a spreadsheet would run as a formula stays a name, also behind spaces and control characters
+    safe = lambda text: "'" + text if re.match(r"[\s\x00-\x1f\x7f]*[=+\-@]", text) else text
     wanted = lambda cid: customer is None or cid == customer
-
-    def cost(row):
-        usd = price_of(row)
-        return f"no price for {row['model'] or '(unknown model)'}" if usd is None else round(usd, 6)
     for r in sorted(rows, key=lambda r: tuple(str(r[k]) for k in KEY[1:])):
-        if wanted(r["customer"]):
-            writer.writerow((r["day"], safe(r["customer"] or "no customer"), safe(r["repo"]), safe(r["ticket"]), r["tool"], safe(r["role"]),
-                             safe(r["model"]), *(round(r[n], 1) if n in ("active", "model_s", "tool_s") else int(r[n]) for n in FIGURES),
-                             "", "", cost(r), r["def"]))
+        if not wanted(r["customer"]):
+            continue
+        usd = price_of(r)
+        figures = [round(r["active"], 1), round(r["active"] / 3600, 4), round(r["model_s"], 1), round(r["tool_s"], 1),
+                   *(int(r[n]) for n in FIGURES[3:])]
+        writer.writerow((r["day"], safe(r["customer"] or "no customer"), safe(r["repo"]), safe(r["ticket"]), r["tool"], safe(r["role"]),
+                         safe(r["model"]), *figures, "", "", "" if usd is None else round(usd, 6), "no" if usd is None else "yes",
+                         int(sum(r[n] for n in TOKENS)) if usd is None else 0, *recorded, r["def"]))
     chosen = {r["day"]: r["def"] for r in rows}
     for (day, cid), (clock, typed) in sorted(days.items()):
         if wanted(cid):
-            writer.writerow((day, safe(cid or "no customer"), "", "", "", "(day)", "", *[""] * len(FIGURES), round(clock, 1), int(typed),
-                             "", chosen.get(day, DEFINITION)))
+            writer.writerow((day, safe(cid or "no customer"), "", "", "", "all agents, whole day", "", *[""] * len(columns),
+                             round(clock, 1), int(typed), "", "", "", *recorded, chosen.get(day, DEFINITION)))
     return out.getvalue()
