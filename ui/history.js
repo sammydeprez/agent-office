@@ -3,6 +3,7 @@
 
 import { h, ago, clock, dayClock, once } from "./dom.js";
 import { markdown } from "./markdown.js";
+import { createHours } from "./hours.js";
 
 const HOUR = 3600;
 export const money = v => "$" + (v >= 100 ? Math.round(v) : v.toFixed(2));
@@ -221,14 +222,16 @@ function questionLog(d) {
   return [block("Question log", "The last 40 questions and how each was answered. Green means answered from this page.", ...(rows.length ? rows : [none("Nothing.")]))];
 }
 
-export function createHistory() {
+export function createHistory(ctx) {
+  const record = createHours(ctx);
   const parts = { spend: h("div", {}), today: h("div", {}), night: h("div", {}), log: h("div", {}) };
-  const el = h("details", { class: "history" }, h("summary", {}, h("h2", {}, "History")), ...Object.values(parts));
+  const el = h("details", { class: "history" }, h("summary", {}, h("h2", {}, "History")), parts.spend, record.el, parts.today, parts.night, parts.log);
   let d = null;
 
   // built only while it is open, and anew only when something changed, so a selection in it stays
   function draw() {
     if (!d || !el.open) return;
+    record.update(d);
     const minute = Math.floor(d.now / 60), only = d.only && d.only.id;
     once(parts.today, [only, d.today && d.today.events], () => today(d));
     once(parts.night, [only, d.night && [d.night.over, d.night.from, Math.floor(d.night.to / 60), d.night.passed, d.night.failed, d.night.asked, d.night.spend], d.week], () => nightAndWeek(d).filter(Boolean));

@@ -167,6 +167,44 @@ that moment, and the page says how much belongs to no ticket.
 For Codex the page shows what Codex itself records in `~/.codex/sessions`: its plan limits
 and the tokens per project. Only the folder and the counters are read, not the conversation.
 
+### Hours per customer
+
+Work, History, "Hours per customer" says how long the agents themselves worked, per
+customer and month: for pricing your work, or for an answer to a customer who asks. Open a
+customer for its agents and tickets, and take the month along as CSV. Or in a terminal:
+
+```sh
+python3 server.py hours                       # this month, every customer
+python3 server.py hours acme --month 2027-01  # one customer, with its agents and tickets
+python3 server.py hours --month 2027-01 --csv > hours.csv
+```
+
+Nothing is sent anywhere by itself.
+
+- **Active** is the time from one step to the next inside a turn: the model thinks or
+  writes, or a tool runs. Left out: the time before a message (yours, or the report of
+  another agent), a question to you, a permission prompt that you answered, waiting for
+  another agent or on a timer (`hc wait`, `sleep`, a foreground agent), and what comes after
+  a session broke off. A tool step longer than 15 minutes counts for 15; a wait for the
+  model longer than that is left out. Both are counted and shown.
+- **Clock** is the time in which at least one agent was active: agents side by side count
+  once.
+- A step belongs to the customer of its folder, a worktree to the customer of its repo. A
+  ticket is named only when that is certain: a folder or worktree named after it, or the
+  brief or description that an agent was started with. The rest is "no ticket".
+- The cost is the one the page already has, by the day. With the cost tracker of Claude
+  Code's hooks (`~/.claude/metrics/costs.jsonl`) that is each session's own transcript only:
+  what its subagents used is not in it, and the page says so. The token figures per agent
+  cover all of them.
+
+The office counts at its start and then every hour, in a process of its own at low
+priority, and reads only what is new in `~/.claude/projects` and `~/.codex/sessions`. The
+first count takes in all that is there (about a minute for 6 GB). The record is in
+`~/.agent-office/hours/`, readable by you only: figures and the names of customers, repos,
+tickets, agents and models, never the text of a message or a command, and no path. It stays
+when Claude Code deletes a log after about 30 days, so the record reaches as far back as
+the logs did at the first count.
+
 ### The `.agent-work/` convention
 
 The page looks for folders named `.agent-work` up to four levels below the work root:

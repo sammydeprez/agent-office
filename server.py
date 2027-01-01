@@ -44,6 +44,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import hours
 import push
 from pm import config as pm_config, rules as pm_rules, run as pm_run, signin as pm_signin
 from pm.http import SourceError
@@ -520,10 +521,13 @@ def by_customer(rows, configs):
     return sorted(sums.values(), key=lambda r: -r["week"])
 
 
+COST_SOURCES = [Path.home() / ".claude" / "metrics" / "costs.jsonl", STATE_DIR / "agent-office-cost.jsonl"]
+
+
 def read_costs(root: Path, now, sources=None, configs=()):
     """Spend per project and customer, from cumulative per-session cost snapshots. Prices are API list prices."""
     home = str(Path.home())
-    sources = sources or [Path.home() / ".claude" / "metrics" / "costs.jsonl", STATE_DIR / "agent-office-cost.jsonl"]
+    sources = sources or COST_SOURCES
     path = next((p for p in sources if p.is_file()), None)
     if not path:
         return {"today": None, "week": None, "byProject": [], "byCustomer": [], "note": "No cost data yet. It builds up as sessions run."}
@@ -610,6 +614,9 @@ def read_costs(root: Path, now, sources=None, configs=()):
 CODEX_SESSIONS = Path.home() / ".codex" / "sessions"
 _codex_cache = {}
 
+HOURS_DIR = Path.home() / ".agent-office" / "hours"       # the record of hours per customer, see hours.py
+HOURS_EVERY = 3600
+
 
 def codex_session(path):
     """Folder, total tokens and plan limits of one Codex session log. Reads the first line and
@@ -682,6 +689,37 @@ def read_codex(root: Path, now, sessions_dir=None, configs=()):
             "today": sum(r["today"] for r in projects.values()), "week": sum(r["week"] for r in projects.values()),
             "byProject": sorted(projects.values(), key=lambda r: -r["week"])[:8],
             "byCustomer": by_customer(projects.values(), configs)}
+
+
+def count_hours(root, store=HOURS_DIR):
+    """Takes what is new in the logs into the record of hours. A job of its own, as the first one reads gigabytes."""
+    return hours.count(store, root, pm_config.customers(), customer_of, claude=CLAUDE_PROJECTS, codex=CODEX_SESSIONS,
+                       questions=QLOG, costs=COST_SOURCES, started_in=transcript_folder, coded=customer_of_coded)
+
+
+def duration(seconds):
+    return f"{seconds / 3600:.1f} h"
+
+
+def hours_text(report, names, wanted=None):
+    """The report of a month as lines for the terminal. wanted: a customer's id, to also see its agents and tickets."""
+    counted = time.strftime("%d %b %H:%M", time.localtime(report["counted"])) if report["counted"] else "never"
+    out = [f"Hours per customer, {report['month']} (record from {report['from'] or '-'}, last counted {counted})",
+           "Active: an agent itself thinks, writes or runs a tool. Waiting for you, another agent or a timer is left out.",
+           report["costNote"], "",
+           f"{'customer':24} {'active':>9} {'clock':>9} {'messages':>9} {'cost':>9}"]
+    shown = [c for c in report["customers"] if wanted is None or c["customer"] == wanted]
+    for c in shown:
+        out.append(f"{names.get(c['customer'], c['customer'] or 'no customer')[:24]:24} {duration(c['active']):>9} "
+                   f"{duration(c['clock']):>9} {c['typed']:>9} {'$' + format(c['cost'], '.0f'):>9}")
+        if c["capped"] or c["leftOut"]:
+            out.append(f"  {c['capped']} tool steps over 15 minutes counted as 15, {c['leftOut']} longer waits for a model left out")
+        if wanted is None:
+            continue
+        out += ["", "  agents"] + [f"  {a['role'][:28]:28} {a['tool']:12} {duration(a['active']):>9} {a['runs']:>5} run{'s' if a['runs'] != 1 else ''}, "
+                                   f"{a['input'] + a['cacheRead'] + a['cacheWrite']:,} in and {a['output']:,} out tokens" for a in c["agents"]]
+        out += ["", "  tickets"] + [f"  {(t['ticket'] or 'no ticket')[:28]:28} {t['repo'][:28]:28} {duration(t['active']):>9}" for t in c["tickets"]]
+    return "\n".join(out if shown else out + ["Nothing recorded."])
 
 
 def slug(text):
@@ -2043,6 +2081,8 @@ class State:
         self.timeline = Timeline((data_dir or HERE / "data") / "timeline.jsonl")
         self.usage_file, self.cost_sources = None, None      # the demo points these at made-up files
         self.codex_dir = CODEX_SESSIONS if state_dir is None else state_dir / "codex-sessions"
+        self.hours_dir = HOURS_DIR if state_dir is None else state_dir / "hours"
+        self.hours_job, self.hours_at = None, 0.0
         self.config_path = HERE / "config.json" if state_dir is None else state_dir / "config.json"   # tests and the demo keep their own
         self.run_in = None             # what start() and discuss() run with instead of Herdr: only the demo sets it
         self.discuss_lock = threading.Lock()                # one at a time, so that two clicks start one session
@@ -2074,6 +2114,23 @@ class State:
             self.hooks.event(event, time.time())
             self.cache = None
         self.touch()
+
+    def hours_tick(self, now):
+        """Every hour, and at the start: counts what is new in a process of its own, at low priority."""
+        if self.hours_job is not None and self.hours_job.poll() is None:
+            return
+        if now - self.hours_at >= HOURS_EVERY:
+            self.hours_at = now
+            self.hours_job = subprocess.Popen([sys.executable, str(HERE / "server.py"), "hours", "--count", "--root", str(self.root)],
+                                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+    def customer_names(self):
+        with self.lock:
+            return {c["id"]: c["name"] for c in self.pm_customers()[0]}
+
+    def hours(self, month):
+        """The record of a month; it reads the record only, never a log."""
+        return hours.report(self.hours_dir, month)
 
     def start(self, ws_path, task):
         """Starts a new agent session in a watched repo, in a Herdr terminal, with the task as
@@ -2885,7 +2942,7 @@ def page_files():
 def office_build():
     """Short name for this version of the office and its page. A page that was loaded from another one
     loads itself again."""
-    files = [HERE / name for name in ("server.py", "push.py", "index.html", "sw.js", "followups.js", "office3d.js")] + sorted((HERE / "ui").glob("*"))
+    files = [HERE / name for name in ("server.py", "hours.py", "push.py", "index.html", "sw.js", "followups.js", "office3d.js")] + sorted((HERE / "ui").glob("*"))
     return hashlib.sha256(b"\0".join(f.name.encode() + b"\0" + f.read_bytes() for f in files if f.is_file())).hexdigest()[:12]
 
 
@@ -2966,6 +3023,17 @@ def make_handler(state: State, tailnet: Tailnet):
                 q = urllib.parse.parse_qs(self.path.partition("?")[2])
                 found = state.ticket((q.get("ws") or [""])[0], (q.get("id") or [""])[0])
                 self._send(200 if found else 404, json.dumps(found or {"ok": False, "error": "No such ticket."}).encode(), "application/json")
+            elif path in ("/api/hours", "/api/hours.csv"):
+                if not secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token):
+                    return self._send(403, b'{"ok":false,"error":"forbidden"}', "application/json")
+                q = urllib.parse.parse_qs(self.path.partition("?")[2], keep_blank_values=True)      # "" is "no customer"
+                month = (q.get("month") or [""])[0]
+                if not re.fullmatch(r"\d{4}-\d{2}", month):
+                    month = time.strftime("%Y-%m")
+                if path == "/api/hours":
+                    return self._send(200, json.dumps(state.hours(month)).encode(), "application/json")
+                text = hours.csv_text(state.hours_dir, month, q["customer"][0] if "customer" in q else None)
+                self._send(200, text.encode(), "text/csv; charset=utf-8")
             elif path == "/api/followups":
                 if not secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token):
                     return self._send(403, b'{"ok":false,"error":"forbidden"}', "application/json")
@@ -3456,6 +3524,36 @@ def demo_customers(state):
     state.has_secret = lambda customer, name: (customer, name) != ("acme", "gitlab")
 
 
+def demo_hours(state, tmp):
+    """A made-up record of hours: invented logs of five weeks, counted as real ones are. No text of yours is read."""
+    logs, now, costs = tmp / "projects", time.time(), []
+    stamp = lambda at: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+    n = 0
+    for back in range(35, -1, -1):
+        for repo, role, ticket, minutes in (("acme/webshop", "builder", "SHOP-142", 9), ("acme/webshop", "reviewer", "SHOP-139", 4),
+                                            ("acme/api", "coordinator", "", 3), ("globex/portal", "builder", "PORT-12", 6)):
+            if (back + len(role)) % 3 == 0 and back:          # not every agent every day
+                continue
+            n += 1
+            at, cwd = now - back * 86400 - 3600 * (1 + n % 7), str(state.root / repo)
+            line = lambda at, kind, **more: {"type": kind, "timestamp": stamp(at), "uuid": f"{n}-{at}-{kind}", "cwd": cwd, **more}
+            lines = [{"type": "agent-setting", "agentSetting": role},
+                     line(at, "user", message={"content": f"Brief: .agent-work/tickets/{ticket}/brief.md" if ticket else "What is next?"},
+                          origin={"kind": "human"})]
+            for step in range(minutes + back % 4):
+                lines.append(line(at + step * 300 + 40, "assistant", message={"id": f"{n}-{step}", "model": "claude-sonnet-demo", "stop_reason": "tool_use",
+                                  "content": [{"type": "tool_use", "id": f"{n}t{step}", "name": "Bash", "input": {"command": "make test"}}],
+                                  "usage": {"input_tokens": 900, "output_tokens": 700, "cache_read_input_tokens": 40000}}))
+                lines.append(line(at + step * 300 + 280, "user", message={"content": [{"type": "tool_result", "tool_use_id": f"{n}t{step}"}]}))
+            log = logs / "demo" / f"session-{n}.jsonl"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("".join(json.dumps(x) + "\n" for x in lines))
+            costs.append({"timestamp": at, "session_id": f"h{n}", "cwd": cwd, "estimated_cost_usd": 0.4 * minutes})
+    (tmp / "hours-cost.jsonl").write_text("".join(json.dumps(c) + "\n" for c in costs))
+    hours.count(state.hours_dir, state.root, pm_config.load_all(state.pm_base)[0], customer_of, claude=logs, codex=state.codex_dir,
+                costs=[tmp / "hours-cost.jsonl"])
+
+
 def demo_sessions(state):
     """What you start in the demo is made up as well: no program runs, and its one answer comes a few seconds later."""
     names, known = {}, state.hooks.as_terminals
@@ -3508,6 +3606,7 @@ def demo_state():
     state.herdr = False
     state.push = state.notifier.app = push.DemoPush()
     demo_customers(state)
+    demo_hours(state, tmp)
     state.usage_file, state.cost_sources = tmp / "usage.json", [tmp / "cost.jsonl"]
     t0 = time.time()
     since_midnight = time.localtime(t0).tm_hour * 3600 + time.localtime(t0).tm_min * 60      # keep the sample events in today
@@ -3578,11 +3677,46 @@ def sign_in(customer, base=pm_config.BASE):
         sys.exit(wrong)
 
 
+def hours_command(ap, args, store=None):
+    store = store or HOURS_DIR
+    month = args.month or time.strftime("%Y-%m")
+    if len(args.what) > 1 or not re.fullmatch(r"\d{4}-\d{2}", month):
+        ap.error("hours takes one customer at most, and a month as 2027-01")
+    load_config()
+    root = Path(args.root or CONFIG["root"]).expanduser().resolve()
+    if args.count:
+        with contextlib.suppress(OSError):
+            os.nice(15)
+    try:
+        busy = count_hours(root, store) is None
+    except Exception as e:           # a path or a line of a log stays out of the office's own log
+        sys.exit(f"hours: counting did not work ({type(e).__name__})")
+    if args.count:
+        return
+    if busy:
+        print("Another count is running; this is what is recorded so far.", file=sys.stderr)
+    names = {c["id"]: c["name"] for c in pm_config.customers()}
+    wanted = None
+    if args.what:
+        said = args.what[0].lower()
+        known = {c["customer"] for c in hours.report(store, month)["customers"]} | set(names)
+        wanted = next((c for c in sorted(known) if said in (c.lower(), names.get(c, "").lower(), "" if c else "no customer")), None)
+        if wanted is None:
+            ap.error("no such customer in that month: " + args.what[0])
+    if args.csv:
+        return print(hours.csv_text(store, month, wanted), end="")
+    print(hours_text(hours.report(store, month), names, wanted))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("command", nargs="?", choices=("run", "install", "uninstall", "install-push", "sign-in", "demo"), default="run",
-                    help="install-push adds the package for notifications from the app; demo serves made-up data on port 4478, so you can look around first")
-    ap.add_argument("what", nargs="*", help="with sign-in: the id of the customer, and devcenter")
+    ap.add_argument("command", nargs="?", choices=("run", "install", "uninstall", "install-push", "sign-in", "demo", "hours"), default="run",
+                    help="install-push adds the package for notifications from the app; demo serves made-up data on port 4478, so you can look around first; "
+                         "hours shows how long the agents worked per customer")
+    ap.add_argument("what", nargs="*", help="with sign-in: the id of the customer, and devcenter; with hours: a customer, for its agents and tickets")
+    ap.add_argument("--month", help="with hours: YYYY-MM, default this month")
+    ap.add_argument("--csv", action="store_true", help="with hours: every row of the month as CSV")
+    ap.add_argument("--count", action="store_true", help="with hours: only count what is new, as the office does every hour")
     ap.add_argument("--port", type=int, help="default 4477, or `port` in config.json")
     ap.add_argument("--root", help="folder to scan for .agent-work, default ~/Work or `root` in config.json")
     ap.add_argument("--report-to", help="with install on a second computer: the main office's https address")
@@ -3594,6 +3728,8 @@ def main():
         if len(args.what) != 2 or args.what[1] != "devcenter":
             ap.error("sign-in needs the id of the customer and then devcenter")
         return sign_in(args.what[0])
+    if args.command == "hours":
+        return hours_command(ap, args)
     if args.what:
         ap.error("unknown: " + " ".join(args.what))
     if args.command == "install-push":
@@ -3630,6 +3766,11 @@ def main():
                 state.get()
             except Exception as e:     # a bad scan must not end the watch
                 print(f"watch: {e}", file=sys.stderr, flush=True)
+            try:
+                if not refresh:             # the demo has a made-up record
+                    state.hours_tick(time.time())
+            except Exception as e:
+                print(f"hours: counting did not start ({type(e).__name__})", file=sys.stderr, flush=True)
             try:
                 state.pm_tick(time.time())
             except Exception as e:

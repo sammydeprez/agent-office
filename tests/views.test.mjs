@@ -462,6 +462,30 @@ test("history_has_spend_first_with_a_line_per_customer", async () => {
   assert.deepEqual(history.querySelectorAll("h3").map(x => x.textContent).filter(x => /today|report|Timeline/i.test(x)), ["Waiting on you, today", "Timeline"]);
 });
 
+test("history_shows_the_hours_of_each_customer_and_of_the_chosen_one_only", async () => {
+  const row = (customer, active) => ({ customer, active, model: 60, tool: active - 60, clock: 3600, typed: 1, cost: 12.4, capped: 1, leftOut: 0,
+    agents: [{ role: "<b>builder</b>", tool: "Codex", active, runs: 2, input: 5, output: 1500, cacheRead: 2e6, cacheWrite: 0 }], tickets: [{ repo: "api", ticket: "", active }] });
+  const record = { month: "2026-01", months: ["2026-01", "2025-12"], from: "2025-12-22", counted: NOW, costNote: "Cost: of the main sessions only.",
+    customers: [row("acme", 7200), row("", 1800)] };
+  for (const customer of ["", "acme"]) {
+    const page = await open("work", { customer }), history = page.view("work").querySelector("details.history");
+    const real = globalThis.fetch;
+    globalThis.fetch = (url, opts) => (url.startsWith("/api/hours") ? (page.got.push(url), Promise.resolve({ ok: true, json: async () => record })) : real(url, opts));
+    assert.deepEqual(page.got.filter(u => u.startsWith("/api/hours")), [], "nothing is read while History is closed");
+    history.open = true;
+    history.listeners.toggle.forEach(f => f());
+    await page.settle();
+    assert.deepEqual(page.got.filter(u => u.startsWith("/api/hours")), ["/api/hours?month=2026-01"]);
+    const lines = history.querySelectorAll(".hrs summary").map(s => s.textContent);
+    assert.deepEqual(lines.slice(0, 1), ["Acme2.0 h active · 1.0 h clock · 1 message you typed · $12"]);
+    assert.equal(lines.length, customer ? 1 : 2);
+    if (!customer) assert.match(lines[1], /^No customer/);
+    assert.match(history.textContent, /Waiting for you, for another agent or on a timer is left out/);
+    assert.match(history.textContent, /Record from .*Cost: of the main sessions only\./);
+    assert.match(history.querySelector(".hrs").textContent, /<b>builder<\/b>Codex2\.0 h22\.0M2k/, "as text, never as HTML");
+  }
+});
+
 test("a_long_group_of_tickets_shows_the_rest_on_a_click", async () => {
   const many = Array.from({ length: 34 }, (_, i) => ticket("F-" + i, [report("reviewer.md", 100 + i, "fail", "x")]));
   const page = await open("work", { state: made(d => ({ ...d, workspaces: [{ ...d.workspaces[0], tickets: many }] })) }), view = page.view("work");

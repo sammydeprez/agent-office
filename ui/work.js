@@ -84,7 +84,7 @@ export function createWork(ctx) {
   let all = null, d = null, filter = "", filterName = "";      // all: everyone's state; d: the chosen customer's
   const keyOf = ctx.sessions.of;
   const sender = createSender(ctx.post, () => (all && all.terminals) || [], undefined, { keyOf, held: () => dim() });
-  const reader = createReader(ctx, sender), history = createHistory();
+  const reader = createReader(ctx, sender), history = createHistory(ctx);
   const visible = node => !!node.offsetParent;
 
   /* ---------- today in figures ---------- */

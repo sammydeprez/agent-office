@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Hours per customer (Work, History, and `python3 server.py hours`): how long the agents themselves worked, without the
+  time they waited for you, for another agent or on a timer; with clock hours, your own messages, cost, agents,
+  tickets and a CSV. The record is kept in `~/.agent-office/hours/`, without any text, and outlives the logs.
 - Inbox: an agent that finished its turn shows the last thing it said, not only that it waits. Where that
   ends in code, a table or a bare "Done", it still says that it waits. Notifications are unchanged.
 - Inbox: To do names the source in place of your own name, every row shows its customer under All customers,

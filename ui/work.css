@@ -62,6 +62,13 @@
 .entry u { margin-top: 7px; }
 .entry .mid { font-size: 14px; }
 .history .scroll { overflow-x: auto; }
+/* hours per customer: a customer's line is a summary of its own, with its own arrow */
+.history .hours .do { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding-block: 4px; }
+.history .hrs { border-top: 1px solid var(--line); }
+.history .hrs summary { flex-wrap: wrap; row-gap: 2px; padding-block: 6px; }
+.history .hrs summary::before { transform: none; }
+.history .hrs[open] summary::before { transform: rotate(90deg); }
+.history .hrs .scroll { margin-bottom: 10px; }
 .history table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .history th, .history td { text-align: start; padding: 5px 10px 5px 0; border-top: 1px solid var(--line); white-space: nowrap; }
 .history th { color: var(--mid); font-weight: 600; border-top: 0; }
@@ -159,6 +166,7 @@
 @media (pointer: coarse) and (min-width: 821px) and (max-width: 1100px) {
   .work .wrap { grid-template-columns: var(--half) minmax(0, 1fr); max-width: none; padding-inline: 0; }
   .work .wrap > :not(.reader) { padding-inline: 20px; }      /* the reader keeps its own, which are the safe area */
+  .history .hours { max-width: calc(var(--half) - 40px); }    /* nothing of it lies across the fold */
   .reader { margin: 0 0 0 auto; width: 50vw; max-width: none; height: 100dvh; max-height: 100dvh; border-width: 0 0 0 1px; border-radius: 0;
     padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) 0; }
 }
