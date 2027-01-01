@@ -330,6 +330,11 @@ test("markdown_of_a_report_becomes_formatted_text", async () => {
     ["p", ["strong", ["em", "both"]], " and 2 * 3 * 4 and ", ["a https://x.test/a_(b)", ["strong", "the"], " MR"], " or ",
       ["a http://x.test/c", "http://x.test/c"], ", or (", ["a https://x.test/d_e", "https://x.test/d_e"], ")."],
   ]);
+  // a link that is a line by itself is marked: a finger gets more room for it
+  const alone = text => markdown(text).flatMap(n => n.querySelectorAll("a")).map(a => a.className === "alone");
+  assert.deepEqual(alone("- [a](https://x.test)\n- **https://x.test/b**.\n- see https://x.test/c\n\nhttps://x.test/d  \nmore https://x.test/e\\\n<https://x.test/f>"),
+    [true, true, false, true, false, true]);
+  assert.deepEqual(alone("| https://x.test | https://x.test and more |\n|-|-|\ntext\nhttps://x.test"), [true, false, false]);
   const [link] = markdown("[a](https://x.test)")[0].children;
   assert.deepEqual([link.getAttribute("target"), link.getAttribute("rel")], ["_blank", "noopener noreferrer"]);
 });
@@ -368,6 +373,7 @@ test("the_reader_shows_the_text_formatted_or_plain_and_remembers_it", async () =
   page.click(ticketLine()); await page.settle();
   const dialog = view.querySelector("dialog"), body = dialog.querySelector(".body"), plain = () => page.buttons(dialog, "Plain text")[0];
   assert.equal(plain().getAttribute("aria-pressed"), "false");
+  assert.match(dialog.querySelector(".bar b").textContent, /^A-1 · Ticket A-1acme · api$/, "the repo, which a line on a phone leaves out");
   assert.equal(body.querySelectorAll(".md").length, 4);
   assert.equal(body.querySelectorAll("pre").length, 0);
   // an update of the page leaves the text alone, so the place in it stays

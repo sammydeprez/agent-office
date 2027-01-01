@@ -165,7 +165,23 @@ function inline(s) {
     words += c; i++;
   }
   flush();
+  markAlone(out);
   return out;
+}
+
+// A link that is a line by itself, with at most punctuation beside it, is marked: a finger gets more room for it.
+function markAlone(nodes) {
+  let line = [];
+  for (const n of [...nodes, null]) {
+    if (n && n.tagName !== "BR") {
+      if (typeof n !== "string" || /[^\s\p{P}]/u.test(n)) line.push(n);
+      continue;
+    }
+    let one = line.length === 1 ? line[0] : null;
+    while (one && (one.tagName === "STRONG" || one.tagName === "EM") && one.childNodes.length === 1) one = one.firstChild;
+    if (one && one.tagName === "A") one.className = "alone";
+    line = [];
+  }
 }
 
 function list(lines, i, depth) {

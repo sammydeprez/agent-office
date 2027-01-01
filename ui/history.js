@@ -113,7 +113,7 @@ export function createReader(ctx, sender) {
       };
       talk = ctx.discuss.part({ about: { ticket: { ws: ws.path, id: t.id } }, customer: ws.customer, title: t.id, repos: () => [[ws.path, ws.repo]],
         locked: sender.quiet, moved: sender.moved, shown: () => dlg.open, leave: () => dlg.close() });
-      dlg.replaceChildren(h("div", { class: "bar" }, h("b", {}, `${t.id} · ${titleOf(t)}`), talk.button, raw,
+      dlg.replaceChildren(h("div", { class: "bar" }, h("b", {}, `${t.id} · ${titleOf(t)}`, h("span", { class: "mid" }, where(ws))), talk.button, raw,
         h("button", { type: "button", class: "b", onclick: () => dlg.close() }, "Close")), talk.box, body);
       dlg.dataset.key = key;
       if (!dlg.open) dlg.showModal();
