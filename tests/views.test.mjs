@@ -7,6 +7,7 @@ import vm from "node:vm";
 
 import { browser, fakeDevice } from "./fakedom.mjs";
 import { createApp } from "../ui/app.js";
+import { markdown } from "../ui/markdown.js";
 
 const NOW = Math.floor(new Date(2026, 0, 15, 12).getTime() / 1000);
 const WS = "/w/acme/api";
@@ -245,6 +246,153 @@ test("a_panel_that_is_open_keeps_its_line_out_of_the_fold", async () => {
   assert.deepEqual(lines(page).map(l => l.querySelector("strong").textContent), ["alpha", "beta"]);
 });
 
+const names = page => lines(page).map(l => l.querySelector("strong").textContent);
+const fold = page => page.view("work").querySelector(".fold");
+const status = (address, value) => d => ({ ...d, terminals: d.terminals.map(t => (t.address === address ? { ...t, status: value } : t)),
+  targets: d.targets.map(t => (t.address === address ? { ...t, status: value } : t)) });
+
+test("on_a_narrow_window_working_sessions_are_folded_too", async () => {
+  const page = await open("work", { phone: true });
+  assert.deepEqual(names(page), ["alpha"], "only the one that is stopped");
+  assert.equal(fold(page).querySelector("h3").textContent, "1 working, 2 idle");
+  await press(page, fold(page), "Show");
+  assert.deepEqual(names(page), ["alpha", "beta", "gamma", "delta"]);
+  await page.next();
+  assert.equal(names(page).length, 4, "what was unfolded stays so");
+  // an open panel, or typed text, is never folded away
+  later(page);
+  page.click(line(page, "beta"));
+  later(page);
+  await press(page, fold(page), "Hide");
+  assert.deepEqual(names(page), ["alpha", "beta"]);
+  assert.equal(panel(line(page, "beta")).hidden, false);
+  assert.equal(fold(page).querySelector("h3").textContent, "2 idle");
+  page.type(panel(line(page, "beta")).querySelector("textarea"), "half a sentence");
+  later(page);
+  page.click(line(page, "beta"));
+  await page.next();
+  assert.deepEqual(names(page), ["alpha", "beta"], "closed, but typed");
+  // nobody waits: the line alone
+  const calm = await open("work", { phone: true, state: made(status("t1", "working")) });
+  assert.deepEqual(names(calm), []);
+  assert.equal(fold(calm).querySelector("h3").textContent, "2 working, 2 idle");
+  const broken = await open("work", { phone: true, state: made(status("t3", "error")) });
+  assert.deepEqual(names(broken), ["alpha", "gamma"], "stopped on an error is stopped");
+});
+
+test("folding_the_screen_folds_the_working_sessions_and_keeps_the_open_one", async () => {
+  const page = await open("work");
+  assert.deepEqual(names(page), ["alpha", "beta"]);
+  page.width(true);
+  assert.deepEqual(names(page), ["alpha"]);
+  page.width(false);
+  assert.deepEqual(names(page), ["alpha", "beta"]);
+  page.click(line(page, "beta"));
+  const field = panel(line(page, "beta")).querySelector("textarea");
+  page.type(field, "go on");
+  page.width(true);
+  assert.deepEqual(names(page), ["alpha", "beta"]);
+  assert.equal(document.activeElement, field);
+});
+
+test("on_a_narrow_window_a_folded_session_that_stops_shows_below_the_open_panel", async () => {
+  const page = await open("work", { phone: true });
+  page.click(line(page, "alpha"));
+  await page.next(status("t2", "blocked"));
+  assert.deepEqual(names(page), ["alpha", "beta"]);
+  await page.next(status("t3", "blocked"));
+  assert.deepEqual(names(page), ["alpha", "beta", "gamma"], "nothing above it moves");
+});
+
+/* a node as data: ["tag", ...children], a link with its address */
+const tree = n => (n.data !== undefined ? n.data : n.tagName === "A" ? ["a " + n.getAttribute("href"), ...n.childNodes.map(tree)]
+  : [n.tagName.toLowerCase(), ...n.childNodes.map(tree)]);
+const md = text => markdown(text).map(tree);
+
+test("markdown_of_a_report_becomes_formatted_text", async () => {
+  await open("work");
+  assert.deepEqual(md("# Bo (builder)\n\nStatus: **pass** and *fine*, `a_b*c`\non two lines  \nbroken, snake_case_name stays\n\n---\n> quoted\n> - in it"), [
+    ["h4", "Bo (builder)"],
+    ["p", "Status: ", ["strong", "pass"], " and ", ["em", "fine"], ", ", ["code", "a_b*c"], "\non two lines", ["br"], "broken, snake_case_name stays"],
+    ["hr"], ["blockquote", ["p", "quoted"], ["ul", ["li", ["p", "in it"]]]],
+  ]);
+  assert.deepEqual(md("- one\n  more\n  - nested\n    1. deeper\n- two\n\n3. three\n4. four\n\n```js\nif (a) {\n\n# no heading\n```\n    indented"), [
+    ["ul", ["li", ["p", "one\nmore"], ["ul", ["li", ["p", "nested"], ["ol", ["li", ["p", "deeper"]]]]]], ["li", ["p", "two"]]],
+    ["ol", ["li", ["p", "three"]], ["li", ["p", "four"]]],
+    ["pre", ["code", "if (a) {\n\n# no heading"]], ["pre", ["code", "indented"]],
+  ]);
+  assert.equal(markdown("3. three")[0].getAttribute("start"), "3");
+  assert.deepEqual(md("| a | b |\n|---|:-:|\n| `x\\|y` | 2 | 3 |\n| 4 |\nafter"), [
+    ["div", ["table", ["thead", ["tr", ["th", "a"], ["th", "b"]]], ["tbody", ["tr", ["td", ["code", "x|y"]], ["td", "2"], ["td", "3"]], ["tr", ["td", "4"]]]]],
+    ["p", "after"],
+  ]);
+  assert.deepEqual(md("***both*** and 2 * 3 * 4 and [**the** MR](https://x.test/a_(b)) or <http://x.test/c>, or (https://x.test/d_e)."), [
+    ["p", ["strong", ["em", "both"]], " and 2 * 3 * 4 and ", ["a https://x.test/a_(b)", ["strong", "the"], " MR"], " or ",
+      ["a http://x.test/c", "http://x.test/c"], ", or (", ["a https://x.test/d_e", "https://x.test/d_e"], ")."],
+  ]);
+  const [link] = markdown("[a](https://x.test)")[0].children;
+  assert.deepEqual([link.getAttribute("target"), link.getAttribute("rel")], ["_blank", "noopener noreferrer"]);
+});
+
+test("markdown_makes_no_html_and_no_link_but_http_and_https", async () => {
+  await open("work");
+  for (const text of ["<img src=x onerror=alert(1)>", "<a href=\"https://x.test\">", "<script>alert(1)</script>", "[a](javascript:alert(1))",
+    "[a](data:text/html,x)", "[a](/api/state)", "[a](//x.test)", "<javascript:alert(1)>", "![pic](x.png)"]) {
+    const [p] = markdown(text);
+    assert.deepEqual([p.tagName, p.textContent], ["P", text]);
+    assert.deepEqual(p.querySelectorAll("img,script").length, 0, text);
+    if (!text.includes("https:")) assert.equal(p.querySelectorAll("a").length, 0, text);
+  }
+});
+
+test("markdown_that_is_broken_or_very_long_neither_throws_nor_hangs", async () => {
+  await open("work");
+  const long = part => part.repeat(Math.ceil(300_000 / part.length));
+  for (const part of ["*", "**a ", "*a", "a*", "_a **b ", "`", "`a``", "[", "[a](", "](", "<http://", "http://", "(", "> ", ">", "- ", "  - a\n", "- a\n\n", "\n", " ",
+    "a  \n", "#", "# ", "|", "a|b\n-|-\n", "```\n", "\\", "- a\n" + " ".repeat(40) + "b\n", "x "]) {
+    for (const text of [long(part), "a" + long(" ") + "\u2028" + part]) {
+      const at = performance.now();
+      const nodes = markdown(text);
+      assert.ok(performance.now() - at < 2000, `${JSON.stringify(part)} took ${Math.round(performance.now() - at)} ms`);
+      assert.ok(Array.isArray(nodes));
+    }
+  }
+  assert.equal(markdown("**open and `never closed")[0].textContent, "**open and `never closed", "shown as it is");
+  const deep = markdown("> ".repeat(100) + "deep")[0];
+  assert.match(deep.textContent, /> > deep$/);
+});
+
+test("the_reader_shows_the_text_formatted_or_plain_and_remembers_it", async () => {
+  const page = await open("work"), view = page.view("work");
+  const ticketLine = () => view.querySelectorAll(".ticket").find(t => t.textContent.includes("A-1"));
+  page.click(ticketLine()); await page.settle();
+  const dialog = view.querySelector("dialog"), body = dialog.querySelector(".body"), plain = () => page.buttons(dialog, "Plain text")[0];
+  assert.equal(plain().getAttribute("aria-pressed"), "false");
+  assert.equal(body.querySelectorAll(".md").length, 4);
+  assert.equal(body.querySelectorAll("pre").length, 0);
+  // an update of the page leaves the text alone, so the place in it stays
+  const first = body.querySelector(".md");
+  body.scrollTop = 120;
+  await page.next(d => ({ ...d, now: d.now + 60 }));
+  assert.equal(body.querySelector(".md"), first);
+  assert.equal(body.scrollTop, 120);
+  later(page);
+  await press(page, dialog, "Plain text");
+  assert.equal(plain().getAttribute("aria-pressed"), "true");
+  assert.equal(body.querySelectorAll(".md").length, 0);
+  assert.equal(body.querySelector("pre").textContent, "Status: fail · 81aa03f");
+  assert.equal(localStorage.getItem("office.plain"), "1");
+  await press(page, dialog, "Close");
+  later(page);
+  page.click(ticketLine()); await page.settle();
+  assert.equal(body.parentNode, null);
+  assert.equal(plain().getAttribute("aria-pressed"), "true", "remembered");
+  assert.equal(dialog.querySelector(".body").querySelectorAll("pre").length, 4);
+  later(page);
+  await press(page, dialog, "Plain text");
+  assert.equal(dialog.querySelector(".body").querySelectorAll(".md").length, 4);
+});
+
 test("a_line_says_no_program_no_address_no_commit_and_one_time", async () => {
   const page = await open("work"), view = page.view("work");
   assert.equal(line(page, "beta").textContent, "betaworking");
@@ -262,7 +410,7 @@ test("a_ticket_opens_on_the_report_that_decides_its_group", async () => {
   await page.settle();
   const body = view.querySelector("dialog .body");
   const named = text => text.split(/(?<=\.md)/)[0];
-  const what = body.children.map(c => (c.tagName === "H3" ? named(c.textContent) : c.tagName === "PRE" ? "-" : c.tagName === "DETAILS"
+  const what = body.children.map(c => (c.tagName === "H3" ? named(c.textContent) : c.className === "report" ? "-" : c.tagName === "DETAILS"
     ? "folded " + named(c.querySelector("summary").textContent) : c.className));
   assert.deepEqual(what, ["reviewer.md", "-", "Tell a session about this ticket", "form", "reviewer-opus.md", "-", "builder.md", "-", "folded brief.md"]);
   assert.match(body.querySelector("h3 span").textContent, /^(today|yesterday|.+) \d\d:\d\d$/);

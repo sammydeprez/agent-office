@@ -51,7 +51,7 @@ export function sessionRows(d, keyOf = sessionKey) {
     const state = t.status === "blocked" ? "need" : t.status === "working" ? "working" : need ? "need" : q ? "told" : "idle";
     const says = t.status === "blocked" ? "stopped on a prompt" : t.status === "working" ? "working" : need ? "waits for your reply" : q ? "finished, nothing asked" : (t.status || "idle");
     return { key: keyOf(t), address: t.address, label: t.name || t.where || t.address, parent: t.parent, agent: t.agent, cwd: t.cwd, customer: t.customer || "",
-             state, says, minutes: stuck.get(t.address) || 0, repos: t.cwd ? d.workspaces.filter(ws => inFolder(ws.path, t.cwd)) : [] };
+             state, says, stopped: t.status === "blocked" || t.status === "error", minutes: stuck.get(t.address) || 0, repos: t.cwd ? d.workspaces.filter(ws => inFolder(ws.path, t.cwd)) : [] };
   }).sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state));
 }
 
@@ -124,11 +124,16 @@ export function createWork(ctx) {
   const sessions = new Map();                  // sessionKey -> its line and panel, kept so that what you typed stays
   let order = [];                              // the keys as the lines were last drawn
   const sessionCount = h("small", { class: "mid" }), sessionList = h("div", {}), noSessions = h("p", { class: "mid" });
-  // the sessions that do nothing are folded away, with their number
+  // the sessions that do nothing are folded away, with their number. On a narrow window so are the working ones: there
+  // only those that wait for you or are stopped are open to see.
+  const narrow = matchMedia("(max-width: 820px)");
+  const loud = row => row.state === "need" || row.stopped;
+  const foldable = row => !row.gone && (narrow.matches ? !loud(row) : row.state === "idle");
+  narrow.addEventListener("change", () => { if (d) { under = new Map(); drawSessions(); } });
   let under = new Map(), idleOpen = false;      // key -> it stood below the fold when last drawn
   const idleWords = h("h3", {}), idleToggle = h("button", { type: "button", class: "link", onclick: () => {
     idleOpen = !idleOpen;
-    if (!idleOpen) for (const [key, below] of under) if (below && sessions.has(key)) sessions.get(key).open = false;
+    if (!idleOpen && !narrow.matches) for (const [key, below] of under) if (below && sessions.has(key)) sessions.get(key).open = false;
     drawSessions();
   } });
   const idleHead = h("div", { class: "group fold" }, idleWords, idleToggle);
@@ -263,14 +268,23 @@ export function createWork(ctx) {
     const drawnKeys = new Set(rows.map(r => r.key)), everywhere = new Set((all.terminals || []).map(keyOf));
     for (const key of sessions.keys()) if (!everywhere.has(key) && !drawnKeys.has(key) && !sessions.get(key).text) sessions.delete(key);
     const nodes = rows.map(row => { const s = kept(sessions, row.key, () => session(row.key, row.address)); s.row = row; return s; });
-    order = rows.map(r => r.key);
     // while a panel is open no line crosses the fold, also when what it does changes
     const frozen = nodes.some(s => s.open);
-    under = new Map(nodes.map(s => [s.row.key, frozen && under.has(s.row.key) ? under.get(s.row.key) : !s.row.gone && s.row.state === "idle" && !s.text]));
+    const was = under;
+    under = new Map(nodes.map(s => {
+      // behind a closed fold nobody sees it: one that needs you comes out, also while a panel is open
+      const held = frozen && was.has(s.row.key) && !(narrow.matches && !idleOpen && loud(s.row));
+      const low = held ? was.get(s.row.key) : foldable(s.row) && !s.text;
+      return [s.row.key, low && (!narrow.matches || idleOpen || !(s.open || s.text))];
+    }));
     const above = nodes.filter(s => !under.get(s.row.key)), below = nodes.filter(s => under.get(s.row.key));
-    set(idleWords, `${below.length} idle`);
+    // what comes out of the fold goes to the end, so that nothing above it moves
+    if (frozen) above.sort((a, b) => !!was.get(a.row.key) - !!was.get(b.row.key));
+    order = [...above, ...below].map(s => s.row.key);
+    const working = below.filter(s => s.row.state === "working").length, idle = below.length - working;
+    set(idleWords, [working ? `${working} working` : "", idle ? `${idle} idle` : ""].filter(Boolean).join(", "));
     set(idleToggle, idleOpen ? "Hide" : "Show");
-    idleToggle.setAttribute("aria-expanded", String(idleOpen)); idleToggle.setAttribute("aria-label", `${idleOpen ? "Hide" : "Show"} the idle sessions`);
+    idleToggle.setAttribute("aria-expanded", String(idleOpen)); idleToggle.setAttribute("aria-label", `${idleOpen ? "Hide" : "Show"} the ${working ? "working and idle" : "idle"} sessions`);
     keepFocus(() => place(sessionList, [...above.map(s => s.el), ...(below.length ? [idleHead] : []), ...(idleOpen ? below.map(s => s.el) : [])]));
     nodes.forEach(drawSession);
     set(sessionCount, String(rows.filter(r => !r.gone).length));
