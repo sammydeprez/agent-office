@@ -51,6 +51,8 @@ Four views: in the header on a computer, at the bottom on a phone.
 - **Office**: every agent at a desk, and one panel that says who is stopped and who works on
   what. A click on an agent in the room shows its details; a click on a stopped one's line in the
   panel opens its question in the Inbox.
+  Drag, or use one finger, to turn the room; ctrl or cmd and the wheel, or two fingers, zoom. Click or tap
+  someone to see what they do.
 - **Work**: what passed today, what stands failed or blocked, and the spend; your sessions, where you read a
   session's recent output, send it a message, press Esc in it or end it, each only while that
   session is still the one the page shows (a session that is stopped on a prompt takes no message
@@ -60,6 +62,7 @@ Four views: in the header on a computer, at the bottom on a phone.
   session**, which runs your agent in a repo, with saved tasks as templates; and, folded
   under **History**, today's timeline, waiting times, the last night, the last 7 days, spend
   per project and ticket, and the question log.
+  On a narrow screen the sessions that work are one line. Reports are formatted; **Plain text** shows them as written.
 - **Settings**: light, dark or as your device, and the view the page opens on, kept in your
   browser; a card for each customer with how its follow-ups are set up (see
   [the cards](#the-cards-in-settings)); the team; the notifications of this device and of

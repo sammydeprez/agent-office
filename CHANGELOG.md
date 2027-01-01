@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Inbox: an agent that finished its turn shows the last thing it said, not only that it waits. Notifications
+  are unchanged. To do names the source in place of your own name, every row shows its customer under All
+  customers, and on a phone the text takes two lines.
+- A board that cannot be read is told on the customer's card in Settings, no longer above the Inbox and in its count.
+- Where the reply field is out of sight on a small screen, "Reply" goes to it.
+- Work on a phone and in a narrow window shows only the sessions that wait for you or are stopped; the others are
+  one line. On a wide screen sessions are on the left and tickets on the right.
+- The reports of a ticket read as formatted text, with "Plain text" for the original.
+- Office: name tags no longer cover each other. In a crowd a long name is cut short, and who does nothing loses the
+  tag: tap or point to see the name. On a phone the room takes only the height it needs, and two fingers zoom.
+- With a finger: 16 px text in fields, so that an iPhone does not zoom in, no zoom on a double tap, a tap shows at
+  once, and targets stand apart.
 - GitHub as a source of follow-ups: your pull requests, those that wait for your review, open review
   comments and the issues that are yours, in the repositories that you name. It reads only, with a
   fine-grained token of your own in the Keychain. Setup is in the README.
