@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 from pm import config
 from pm.http import TIMEOUT, SourceError, _request, _url, parse_json
-from pm.sources import mention, my_id, new_since, reading, setting
+from pm.sources import FIRST, mention, my_id, new_since, reading, setting
 
 API = "https://api.github.com"
 SITE = "https://github.com/"
@@ -78,7 +78,8 @@ def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tup
     with reading("GitHub"):
         github = _GitHub(customer)
         github.check_login()
-        since = new_since(position, now)
+        names = {repo: "%s/%s" % (github.owner, repo) for repo in github.repos}
+        since = {repo: _since(position, name, now) for repo, name in names.items()}
         issues, wanted = {}, {}     # key -> the issue as read; key -> (repository, number) to read on its own
         for repo in github.repos:
             for pr in github.open_pulls(repo):
@@ -86,7 +87,7 @@ def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tup
                 if key in known or github.mine(pr["author"]) or github.requested(pr["reviewRequests"]):
                     wanted[key] = repo, pr["number"]
             for wish in ({"states": ["OPEN"], "assignee": github.login}, {"states": ["OPEN"], "createdBy": github.login},
-                         {"mentioned": github.login, "since": _iso(since)}):
+                         {"mentioned": github.login, "since": _iso(since[repo])}):
                 for issue in github.issues(repo, wish):
                     issues[github.key(repo, issue["number"])] = issue
         records = []
@@ -103,12 +104,24 @@ def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tup
             if not thing:
                 records.append(_gone(key))
             elif thing["__typename"] == "PullRequest":
-                records += github.pull_request(key, repo, thing, since)
+                records += github.pull_request(key, repo, thing, since[repo])
             else:
                 issues[key] = thing
         for key, issue in issues.items():
-            records += github.issue(key, issue["repo"], issue, since)
-        return records, str(now), {}
+            records += github.issue(key, issue["repo"], issue, since[issue["repo"]])
+        return records, json.dumps({name.lower(): [name, now] for name in names.values()}), {}
+
+
+def _since(position, name, now):
+    """From when on the repository `name` is read. The position is JSON of {"<owner>/<repo>" in lower case:
+    [as it was written, time of that run]}. A repository without a time (new, renamed, put back), one that is
+    written otherwise now, so that its items have other keys, and every one when the position cannot be read,
+    is read as in a first run."""
+    try:
+        written, at = json.loads(position)[name.lower()]
+        return new_since(at if written == name else "", now)
+    except (ValueError, KeyError, TypeError):
+        return now - FIRST
 
 
 def _time(text):

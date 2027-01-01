@@ -1546,11 +1546,16 @@ class SourceTest(CustomerTest):
         self.assertEqual(shown[0][4], "edited")
         self.assertEqual(record["data"]["open_discussions"], sorted(["conversation", notes[0]["id"]]))
         # the position: only what is new or edited since then, with an hour of overlap; the rest stays as it is
-        later = self.read_hub(position=str(NOW + 3600 - 330), now=NOW + 7200, skip_users=["Build"])
+        at = lambda time: json.dumps({"acme/webshop": ["acme/webshop", time]})
+        later = self.read_hub(position=at(NOW + 3600 - 330), now=NOW + 7200, skip_users=["Build"])
         self.assertEqual(sorted(r["text"] for r in later.values() if r["data"].get("discussion") == "conversation"),
                          ["body of a review", "edited"])
         self.assertEqual(later["acme/webshop#7"]["data"], record["data"])
         self.assertEqual(later["acme/webshop#7"]["ts"], record["ts"])
+        # without a time that can be read, and with a clock that was wrong: as in a first run
+        for position in ("", str(NOW), "[]", "{", json.dumps({"acme/webshop": NOW}), at(None), at("soon"), at(NOW + 9 * DAY)):
+            read = self.read_hub(position=position, now=NOW + 7200, skip_users=["Build"])
+            self.assertEqual(set(read), {*records, "acme/webshop#7"}, position)
 
     def test_github_conversation_is_answered_in_the_conversation_only(self):
         s = self.open()
@@ -4990,6 +4995,42 @@ class RunTest(CustomerTest):
         self.assertEqual(seen[0], seen[1])
         self.assertEqual(self.asked[0]["source"], "GitHub")
         self.assertNotIn(TOKEN, "\n".join(self.store().db.iterdump()))
+
+    def hub_run(self, cid, later, there, repos, **more):
+        """One whole run with the real GitHub source, and the repositories `there`. The threads that wait on me
+        because of a comment."""
+        patch = mock.patch.object(config, "secret", return_value=TOKEN)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.now = NOW
+        FakeHub(self, there)
+        self.customer(cid, me={"github": "me"}, sources={"github": {"owner": "acme", "repos": repos}})
+        result = self.run_once(later, cid, sources={"github": github.collect}, **more)
+        self.assertEqual((result["failed"], result["error"]), ([], ""))
+        return sorted(i["thread"] for i in self.store(cid).items(math.inf)
+                      if i["state"] != "closed" and i["part"] == "waiting_on_you")
+
+    def test_a_github_question_is_listed_when_its_repository_is_new_to_the_source(self):
+        # older than the overlap of an hour, so only a repository without a time of its own brings it back
+        pull = gh_pull(comments=[gh_comment(ts=NOW - 3 * DAY, body="which date?")])
+        there = {name: [pull] for name in ("webshop", "shop", "Webshop", "api")}
+        for cid, repos, threads in (("renamed", ["shop"], ["acme/shop#7"]),
+                                    ("capital", ["Webshop"], ["acme/Webshop#7"]),
+                                    ("added", ["webshop", "api"], ["acme/api#7", "acme/webshop#7"])):
+            self.assertEqual(self.hub_run(cid, 0, there, ["webshop"]), ["acme/webshop#7"], cid)
+            for later in (3600, 7200):
+                self.assertEqual(self.hub_run(cid, later, there, repos), threads, cid)
+
+    def test_a_github_comment_is_not_judged_after_its_thread_is_gone(self):
+        def no_answer(*_):
+            raise judge.JudgeError("no time", 0.0)
+        pull = gh_pull(comments=[gh_comment(body="which date?")])
+        for cid, there, repos in (("removed", {"api": []}, ["api"]), ("deleted", {"webshop": []}, ["webshop"])):
+            self.hub_run(cid, 0, {"webshop": [pull]}, ["webshop"], ask=no_answer)
+            self.assertEqual(len(self.store(cid).unjudged()), 1, cid)
+            for later in (3600, 7200):
+                self.assertEqual(self.hub_run(cid, later, there, repos), [], cid)
+            self.assertEqual((self.asked, self.store(cid).unjudged()), ([], []), cid)
 
     def test_run_counts_old_items_apart(self):
         s = self.store()

@@ -175,7 +175,8 @@ def _merge_request(store, r, now):
 
 def gone(store, records) -> None:
     """What the tracker does not have any more under this key, such as a deleted or moved issue: finished, as
-    a merge request and as a ticket, and its items close."""
+    a merge request and as a ticket, and its items close. Its messages that wait for the PM count as judged:
+    one would put it on the list again, and nothing reads it any more to close that."""
     for r in records:
         with store.transaction():
             old = store.record(r["source"], r["key"])
@@ -183,6 +184,8 @@ def gone(store, records) -> None:
             if old and old["data"].get("state") not in FINISHED and old["data"].get("category") != "done":
                 store.put({**old, "data": {**old["data"], "state": "closed", "category": "done"}})
                 _close(store, [i for i in _live(store) if i["thread"] == r["thread"]])
+                store.mark_judged([m for m in store.unjudged()
+                                   if (m["source"], m["thread"]) == (r["source"], r["thread"])])
 
 
 def asks(store, source, records, read) -> None:

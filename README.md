@@ -356,7 +356,8 @@ owns the repositories, their names, and your login:
 
 - `repos` is required: only these are read. A repository that the token cannot read stops the
   source with its name, so that the list never says "All clear" about something it did not see.
-  When you take one out, rename it or write it otherwise, its items leave the list.
+  When you take one out, rename it or write it otherwise, its items leave the list. A repository that
+  you take out and put back does not bring back questions that were handled or read before.
 - `skip_users` (optional): logins whose comments are left out. Comments of bots in the
   conversation are left out anyway; their unresolved review comments count.
 
