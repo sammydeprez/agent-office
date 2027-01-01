@@ -168,6 +168,7 @@ textarea { width: 100%; min-height: 104px; resize: vertical; background: var(--u
 .titled { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .titled .reply { flex: none; min-height: 44px; min-width: 44px; }
 .screen.cut { overflow: hidden; }
+.screen.partial::before { content: "⋯\A"; color: var(--mid); }      /* of a prompt: something stood above it */
 /* nothing sticks over a field that is out of sight */
 .read article.loose .do { position: static; }
 

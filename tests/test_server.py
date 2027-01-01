@@ -699,6 +699,7 @@ class TitleTest(unittest.TestCase):
     def test_in_a_list_a_finished_turn_shows_what_was_said(self):
         listed = lambda screen, kind="reply", **more: server.list_title({"screen": screen, "kind": kind, **more})
         rule = "─" * 40
+        # each screen with what stands last on it; "" for "Waits for your reply"
         for screen, want in (
                 ("● Done. The tests pass and the\n  branch is pushed.\n\n✻ Worked for 54s", "The tests pass and the branch is pushed."),
                 ("● The shop page is live.\n\n✻ Churned for 1m 2s · done 2:34 PM", "The shop page is live."),
@@ -706,38 +707,61 @@ class TitleTest(unittest.TestCase):
                 ("● It is merged. ※ recap: We fixed the cart. Next.", "It is merged."),
                 ("● It is merged.\n\n             Jump to bottom (click) ↓", "It is merged."),
                 ("● It is merged. Jump to bottom (ctrl+End) ↓\n", "It is merged."),
-                ("● It is merged.\n\n  ┌────┬────┐\n  │ a. │ b. │\n  └────┴────┘\n\n  | a | b. |", "It is merged."),
-                ("● The fix is in.\n\n  ```\n  total = price.\n  ```\n\n  return total;\n\n  $ npm test --run.", "The fix is in."),
                 ("● I ran them.\n\n⏺ Bash(npm test)\n  ⎿  42 passed.\n\n     Done in 3s.\n", "I ran them."),
                 ("● All three are in.\n\n  3.\n\n  4)", "All three are in."),
                 ("● Two things:\n\n  1. The cart is fixed.\n  2. The mail goes out.", "The mail goes out."),
                 ("● The **setup guide** has `new` pictures.", "The setup guide has new pictures."),
                 ("● All green.\n\n  ~/Work/shop · Opus · ctx 80%\n  ▸▸ auto mode on (shift+tab to cycle)", "All green."),
+                ("● All green.\n\n  ~/Work/shop · Opus · high", "All green."),
+                ("● Tidied.\n╭" + rule + "╮\n│ > and the tests too.   │\n╰" + rule + "╯", "Tidied."),
+                ("• The cache is cleared\n\n• Ran npm test\n  └ 42 passed\n\n• Working (5s • esc to interrupt)", "The cache is cleared"),
                 ("✽ Thinking… (esc to interrupt)\n", ""),
                 ("● " + "x" * 200 + ".", "x" * 139 + "…"),
                 ("❯ Fix the login page.\n\n  Also, make it fast.", ""),       # his own words
                 ("❯ Tidy up.\n\n● Tidied.\n\n" + rule + "\n❯ and the tests too.\n" + rule, "Tidied."),
-                # never the opposite of how it ended: the last paragraph counts, with or without a full stop
+                # how it ended, with or without a full stop
                 ("● All tests pass.\n\n● The deploy failed: no access to staging", "The deploy failed: no access to staging"),
                 ("● I am going to look at the cart first.\n\n⏺ Bash(npm test)\n  ⎿  42 passed\n\n● Blocked: I need the staging password",
                  "Blocked: I need the staging password"),
                 ("● The cart is fixed.\n\n  - the mail is not", "the mail is not"),
                 ("● All green.\n\n  ## Not merged\n", "Not merged"),
                 ("● ## Result\n  the build is red", "the build is red"),
-                # what is no prose, and a word that only closes, give way to the paragraph before
-                ("● Done.", ""), ("● Finished ✅", ""), ("● The fix is in. Done.", "The fix is in."),
-                ("● Raised the timeout.\n\n● All set!", "Raised the timeout."),
-                ("● Raised the timeout.\n\n  ~~~python\n  retries = 3.\n  ~~~", "Raised the timeout."),
+                ("● The fix is in. Done.", "The fix is in."),
+                ("● Waited for 5m, then the deploy failed", "Waited for 5m, then the deploy failed"),
+                # what the agent's mark starts, or goes on below it, is no command and no status line
+                *(("● All tests pass.\n\n● " + said, said) for said in (
+                    "git push was refused: no access to staging", "docker build fails, no space left on the disk",
+                    "npm test fails in the cart", "python3 is missing on the server", "make sure you restart the office first",
+                    "go live is blocked by the client", "Failed: 2 errors · lint · types")),
+                ("● All tests pass.\n\n● I could not finish, because\n  git push was refused", "I could not finish, because git push was refused"),
+                # code, a table or a closing word at the end: nothing older is shown in its place
+                ("● Done.", ""), ("● Finished ✅", ""), ("● Raised the timeout.\n\n● All set!", ""),
+                ("● All tests pass.\n\n● 🎉", ""),
+                ("● It is merged.\n\n  ┌────┬────┐\n  │ a. │ b. │\n  └────┴────┘", ""),
+                ("● It is merged.\n\n  | a | b. |", ""),
+                ("● It is merged.\n\n  Stage | Outcome\n  --- | ---\n  Deploy | Failed", ""),
+                ("● It is merged.\n\n  Stage | Where | Outcome\n  --- | --- | ---\n  Deploy | staging | Failed", ""),
+                ("● The result:\n  Stage | Outcome\n  :-- | --:\n  Deploy | Failed", ""),
+                ("● The fix is in.\n\n  ```\n  total = price.\n  ```", ""),
+                ("● Raised the timeout.\n\n  ~~~python\n  retries = 3.\n  ~~~", ""),
                 ("● ```\n  retries = 3.\n  ```", ""),
-                ("● Raised the timeout.\n\n      retries = 3.\n\n      wait(retries).", "Raised the timeout."),
-                ("● Run this to see it:\n\n  npm run build", "Run this to see it:"),
-                ("● Raised the timeout.\n\n  retries = 3", "Raised the timeout."),
-                ("• The cache is cleared\n\n• Ran npm test\n  └ 42 passed", "The cache is cleared"),
-                # nothing usable for another reason: nothing older is shown in its place
-                ("● All tests pass.\n\n● 🎉", "")):
+                ("● Raised the timeout.\n\n  ~~~~\n  ~~~\n  logging.error(\"Late failure\")\n  ~~~~", ""),
+                ("● Raised the timeout.\n\n  ```\n  ~~~\n  it is still open.", ""),
+                ("● Raised the timeout.\n\n      retries = 3.\n\n      wait(retries).", ""),
+                ("● The sum:\n\n      1. + total", ""),
+                ("● Run this to see it:\n\n  npm run build", ""),
+                ("● Raised the timeout.\n\n  retries = 3", ""),
+                ("● The fix is in.\n\n  return total;\n\n  $ npm test --run.", ""),
+                # what a tool or a recap printed opens no fence
+                ("● Raised the timeout.\n\n⏺ Bash(cat example.md)\n  ⎿  # Example\n     ~~~\n\n● Deploy failed.", "Deploy failed."),
+                ("● Raised the timeout.\n\n※ recap: it printed\n  ```\n\n● Deploy failed.", "Deploy failed.")):
             self.assertEqual(listed(screen), want or "Waits for your reply", screen)
-        self.assertEqual(listed("The guide is new.\n", viewOnly=True), "The guide is new.")
-        self.assertEqual(listed("Raised the timeout.\n\n    retries = 3.\n", viewOnly=True), "Raised the timeout.")
+        # the message as a hook gave it: no terminal drew on it, so nothing of it is taken away
+        for said, want in (("The guide is new.\n", "The guide is new."), ("Raised the timeout.\n\n    retries = 3.\n", ""),
+                           ("The sum:\n\n    1. + total", ""), ("The result:\n\nStage | Outcome\n--- | ---\nDeploy | Failed", ""),
+                           ("Here is the mail:\n\n> Hi Anna, it is live.", "Hi Anna, it is live."),
+                           ("All green.\n\ngit push was refused", "git push was refused")):
+            self.assertEqual(listed(said, viewOnly=True), want or "Waits for your reply", said)
         # a question and a stopped prompt keep their title
         self.assertEqual(listed("● Shall I merge it?\n\n  The branch is pushed."), "Shall I merge it?")
         self.assertEqual(listed("● It is pushed.", "blocked"), "Stopped on a prompt")

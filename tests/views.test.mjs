@@ -1743,6 +1743,11 @@ const measured = async (page, send) => {
   page.fire("resize"); await page.settle();
   return { read, pre, replies: () => page.buttons(read, "Reply"), answers: () => page.buttons(read, "Answer") };
 };
+// a browser takes the focus from what is hidden
+const blursWhenHidden = node => {
+  let off = node.hidden;
+  Object.defineProperty(node, "hidden", { get: () => off, set: v => { off = v; if (v && document.activeElement === node) document.activeElement = document.body; } });
+};
 const longScreen = Array.from({ length: 30 }, (_, n) => "line " + n).join("\n");
 const replying = more => calm(d => ({ ...d, questions: { open: [question("q2", "t2", "beta", { kind: "reply", options: [], title: "Merge?", screen: longScreen, ...more })], history: [] } }));
 
@@ -1768,6 +1773,10 @@ test("where_field_and_send_cannot_fit_Reply_goes_to_the_field", async () => {
     const [reply] = replies(), area = read.querySelector("textarea");
     assert.ok(reply.parentNode === read.querySelector(narrow ? ".top" : ".titled"), narrow ? "beside ‹ Inbox" : "beside the title");
     assert.ok(read.querySelector("article").classList.contains("loose"), "nothing sticks over the field");
+    blursWhenHidden(reply);
+    reply.focus();
+    await page.next();
+    assert.ok(document.activeElement === reply, "a refresh leaves the focus on it");
     await press(page, read, "Reply");
     assert.ok(document.activeElement === area);
     assert.equal(area.closest("label").scrolledTo, true);
@@ -1790,22 +1799,95 @@ test("a_short_screen_text_counts_Show_all_too_and_keeps_it_while_you_type", asyn
   assert.equal(page.buttons(read, "Show all 8 lines").length, 1);
 });
 
-test("a_stopped_prompt_brings_its_choices_into_view_or_says_Answer", async () => {
-  const page = await open("inbox", { touch: true, phone: true });
+// A stopped prompt in a pane of 700 high: what stands above the screen text is `above` high, a line of it 20, the line
+// that says more stood above it 20, "Show all" 48, the first choice ends 44 below those, all of them 150, the other
+// buttons 70 further.
+const shown = pre => pre.children.filter(part => !part.hidden).map(part => part.textContent).join("").replace(/\n$/, "");
+const stopped = async (screen, above, options = CHOICES) => {
+  const page = await open("inbox", { touch: true, phone: true, state: calm(d => ({ ...d, questions: { open: [question("q1", "t1", "alpha", { screen: screen.join("\n"), options })], history: [] } })) });
   page.click(page.view("inbox").querySelector(".row")); await page.settle(); later(page);
-  const loose = read => read.querySelector("article").classList.contains("loose");
-  let got = await measured(page, 800);
-  assert.ok(parseFloat(got.pre.style.maxHeight) >= 96);
-  assert.deepEqual([got.answers().length, got.replies().length, loose(got.read)], [0, 0, false], "the choices and the buttons show");
-  got = await measured(page, 1000);
-  assert.equal(got.pre.style.maxHeight, "114px");
-  assert.deepEqual([got.answers().length, loose(got.read)], [0, true], "the choices show, and nothing sticks over them");
-  got = await measured(page, 1200);
-  assert.equal(got.pre.style.maxHeight, "");
-  await press(page, got.read, "Answer");
+  const read = page.view("inbox").querySelector(".read"), pre = read.querySelector(".screen"), pick = read.querySelector(".pick");
+  read.clientHeight = 700;
+  const text = () => 20 * shown(pre).split("\n").length + (pre.classList.contains("partial") ? 20 : 0);
+  const ends = (node, more) => {
+    node.getBoundingClientRect = () => {
+      const bottom = above + text() + (pre.parentNode.querySelector("button").hidden ? 0 : 48) + more;
+      return { top: bottom - 44, bottom, height: 44 };
+    };
+  };
+  ends(pick, 150);
+  ends(pick.querySelector("button"), 44);
+  for (const button of read.querySelectorAll(".do button")) ends(button, 220);
+  page.fire("resize"); await page.settle();
+  return { page, read, pre, text: () => shown(pre), partial: () => pre.classList.contains("partial"), answers: () => page.buttons(read, "Answer"),
+    all: () => page.buttons(read, /^Show (all|less)/).map(b => b.textContent) };
+};
+const RULE = "─".repeat(60), ASKED = [" Do you want to proceed?"];
+const CHOICES = [["1", "Yes"], ["2", "Yes, and don't ask again"], ["3", "No"]].map(([key, label]) => ({ key, label }));
+const MENU = [" ❯ 1. Yes", "   2. Yes, and don't ask again", "   3. No", "", " Esc to cancel · Tab to amend"];
+const BASH = [" Bash command", "", "   kubectl rollout restart deploy/api --namespace staging", "   Restart the api in staging", ""];
+const PROMPT = [...BASH, ...ASKED].join("\n");
+
+test("a_stopped_prompt_shows_its_command_with_the_choices_or_says_Answer", async () => {
+  const screen = [RULE, ...BASH, ...ASKED, ...MENU];
+  let got = await stopped(screen, 200);
+  assert.deepEqual([got.text(), got.all(), got.answers().length], [screen.join("\n"), [], 0], "where there is room nothing changes");
+  got = await stopped(screen, 330);
+  assert.equal(got.text(), [RULE, PROMPT].join("\n"), "the choices are buttons below, so they go first");
+  assert.deepEqual([got.all(), got.answers().length, got.partial()], [["Show all 12 lines"], 0, false]);
+  await press(got.page, got.read, "Show all 12 lines");
+  assert.equal(got.text(), screen.join("\n"), "all of it, the choices too");
+  assert.deepEqual(got.all(), ["Show less"]);
+
+  got = await stopped(["● I will restart it.", "", ...screen], 340);
+  assert.equal(got.text(), PROMPT, "then what stands above the prompt");
+  assert.deepEqual([got.partial(), got.answers().length], [true, 0], "and it shows that something does");
+
+  got = await stopped(["● I will restart it.", "", ...screen], 420);
+  assert.deepEqual([got.text(), got.answers().length], [PROMPT, 0], "the command with the first choice at the least");
+
+  got = await stopped(["● I will restart it.", "", ...screen], 500);
+  assert.equal(got.text(), ["● I will restart it.", "", ...screen].join("\n"), "the command does not fit with the choices: nothing is left out");
+  assert.deepEqual([got.all(), got.partial()], [[], false]);
+  const [answer] = got.answers();
+  blursWhenHidden(answer);
+  answer.focus();
+  await got.page.next();
+  assert.ok(document.activeElement === answer, "a refresh leaves the focus on it");
+  await press(got.page, got.read, "Answer");
   const pick = got.read.querySelector(".pick");
   assert.equal(pick.scrolledTo, true);
   assert.ok(document.activeElement === pick, "not on a choice: a second Enter would press it");
+
+  // longer than the lines that show until you ask for more: the prompt is whole all the same
+  const long = [RULE, " Bash command", "", ...Array.from({ length: 20 }, (_, n) => "   echo " + n), "", ...ASKED, ...MENU];
+  got = await stopped(long, 0);
+  assert.equal(got.text(), long.slice(1, 25).join("\n"));
+});
+
+test("what_cannot_be_told_apart_in_a_prompt_stays_in_the_text", async () => {
+  // where the prompt starts cannot be told: nothing is left out, however long it is
+  for (const head of [[], Array.from({ length: 20 }, (_, n) => "   echo " + n)]) {
+    const screen = [...head, ...BASH, ...ASKED, ...MENU], got = await stopped(screen, 500);
+    assert.deepEqual([got.text(), got.all(), got.answers().length], [screen.join("\n"), [], 1]);
+  }
+  // nothing stands between what a prompt could start with and its choices
+  for (const screen of [MENU, [RULE, ...MENU]]) {
+    const got = await stopped(screen, 500);
+    assert.deepEqual([got.text(), got.all()], [screen.join("\n"), []]);
+  }
+  // plain keys, and a choice that its button does not carry in full: wrapped, explained or cut
+  const wrapped = [MENU[0], MENU[1], "      for kubectl in /w/shop", ...MENU.slice(2)];
+  const cut = "Yes, and don't ask again for commands that start with `kubectl` (p)";
+  for (const [menu, options] of [[MENU, []], [wrapped, CHOICES], [[MENU[0], "   2. " + cut, ...MENU.slice(2)], [CHOICES[0], { key: "2", label: cut.slice(0, 60) }, CHOICES[2]]]]) {
+    const got = await stopped(["● I will restart it.", "", RULE, ...BASH, ...ASKED, ...menu], 250, options);
+    assert.ok(got.text().endsWith([PROMPT, ...menu].join("\n")), got.text());
+  }
+  // Codex draws no rule: its prompt starts with its question, and one of an earlier turn says nothing
+  const asks = ["  Would you like to run the following command?", "", "  Reason: to restart.", "", "  $ kubectl rollout restart deploy/api"];
+  const codex = ["› please go", "", RULE, "• Working", "", ...asks, "", "› 1. Yes, proceed (y)", "  2. No (esc)", "", "  Press enter to confirm or esc to cancel"];
+  const got = await stopped(codex, 330, [{ key: "1", label: "Yes, proceed (y)" }, { key: "2", label: "No (esc)" }]);
+  assert.equal(got.text(), asks.join("\n"));
 });
 
 test("with_a_mouse_the_text_gives_way_too_and_a_draft_out_of_sight_has_Reply", async () => {

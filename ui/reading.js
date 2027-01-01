@@ -15,6 +15,34 @@ const PLAIN_KEYS = [["1", "1"], ["2", "2"], ["3", "3"], ["Enter", "enter"], ["Es
 const safe = link => typeof link === "string" && link.startsWith("https://");
 const set = (node, value) => { if (node.textContent !== value) node.textContent = value; };
 
+// where a stopped prompt starts, as asked() in server.py finds it: a rule or the top of a box at the left edge, and
+// for Codex, which draws none, its question
+const EDGE = /^(?:[─━]{10}|[╭┌][─━])/, CHOICE = /^\s*(?:[❯›>]\s*)?(\d)[.)]\s+(\S.*?)\s*$/, KEY_HINT = /^ {0,2}(?=\S).*\b(esc|enter|tab) to /i;
+const CODEX_ASKS = /^\s*(Would you like to (run the following command|make the following edits|grant these permissions|send input to .+)|Do you want to approve network access to .+)\?$/;
+// of the parts that the screen text of a prompt is written in: all, from a few lines above it up to its choices, and it alone
+const ALL = [0, 3], LEAD = [1, 2], PROMPT = [2, 2];
+/* start: the first line of the prompt, -1 when that cannot be told. end: where its choices and key hint start, when the
+   buttons carry each of them in full; else the end of the screen. buttons: the choices of the screen, null for plain keys. */
+function promptIn(lines, buttons) {
+  let start, end = lines.length;
+  if (buttons) {
+    let first = end - 1;
+    while (first >= 0 && CHOICE.exec(lines[first])?.[1] !== "1") first--;
+    if (first < 0) return { start: -1, end };
+    const menu = lines.slice(first), above = lines.slice(0, first);
+    start = menu.some(l => /^\s*›/.test(l)) ? above.findIndex(l => CODEX_ASKS.test(l)) : above.findLastIndex(l => EDGE.test(l));
+    // a choice that is wrapped, explained or cut short on its button stays in the text
+    if (menu.every(l => { const m = CHOICE.exec(l); return m ? buttons.some(b => b.key === m[1] && b.label === m[2]) : !l.trim() || EDGE.test(l) || KEY_HINT.test(l); }))
+      end = first;
+  } else {
+    start = lines.findIndex(l => CODEX_ASKS.test(l));
+    if (start < 0) start = lines.findIndex(l => EDGE.test(l));      // the topmost: more is shown rather than less
+  }
+  if (/^[─━]+$/.test(lines[start])) start++;
+  while (end > Math.max(start, 0) && !lines[end - 1].trim()) end--;
+  return { start: start < end ? start : -1, end };
+}
+
 // what was typed when the page loaded itself again
 const KEPT = "office.answers";
 function kept() {
@@ -50,24 +78,34 @@ export function createReading(ctx, on) {
     } }, "Reply");
   }
   /* The screen text gives way until what you answer with shows, and no button that sticks lies over it: the reply
-     field, or the choices of a stopped prompt. Where that is not enough a button at the top goes there. */
+     field, or the choices of a stopped prompt. Where that is not enough a button at the top goes there. Of a stopped
+     prompt only what stands around it gives way: you never get the choices without all that they are about. */
   function fit() {
     const p = pane;
     if (!p || !p.jump) return;
     // while you type, the keyboard can take height away: then nothing moves
     if (document.activeElement === p.area && p.width === el.clientWidth) return;
     p.width = el.clientWidth;
-    const { jump, node, screen, pick } = p;
-    const whole = () => { if (screen) { screen.style.maxHeight = ""; screen.classList.remove("cut"); p.more.hidden = p.short; } };
+    const { jump, node, screen, pick, views } = p;
+    const had = document.activeElement === jump;      // it is hidden while the room is measured, which takes the focus
+    const whole = () => {
+      if (views) p.show(views[0]);
+      else if (screen) { screen.style.maxHeight = ""; screen.classList.remove("cut"); p.more.hidden = p.short; }
+    };
     jump.hidden = true; node.classList.remove("loose"); whole();
     const target = p.area.offsetParent ? p.area : pick && pick.offsetParent ? pick : null;
     if (!target || !el.clientHeight) return;
     node.classList.add("loose");                 // buttons that stick would be measured where they stick
     const bar = node.querySelector(".do");
+    const past = ends => Math.max(...ends.map(n => n.getBoundingClientRect().bottom)) + AIR - el.getBoundingClientRect().top + el.scrollTop - el.clientHeight;
     const shows = ends => {
-      const over = () => Math.max(...ends.map(n => n.getBoundingClientRect().bottom)) + AIR - el.getBoundingClientRect().top + el.scrollTop - el.clientHeight;
+      const over = () => past(ends);
       if (over() <= 0) return true;
       if (!screen || p.all) return false;
+      if (views) {                               // a prompt is never cut through: parts are left out whole
+        if (views.slice(1).some(view => { p.show(view); return over() <= 0; })) return true;
+        whole(); return false;
+      }
       p.more.hidden = false;                     // "Show all" comes with a shorter text and takes room too
       for (let again = 0; again < 2 && over() > 0; again++) {
         const room = Math.floor(screen.getBoundingClientRect().height - over());
@@ -80,10 +118,16 @@ export function createReading(ctx, on) {
     };
     if (shows([target, bar, ...bar.querySelectorAll("button")].filter(n => n.offsetParent))) return node.classList.remove("loose");
     if (target === pick && shows([pick])) return;          // the choices show, the other buttons stay in the text
+    if (target === pick && views) {                        // a prompt: all that it is about with the first choice at the least
+      p.show(views[views.length - 1]);
+      if (past([pick.querySelector("button")]) <= 0) return;
+      p.show(ALL);                                         // nothing is left out: you pass all of it on the way down
+    }
     const place = narrow.matches ? p.top : p.titled;
     if (jump.parentNode !== place) place.append(jump);
     set(jump, target === pick ? "Answer" : "Reply");
     jump.hidden = false;
+    if (had) jump.focus({ preventScroll: true });
   }
   const button = (label, cls, onclick) => h("button", { type: "button", class: "b" + (cls ? " " + cls : ""), onclick }, label);
   const NOT_COPIED = "Not copied. Select the text and copy it yourself.";
@@ -96,7 +140,7 @@ export function createReading(ctx, on) {
   /* ---------- an agent's question ---------- */
   function question(row) {
     const id = row.q.id;
-    const meta = h("p", { class: "meta" }), title = h("h2", { tabindex: "-1" }), screen = h("pre", { class: "screen" }), more = h("button", { type: "button", class: "link" });
+    const meta = h("p", { class: "meta" }), title = h("h2", { tabindex: "-1" }), screen = h("pre", { class: "screen" }, h("span", {}), h("span", {}), h("span", {}), h("span", {})), more = h("button", { type: "button", class: "link" });
     const note = h("p", { class: "mid" }), pick = h("div", { class: "pick", tabindex: "-1", role: "group", "aria-label": "Choices" }), err = h("p", { class: "err", role: "alert" });
     const area = h("textarea", { "aria-label": "Your reply to " + row.who });
     const words = h("span", {}), label = h("label", {}, words, area);
@@ -114,7 +158,14 @@ export function createReading(ctx, on) {
     const node = h("article", {}, top, h("div", {}, meta, titled, about), h("div", { class: "term" }, screen, more), note, pick, label,
       h("div", { class: "do" }, sendBtn, focus, dismiss, mute, touch ? null : keeps, wait, err), touch ? keeps : null);
     let mark;                                  // of the prompt that the choices are for
-    return { node, area, jump, top, titled, screen, more, pick, update(row, d) {
+    // some of the four parts of the screen text show. None is written again for that, so a selection in it stays.
+    function show([from, to]) {
+      const parts = [...screen.children];
+      parts.forEach((part, n) => { part.hidden = n < from || n > to; });
+      screen.classList.toggle("partial", parts.slice(0, from).some(part => /[^─━\s]/.test(part.textContent)));      // something stood above
+      more.hidden = !this.all && !parts.some(part => part.hidden && part.textContent.trim());
+    }
+    return { node, area, jump, top, titled, screen, more, pick, show, update(row, d) {
       const q = row.q, blocked = q.kind === "blocked", talk = (d.discussions || []).some(t => t.address === q.address);
       if (mark !== undefined && mark !== q.mark) on.changed(row.key);
       mark = q.mark;
@@ -124,17 +175,27 @@ export function createReading(ctx, on) {
       set(title, q.title);
       about.hidden = !row.about; set(link, row.about ? row.about.text : "");
       set(words, talk ? "Your reply" : "Your reply. It is typed into this terminal and sent with Enter.");
-      // the answer in a discussion is what you came for, so all of it shows until you fold it
-      const lines = clean(q.screen || "").replace(/\s+$/, "").split("\n"), all = full.has(id) !== (talk && !blocked);
-      set(screen, (all ? lines : lines.slice(-LINES)).join("\n") || "(screen is empty)");
-      this.all = all; this.short = lines.length <= LINES && !full.has(id);
-      more.hidden = this.short && !screen.classList.contains("cut"); set(more, all ? "Show less" : `Show all ${lines.length} lines`);
       note.hidden = !q.viewOnly && !q.trust;
       set(note, q.trust ? TRUST : d.mode.herdr ? "Answer it in its own terminal: this session is not in a Herdr terminal on this computer."
         : "Answer it in its own terminal: without Herdr this page can show questions, not answer them.");
       // the prompt's own choices when the screen shows them, else plain keys; text into a prompt could choose something by accident
       const own = (q.options || []).length ? [...q.options.map(o => [`${o.key}. ${o.label}`, o.key]), ["Esc (cancel)", "esc"]] : null;
       const choices = q.viewOnly || q.trust || !blocked ? [] : own || PLAIN_KEYS;
+      // the answer in a discussion is what you came for, so all of it shows until you fold it
+      const lines = clean(q.screen || "").replace(/\s+$/, "").split("\n"), all = full.has(id) !== (talk && !blocked);
+      const prompt = choices.length && lines.join("") ? promptIn(lines, own && q.options) : null;
+      let texts = ["", "", (all ? lines : lines.slice(-LINES)).join("\n") || "(screen is empty)", ""];
+      if (prompt) {                // all of it, in four parts: above, a few lines before the prompt, the prompt, its choices
+        const { start, end } = prompt, known = start >= 0;
+        const cuts = known ? [0, Math.max(0, Math.min(start, end - LINES)), start, end, lines.length] : [0, 0, 0, lines.length, lines.length];
+        texts = texts.map((_, n) => lines.slice(cuts[n], cuts[n + 1]).join("\n") + (cuts[n] < cuts[n + 1] && cuts[n + 1] < lines.length ? "\n" : ""));
+        this.views = all || !known ? [ALL] : lines.length > LINES ? [LEAD, PROMPT] : [ALL, LEAD, PROMPT];
+      } else this.views = null;
+      texts.forEach((text, n) => set(screen.children[n], text));
+      this.all = all; this.short = lines.length <= LINES && !full.has(id);
+      if (prompt) this.show(this.views[0]);
+      else { this.show(ALL); more.hidden = this.short && !screen.classList.contains("cut"); }
+      set(more, all ? "Show less" : `Show all ${lines.length} lines`);
       pick.hidden = !choices.length; pick.classList.toggle("keys", !own);
       // another prompt has new buttons, so a press that began on the old ones is void
       once(pick, [choices, row.who, q.mark], () => [own || !choices.length ? null : h("span", { class: "mid" }, "Press:"),

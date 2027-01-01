@@ -1315,65 +1315,74 @@ def one_line(text):
 OVERLAY_RE = re.compile(r"Jump to bottom \([^()]*\) ↓|※.*$")
 # a line of the terminal itself: a status or "done" line, a key hint, the status bar
 FURNITURE_RE = re.compile(r"^\s*[·✢✳✶✻✽⏵▸⠁-⣿]|esc to interrupt|ctrl\+\w to |shift\+tab|\? for shortcuts|disable recaps|ctx \d+%"
-                          r"|0: Dismiss|^\s*\d+[.)]?\s*$|( [·|] .*){2}")
+                          r"|0: Dismiss|^\s*\d+[.)]?\s*$")
+STATUS_BAR_RE = re.compile(r"( · .*){2}")
+TERMINAL_RULE_RE = re.compile(r"^([─━═╌]{10}|[╭╰][─━]{10})")       # a rule, or a side of the input box
 # a tool that the agent ran, and what it printed: "⏺ Bash(npm test)", "⎿  42 passed"
 TOOL_RE = re.compile(r"^\s*([⎿└]|[●⏺•]\s*[A-Za-z][\w-]*\()")
-# a table, a frame, or a line of code. A terminal does not say which lines are code: these look like it.
-NOT_PROSE_RE = re.compile(r"[│┃┌┐└┘├┤┬┴┼╭╮╰╯─━═]|^\s*(\||\$ |>>> )|[;{}]\s*$")
+FENCE_RE = re.compile(r"(`{3,}(?=[^`]*$)|~{3,})")
+# a table or a frame, also a table without outer pipes, known by its line of dashes
+NOT_PROSE_RE = re.compile(r"[│┃┌┐└┘├┤┬┴┼╭╮╰╯─━═]|^(\||\$ |>>> |:?-+:?\s*\|\s*:?-)")
+# a terminal does not mark all code: a line that begins something and looks like this is taken for it
 CODE_RE = re.compile(r"^((npm|npx|pnpm|yarn|git|python3?|pip|cd|docker|make|cargo|go|brew|curl|sudo|kubectl) (?!.*[.!?]$)\S"
-                     r"|[\w.\[\]]+ = |(const|let|var|def|class|import) \w)")
+                     r"|[\w.\[\]]+ = |(const|let|var|def|class|import) \w)|[;{}]$|( \| .*){2}")
 HEADING_RE = re.compile(r"^#{1,6}\s")
 # words that only close a turn and say nothing of how it went
 CLOSING = {"done", "all done", "ready", "all set", "finished", "complete", "completed", "all good", "that's it", "that's all", "ok", "okay"}
 
 
-def last_said(item):
-    """The last sentence of the last paragraph of prose that the agent wrote, "" when there is none. An older
-    paragraph is taken only when what came after it is code, a table, a closing word or the terminal's own: never
-    in place of prose that cannot be shown. It is terminal text, so it is for the page only: never for a push."""
-    paragraphs, skip, fence, code, blank = [[]], "", "", False, True
-    margin = 0 if item.get("viewOnly") else 2          # a terminal indents what the agent says
-    lines = agent_lines(item)
+def without_terminal(lines):
+    """A screen's lines with "" where the terminal drew something of its own: a tool call and what it printed, a
+    recap, a timer, status or hint line, a rule, his prompt. A recap runs to the next blank line, what a tool
+    printed for as long as it stands further in."""
+    skip, blank = "", True
     for i, line in enumerate(lines):
-        text = line.strip()
-        indent = len(line) - len(line.lstrip())
-        after_blank, blank = blank, not text
-        bare = text.lstrip("●⏺• ")
-        if fence or bare.startswith(("```", "~~~")):
-            fence = ("" if bare.startswith(fence) else fence) if fence else bare[:3]
-            paragraphs.append([])
+        text, marked = line.strip(), line.lstrip().startswith(OUTPUT)
+        if skip == "recap" and text and not marked or skip == "tool" and (not text or len(line) - len(line.lstrip()) >= 4):
             continue
-        # indented code starts after a blank line and goes on while it stands as far in
-        code = bool(text) and indent >= margin + 4 and (code or after_blank) and not BLOCK_RE.match(text) or code and not text
-        # a recap runs to the next blank line, what a tool printed for as long as it stands further in
-        if skip == "recap" and text and not text.startswith(OUTPUT) or skip == "tool" and (not text or indent >= 4):
-            continue
-        tool = TOOL_RE.match(line) or text.startswith(OUTPUT) and "".join(lines[i + 1:i + 2]).lstrip().startswith(("⎿", "└"))
+        tool = TOOL_RE.match(line) or marked and "".join(lines[i + 1:i + 2]).lstrip().startswith(("⎿", "└"))
         skip = "recap" if text.startswith("※") else "tool" if tool else ""
         text = OVERLAY_RE.sub("", text).strip()
-        if skip or code or not text or text.startswith(MARKED) or TIMER_RE.match(text) or FURNITURE_RE.search(text) \
-                or NOT_PROSE_RE.search(text) or CODE_RE.match(text.lstrip("●⏺• ")):
-            paragraphs.append([])
-            continue
-        heading = HEADING_RE.match(text.lstrip("●⏺• "))
-        if heading or BLOCK_RE.match(text):
-            paragraphs.append([])
-        paragraphs[-1].append(text)
-        if heading:
-            paragraphs.append([])
-    for paragraph in reversed(paragraphs):
-        words = " ".join(paragraph).replace("**", "").replace("`", "")
-        other = False
-        for sentence in reversed(re.split(r"(?<=[.!?…])(?<!e\.g\.)(?<!i\.e\.)\s+", words)):
-            sentence = sentence.lstrip(PROMPT_MARKS + "#")
-            if not sentence or re.sub(r"^\W+|\W+$", "", sentence).lower() in CLOSING:
+        own = skip or text.endswith("esc to interrupt)") or TERMINAL_RULE_RE.match(text) or not marked and (
+            text.startswith(MARKED) or TIMER_RE.match(text) or FURNITURE_RE.search(text) or blank and STATUS_BAR_RE.search(text))
+        blank = bool(own) or not text
+        yield "" if own else OVERLAY_RE.sub("", line).rstrip()
+
+
+def last_said(item):
+    """The last sentence of the last paragraph that the agent wrote, "" when code, a table or a closing word
+    stands there: an older paragraph is never shown in its place. It is terminal text, so it is for the page
+    only: never for a push."""
+    view = item.get("viewOnly")          # the message as a hook gave it: no terminal drew on it
+    lines = agent_lines(item) if view else without_terminal(agent_lines(item))
+    margin = 0 if view else 2            # a terminal indents what the agent says
+    end, new, fence, code, blank = [], True, "", False, True      # end: the last paragraph, None: code or a table
+    for line in lines:
+        text = line.strip()
+        bare = text.lstrip("●⏺• ")
+        if fence:
+            fence = "" if re.fullmatch(fence[0] + "{%d,}" % len(fence), bare) else fence
+        elif not text:
+            new = blank = True
+        else:
+            # indented code starts after a blank line and goes on while it stands as far in
+            code, blank = len(line) - len(line.lstrip()) >= margin + 4 and (code or blank), False
+            opened = FENCE_RE.match(bare)
+            if code or opened:
+                end, new, fence = None, True, "" if code else opened.group(1)
                 continue
-            if re.search(r"[^\W\d_]{2}", sentence):
-                return one_line(sentence)
-            other = True
-        if other:
-            break
-    return ""
+            # what the agent's mark starts, and what goes on below prose, is prose and never taken for a command
+            prose = view or text.startswith(OUTPUT) or bool(end) and not new
+            heading = HEADING_RE.match(bare)
+            if new or heading or BLOCK_RE.match(text):
+                end, new = [], bool(heading)
+            if NOT_PROSE_RE.search(bare) or not prose and CODE_RE.search(text):
+                end = None
+            elif end is not None:
+                end.append(text)
+    said = re.split(r"(?<=[.!?…])(?<!e\.g\.)(?<!i\.e\.)\s+", " ".join(end or []).replace("**", "").replace("`", ""))
+    return next((one_line(s) for s in (s.lstrip(PROMPT_MARKS + "#") for s in reversed(said))
+                 if re.search(r"[^\W\d_]{2}", s) and re.sub(r"^\W+|\W+$", "", s).lower() not in CLOSING), "")
 
 
 def list_title(item) -> str:
