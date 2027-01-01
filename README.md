@@ -62,7 +62,7 @@ Four views: in the header on a computer, at the bottom on a phone.
   session**, which runs your agent in a repo, with saved tasks as templates; and, folded
   under **History**, today's timeline, waiting times, the last night, the last 7 days, spend
   per project and ticket, and the question log.
-  On a narrow screen the sessions that work are one line. Reports are formatted; **Plain text** shows them as written.
+  On a narrow screen the sessions that work are one line, except one that is long on one turn. Reports are formatted; **Plain text** shows them as written.
 - **Settings**: light, dark or as your device, and the view the page opens on, kept in your
   browser; a card for each customer with how its follow-ups are set up (see
   [the cards](#the-cards-in-settings)); the team; the notifications of this device and of

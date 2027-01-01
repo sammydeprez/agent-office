@@ -125,9 +125,9 @@ export function createWork(ctx) {
   let order = [];                              // the keys as the lines were last drawn
   const sessionCount = h("small", { class: "mid" }), sessionList = h("div", {}), noSessions = h("p", { class: "mid" });
   // the sessions that do nothing are folded away, with their number. On a narrow window so are the working ones: there
-  // only those that wait for you or are stopped are open to see.
+  // only those that wait for you, are stopped or are long on one turn are open to see.
   const narrow = matchMedia("(max-width: 820px)");
-  const loud = row => row.state === "need" || row.stopped;
+  const loud = row => row.state === "need" || row.stopped || !!row.minutes;
   const foldable = row => !row.gone && (narrow.matches ? !loud(row) : row.state === "idle");
   narrow.addEventListener("change", () => { if (d) { under = new Map(); drawSessions(); } });
   let under = new Map(), idleOpen = false;      // key -> it stood below the fold when last drawn
@@ -205,6 +205,7 @@ export function createWork(ctx) {
       let text = null;
       try { const r = await ctx.get("/api/screen?address=" + encodeURIComponent(address)); text = r.ok ? (await r.json()).text : null; } catch (e) {}
       out.textContent = text == null ? "Could not read this terminal." : (text || "(screen is empty)"); out.scrollTop = out.scrollHeight;
+      out.classList.toggle("scrolls", out.scrollHeight > out.clientHeight);     // only then it keeps a swipe to itself
     };
     esc.onclick = () => click("/api/control", { address, action: "interrupt" }, "Esc pressed.", `Esc did not reach ${named()}`);
     end.onclick = async () => {
@@ -274,7 +275,7 @@ export function createWork(ctx) {
     under = new Map(nodes.map(s => {
       // behind a closed fold nobody sees it: one that needs you comes out, also while a panel is open
       const held = frozen && was.has(s.row.key) && !(narrow.matches && !idleOpen && loud(s.row));
-      const low = held ? was.get(s.row.key) : foldable(s.row) && !s.text;
+      const low = held ? was.get(s.row.key) : foldable(s.row) && !s.text && !s.open;
       return [s.row.key, low && (!narrow.matches || idleOpen || !(s.open || s.text))];
     }));
     const above = nodes.filter(s => !under.get(s.row.key)), below = nodes.filter(s => under.get(s.row.key));

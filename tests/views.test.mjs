@@ -276,6 +276,15 @@ test("on_a_narrow_window_working_sessions_are_folded_too", async () => {
   const calm = await open("work", { phone: true, state: made(status("t1", "working")) });
   assert.deepEqual(names(calm), []);
   assert.equal(fold(calm).querySelector("h3").textContent, "2 working, 2 idle");
+  // long on one turn: open to see with its time, also when it gets there while a panel is open
+  const long = d => ({ ...d, stuck: [{ address: "t2", minutes: 47 }] });
+  const stuck = await open("work", { phone: true, state: made(long) });
+  assert.deepEqual(names(stuck), ["alpha", "beta"]);
+  assert.match(line(stuck, "beta").textContent, /working 47 min on one turn/);
+  const opened = await open("work", { phone: true });
+  opened.click(line(opened, "alpha"));
+  await opened.next(long);
+  assert.deepEqual(names(opened), ["alpha", "beta"]);
   const broken = await open("work", { phone: true, state: made(status("t3", "error")) });
   assert.deepEqual(names(broken), ["alpha", "gamma"], "stopped on an error is stopped");
 });
@@ -293,6 +302,18 @@ test("folding_the_screen_folds_the_working_sessions_and_keeps_the_open_one", asy
   page.width(true);
   assert.deepEqual(names(page), ["alpha", "beta"]);
   assert.equal(document.activeElement, field);
+  // an idle session with an open panel: Hide, unfold, and back
+  const phone = await open("work", { phone: true });
+  await press(phone, fold(phone), "Show");
+  later(phone);
+  phone.click(line(phone, "gamma"));
+  later(phone);
+  await press(phone, fold(phone), "Hide");
+  for (const narrow of [false, true]) {
+    phone.width(narrow);
+    assert.ok(names(phone).includes("gamma"), narrow ? "folded again" : "unfolded");
+    assert.equal(panel(line(phone, "gamma")).hidden, false);
+  }
 });
 
 test("on_a_narrow_window_a_folded_session_that_stops_shows_below_the_open_panel", async () => {
@@ -322,6 +343,9 @@ test("markdown_of_a_report_becomes_formatted_text", async () => {
     ["pre", ["code", "if (a) {\n\n# no heading"]], ["pre", ["code", "indented"]],
   ]);
   assert.equal(markdown("3. three")[0].getAttribute("start"), "3");
+  // what can be wider than the screen takes the focus and has a name
+  assert.deepEqual(markdown("|a|\n|-|\n\n```\nx\n```\n\n    y").map(n => [n.getAttribute("tabindex"), n.getAttribute("role"), n.getAttribute("aria-label")]),
+    [["0", "group", "Table"], ["0", "group", "Code"], ["0", "group", "Code"]]);
   assert.deepEqual(md("| a | b |\n|---|:-:|\n| `x\\|y` | 2 | 3 |\n| 4 |\nafter"), [
     ["div", ["table", ["thead", ["tr", ["th", "a"], ["th", "b"]]], ["tbody", ["tr", ["td", ["code", "x|y"]], ["td", "2"], ["td", "3"]], ["tr", ["td", "4"]]]]],
     ["p", "after"],
@@ -376,6 +400,7 @@ test("the_reader_shows_the_text_formatted_or_plain_and_remembers_it", async () =
   assert.match(dialog.querySelector(".bar b").textContent, /^A-1 · Ticket A-1acme · api$/, "the repo, which a line on a phone leaves out");
   assert.equal(body.querySelectorAll(".md").length, 4);
   assert.equal(body.querySelectorAll("pre").length, 0);
+  assert.equal(dialog.getAttribute("aria-label"), "A-1 · Ticket A-1", "the reader has a name");
   // an update of the page leaves the text alone, so the place in it stays
   const first = body.querySelector(".md");
   body.scrollTop = 120;
@@ -1699,15 +1724,24 @@ test("the_pane_says_that_a_finished_turn_waits_for_a_reply_and_drops_what_the_te
   assert.doesNotMatch(read().querySelector(".meta").textContent, /reply/);
 });
 
-// a pane of 700 high in which the Send button ends at `send` and the screen text is 400 high
+// A pane of 700 high with a screen text of 400. `send` is where the Send button ends with all of the text and no
+// "Show all" under it; the choices of a stopped prompt end 70 higher. Both move as the page changes those two.
 const measured = async (page, send) => {
   const read = page.view("inbox").querySelector(".read");
   read.clientHeight = 700;
-  const pre = read.querySelector(".screen"), button = read.querySelectorAll(".do button").find(b => !b.hidden);
-  if (pre) pre.height = 400;
-  button.top = send - 44; button.height = 44;
+  const pre = read.querySelector(".screen"), button = read.querySelectorAll(".do button").find(b => !b.hidden), pick = read.querySelector(".pick");
+  const shown = () => parseFloat(pre.style.maxHeight) || 400;
+  const ends = (node, whole) => {
+    node.getBoundingClientRect = () => {
+      const bottom = whole - (pre ? 400 - shown() : 0) + (pre && !pre.parentNode.querySelector("button").hidden ? 48 : 0);
+      return { top: bottom - 44, bottom, height: 44 };
+    };
+  };
+  if (pre) pre.getBoundingClientRect = () => ({ top: 0, bottom: shown(), height: shown() });
+  ends(button, send);
+  if (pick) ends(pick, send - 70);
   page.fire("resize"); await page.settle();
-  return { read, pre, replies: () => page.buttons(read, "Reply") };
+  return { read, pre, replies: () => page.buttons(read, "Reply"), answers: () => page.buttons(read, "Answer") };
 };
 const longScreen = Array.from({ length: 30 }, (_, n) => "line " + n).join("\n");
 const replying = more => calm(d => ({ ...d, questions: { open: [question("q2", "t2", "beta", { kind: "reply", options: [], title: "Merge?", screen: longScreen, ...more })], history: [] } }));
@@ -1716,7 +1750,7 @@ test("on_a_phone_the_screen_text_gives_way_so_that_the_reply_field_and_send_show
   const page = await open("inbox", { state: replying(), phone: true, touch: true });
   page.click(page.view("inbox").querySelector(".row")); await page.settle(); later(page);
   const { read, pre, replies } = await measured(page, 900);
-  assert.equal(pre.style.maxHeight, "192px");
+  assert.equal(pre.style.maxHeight, "144px", "with the \"Show all\" below it counted in");
   assert.ok(pre.classList.contains("cut"));
   assert.equal(replies().length, 0);
   assert.match(read.textContent, /Show all 30 lines/);
@@ -1745,16 +1779,76 @@ test("where_field_and_send_cannot_fit_Reply_goes_to_the_field", async () => {
   }
 });
 
-test("no_Reply_without_a_field_nor_with_a_mouse_and_a_draft_out_of_sight_has_one", async () => {
-  const blocked = await open("inbox", { touch: true, phone: true });
-  blocked.click(blocked.view("inbox").querySelector(".row")); await blocked.settle();
-  assert.equal((await measured(blocked, 1200)).replies().length, 0);
+test("a_short_screen_text_counts_Show_all_too_and_keeps_it_while_you_type", async () => {
+  const screen = Array.from({ length: 8 }, (_, n) => "line " + n).join("\n");
+  const page = await open("inbox", { state: replying({ screen }), phone: true, touch: true });
+  page.click(page.view("inbox").querySelector(".row")); await page.settle(); later(page);
+  const { read, pre } = await measured(page, 800);
+  assert.equal(pre.style.maxHeight, "244px");
+  read.querySelector("textarea").focus();
+  await page.next();
+  assert.equal(page.buttons(read, "Show all 8 lines").length, 1);
+});
+
+test("a_stopped_prompt_brings_its_choices_into_view_or_says_Answer", async () => {
+  const page = await open("inbox", { touch: true, phone: true });
+  page.click(page.view("inbox").querySelector(".row")); await page.settle(); later(page);
+  const loose = read => read.querySelector("article").classList.contains("loose");
+  let got = await measured(page, 800);
+  assert.ok(parseFloat(got.pre.style.maxHeight) >= 96);
+  assert.deepEqual([got.answers().length, got.replies().length, loose(got.read)], [0, 0, false], "the choices and the buttons show");
+  got = await measured(page, 1000);
+  assert.equal(got.pre.style.maxHeight, "114px");
+  assert.deepEqual([got.answers().length, loose(got.read)], [0, true], "the choices show, and nothing sticks over them");
+  got = await measured(page, 1200);
+  assert.equal(got.pre.style.maxHeight, "");
+  await press(page, got.read, "Answer");
+  const pick = got.read.querySelector(".pick");
+  assert.equal(pick.scrolledTo, true);
+  assert.ok(document.activeElement === pick, "not on a choice: a second Enter would press it");
+});
+
+test("with_a_mouse_the_text_gives_way_too_and_a_draft_out_of_sight_has_Reply", async () => {
   const mouse = await open("inbox", { state: replying() });
-  const got = await measured(mouse, 1200);
-  assert.deepEqual([got.replies().length, got.pre.style.maxHeight || ""], [0, ""]);
+  assert.equal((await measured(mouse, 600)).pre.style.maxHeight, "", "where there is room nothing changes");
+  const got = await measured(mouse, 760);
+  assert.equal(got.pre.style.maxHeight, "284px");
+  assert.equal(got.replies().length, 0);
   for (const [more, count] of [[{ draft: "Hi Ann" }, 1], [{}, 0]]) {
     const page = await itemPage({ touch: true, phone: true, list: people([mail(1, more)]) });
     chosen(page, "Item 1"); later(page);
     assert.equal((await measured(page, 1200)).replies().length, count);
+  }
+});
+
+test("an_item_opens_at_its_top", async () => {
+  const page = await open("inbox", { state: replying(), phone: true, touch: true });
+  const box = page.view("inbox"), read = box.querySelector(".read");
+  // a browser does not move what is not shown, and puts the old place back when it is shown again
+  Object.defineProperty(read, "scrollTop", { get() { return this.scrolled || 0; },
+    set(v) { if (box.classList.contains("open")) this.scrolled = v; } });
+  page.click(box.querySelector(".row")); await page.settle();
+  read.scrollTop = 228;
+  await press(page, read, "‹ Inbox");
+  page.fire("popstate");
+  later(page);
+  page.click(box.querySelector(".row")); await page.settle();
+  assert.equal(read.scrollTop, 0);
+  // folding and coming back keeps the place
+  read.scrollTop = 120;
+  page.type(read.querySelector("textarea"), "half");
+  page.width(false); page.width(true);
+  assert.equal(read.scrollTop, 120);
+});
+
+test("the_output_of_a_session_holds_a_swipe_only_when_it_scrolls", async () => {
+  const page = await open("work");
+  page.click(line(page, "beta"));
+  const out = panel(line(page, "beta")).querySelector(".screen");
+  for (const [height, scrolls] of [[200, false], [900, true]]) {
+    later(page);
+    Object.assign(out, { scrollHeight: height, clientHeight: 240 });
+    await press(page, panel(line(page, "beta")), "Show output");
+    assert.equal(out.classList.contains("scrolls"), scrolls);
   }
 });

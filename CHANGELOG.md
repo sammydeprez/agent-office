@@ -6,9 +6,10 @@
   are unchanged. To do names the source in place of your own name, every row shows its customer under All
   customers, and on a phone the text takes two lines.
 - A board that cannot be read is told on the customer's card in Settings, no longer above the Inbox and in its count.
-- Where the reply field is out of sight on a small screen, "Reply" goes to it.
-- Work on a phone and in a narrow window shows only the sessions that wait for you or are stopped; the others are
-  one line. On a wide screen sessions are on the left and tickets on the right.
+- The screen text of a question gets shorter until the reply field, or the choices of a stopped prompt, show;
+  where that is not enough, "Reply" or "Answer" goes there. An item opens at its top.
+- Work on a phone and in a narrow window shows only the sessions that wait for you, are stopped or are long on one
+  turn; the others are one line. On a wide screen sessions are on the left and tickets on the right.
 - The reports of a ticket read as formatted text, with "Plain text" for the original.
 - Office: name tags no longer cover each other. In a crowd a long name is cut short, and who does nothing loses the
   tag: tap or point to see the name. On a phone the room takes only the height it needs, and two fingers zoom.

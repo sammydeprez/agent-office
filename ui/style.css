@@ -220,7 +220,7 @@ textarea { width: 100%; min-height: 104px; resize: vertical; background: var(--u
   .read .top { display: flex; justify-content: space-between; align-items: center; position: sticky; top: -8px; z-index: 2; background: var(--bg); }
   .top .back { position: static; }
   .top .reply { min-width: 44px; text-align: end; }
-  .read label { scroll-margin-top: 52px; }
+  .read label, .read .pick { scroll-margin-top: 52px; }
   .other button, .problems summary, #warn summary, #toast button { min-height: 44px; align-content: center; }
   .problems { padding-block: 0; }
   .problems[open] { padding-bottom: 8px; }
@@ -255,7 +255,10 @@ textarea { width: 100%; min-height: 104px; resize: vertical; background: var(--u
   button, nav a { min-width: 44px; }
   button, a, summary, select, input, textarea, label { touch-action: manipulation; }
   :is(button, a, summary, select, label:has(> input[type="checkbox"])):active:not(:disabled) { opacity: .6; }
-  .list, .read, main > section, dialog, .screen, .scroll, .pop, .parts, #warn { overscroll-behavior: contain; }
+  .list, .read, main > section, dialog, .pop, .parts, #warn { overscroll-behavior: contain; }
+  /* only sideways: a swipe up or down that starts on a table moves what is around it. A screen text wraps and has no rule:
+     the one in Work that scrolls by itself has its own. */
+  .scroll { overscroll-behavior-x: contain; }
   nav { gap: 8px; }
   .row + .row, .checked div + div { margin-top: 8px; }
   .parts { gap: 8px; }
@@ -291,6 +294,7 @@ textarea { width: 100%; min-height: 104px; resize: vertical; background: var(--u
 /* opened in landscape: two halves, and the line between them on the fold */
 @media (pointer: coarse) and (min-width: 821px) and (max-width: 1100px) {
   :root { --half: calc(50vw - env(safe-area-inset-left)); }
+  nav a { padding-inline: 11px; }                           /* with "10+" no word of the header reaches the fold */
   .inbox { grid-template-columns: var(--half) minmax(0, 1fr); }
   #toast, body:has(#view-inbox:not([hidden])) #toast { left: max(12px, env(safe-area-inset-left)); bottom: calc(12px + var(--foot)); transform: none;
     width: calc(var(--half) - 24px); justify-content: space-between; }

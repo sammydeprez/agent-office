@@ -470,9 +470,11 @@ export function createOffice(container, { onSelect, colors = null, arrange } = {
     let best = null, least = reach;
     for (const [name, el] of tagEls) {
       let d = Infinity;
-      if (!el.classList.contains("gone")) {
-        const r = el.getBoundingClientRect();
-        d = Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
+      if (!el.classList.contains("gone")) {          // the name and the bubble each: the box around both has empty corners
+        for (const part of el.children) {
+          const r = part.getBoundingClientRect();
+          if (r.width) d = Math.min(d, Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom)));
+        }
       }
       if (reach) {          // and the person himself, head to feet
         const p = people.get(name).g.position, [hx, hy] = screen(p.x, p.y + 1.5, p.z), [fx, fy] = screen(p.x, 0, p.z);

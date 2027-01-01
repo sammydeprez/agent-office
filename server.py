@@ -1315,40 +1315,64 @@ def one_line(text):
 OVERLAY_RE = re.compile(r"Jump to bottom \([^()]*\) ↓|※.*$")
 # a line of the terminal itself: a status or "done" line, a key hint, the status bar
 FURNITURE_RE = re.compile(r"^\s*[·✢✳✶✻✽⏵▸⠁-⣿]|esc to interrupt|ctrl\+\w to |shift\+tab|\? for shortcuts|disable recaps|ctx \d+%"
-                          r"|( [·|] .*){2}")
+                          r"|0: Dismiss|^\s*\d+[.)]?\s*$|( [·|] .*){2}")
 # a tool that the agent ran, and what it printed: "⏺ Bash(npm test)", "⎿  42 passed"
 TOOL_RE = re.compile(r"^\s*([⎿└]|[●⏺•]\s*[A-Za-z][\w-]*\()")
-# a table, a frame, or a line of code
+# a table, a frame, or a line of code. A terminal does not say which lines are code: these look like it.
 NOT_PROSE_RE = re.compile(r"[│┃┌┐└┘├┤┬┴┼╭╮╰╯─━═]|^\s*(\||\$ |>>> )|[;{}]\s*$")
+CODE_RE = re.compile(r"^((npm|npx|pnpm|yarn|git|python3?|pip|cd|docker|make|cargo|go|brew|curl|sudo|kubectl) (?!.*[.!?]$)\S"
+                     r"|[\w.\[\]]+ = |(const|let|var|def|class|import) \w)")
+HEADING_RE = re.compile(r"^#{1,6}\s")
+# words that only close a turn and say nothing of how it went
+CLOSING = {"done", "all done", "ready", "all set", "finished", "complete", "completed", "all good", "that's it", "that's all", "ok", "okay"}
 
 
 def last_said(item):
-    """The last sentence of the last paragraph on the screen that the agent wrote as text, "" when there is none.
-    It is terminal text, so it is for the page only: never for a push."""
-    paragraphs, skip, fenced = [[]], "", False
-    for line in agent_lines(item):
+    """The last sentence of the last paragraph of prose that the agent wrote, "" when there is none. An older
+    paragraph is taken only when what came after it is code, a table, a closing word or the terminal's own: never
+    in place of prose that cannot be shown. It is terminal text, so it is for the page only: never for a push."""
+    paragraphs, skip, fence, code, blank = [[]], "", "", False, True
+    margin = 0 if item.get("viewOnly") else 2          # a terminal indents what the agent says
+    lines = agent_lines(item)
+    for i, line in enumerate(lines):
         text = line.strip()
         indent = len(line) - len(line.lstrip())
-        if text.startswith("```"):
-            fenced, text = not fenced, ""
+        after_blank, blank = blank, not text
+        bare = text.lstrip("●⏺• ")
+        if fence or bare.startswith(("```", "~~~")):
+            fence = ("" if bare.startswith(fence) else fence) if fence else bare[:3]
+            paragraphs.append([])
+            continue
+        # indented code starts after a blank line and goes on while it stands as far in
+        code = bool(text) and indent >= margin + 4 and (code or after_blank) and not BLOCK_RE.match(text) or code and not text
         # a recap runs to the next blank line, what a tool printed for as long as it stands further in
         if skip == "recap" and text and not text.startswith(OUTPUT) or skip == "tool" and (not text or indent >= 4):
             continue
-        skip = "recap" if text.startswith("※") else "tool" if TOOL_RE.match(line) else ""
+        tool = TOOL_RE.match(line) or text.startswith(OUTPUT) and "".join(lines[i + 1:i + 2]).lstrip().startswith(("⎿", "└"))
+        skip = "recap" if text.startswith("※") else "tool" if tool else ""
         text = OVERLAY_RE.sub("", text).strip()
-        if skip or fenced or not text or text.startswith(MARKED) or TIMER_RE.match(text) or FURNITURE_RE.search(text) \
-                or NOT_PROSE_RE.search(text):
+        if skip or code or not text or text.startswith(MARKED) or TIMER_RE.match(text) or FURNITURE_RE.search(text) \
+                or NOT_PROSE_RE.search(text) or CODE_RE.match(text.lstrip("●⏺• ")):
             paragraphs.append([])
             continue
-        if BLOCK_RE.match(text):
+        heading = HEADING_RE.match(text.lstrip("●⏺• "))
+        if heading or BLOCK_RE.match(text):
             paragraphs.append([])
         paragraphs[-1].append(text)
+        if heading:
+            paragraphs.append([])
     for paragraph in reversed(paragraphs):
         words = " ".join(paragraph).replace("**", "").replace("`", "")
+        other = False
         for sentence in reversed(re.split(r"(?<=[.!?…])(?<!e\.g\.)(?<!i\.e\.)\s+", words)):
             sentence = sentence.lstrip(PROMPT_MARKS + "#")
-            if re.search(r"[.!…][\"')\]_]*$", sentence) and re.search(r"[^\W\d_]{2}", sentence):
+            if not sentence or re.sub(r"^\W+|\W+$", "", sentence).lower() in CLOSING:
+                continue
+            if re.search(r"[^\W\d_]{2}", sentence):
                 return one_line(sentence)
+            other = True
+        if other:
+            break
     return ""
 
 

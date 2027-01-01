@@ -41,37 +41,48 @@ export function createReading(ctx, on) {
   const touch = matchMedia("(pointer: coarse)").matches;
   const back = () => h("button", { type: "button", class: "back", onclick: on.back }, "‹ Inbox");
   const narrow = matchMedia("(max-width: 820px)");
-  // to the reply field, for when it cannot be in sight together with its buttons
-  function reply(area) {
+  // to the reply field or the choices, for when they cannot be in sight
+  function reply(area, pick) {
     return h("button", { type: "button", class: "link reply", hidden: "", onclick: () => {
-      area.focus({ preventScroll: true });
-      area.closest("label").scrollIntoView({ block: "start" });
+      const to = area.offsetParent ? area : pick;        // not a choice: a second Enter would press it
+      to.focus({ preventScroll: true });
+      (to === area ? area.closest("label") : pick).scrollIntoView({ block: "start" });
     } }, "Reply");
   }
-  /* With a finger or on a narrow screen: the screen text gives way until the reply field and the buttons show. Where
-     that is not enough, "Reply" stands at the top and nothing sticks over the field. */
+  /* The screen text gives way until what you answer with shows, and no button that sticks lies over it: the reply
+     field, or the choices of a stopped prompt. Where that is not enough a button at the top goes there. */
   function fit() {
     const p = pane;
     if (!p || !p.jump) return;
     // while you type, the keyboard can take height away: then nothing moves
     if (document.activeElement === p.area && p.width === el.clientWidth) return;
     p.width = el.clientWidth;
-    const { jump, node, screen } = p;
-    jump.hidden = true; node.classList.remove("loose");
-    if (screen) { screen.style.maxHeight = ""; screen.classList.remove("cut"); p.more.hidden = p.short; }
-    if (!(touch || narrow.matches) || !p.area.offsetParent || !el.clientHeight) return;
+    const { jump, node, screen, pick } = p;
+    const whole = () => { if (screen) { screen.style.maxHeight = ""; screen.classList.remove("cut"); p.more.hidden = p.short; } };
+    jump.hidden = true; node.classList.remove("loose"); whole();
+    const target = p.area.offsetParent ? p.area : pick && pick.offsetParent ? pick : null;
+    if (!target || !el.clientHeight) return;
     node.classList.add("loose");                 // buttons that stick would be measured where they stick
-    const ends = [p.area, ...node.querySelector(".do").querySelectorAll("button")].filter(n => n.offsetParent).map(n => n.getBoundingClientRect().bottom);
-    let over = Math.max(...ends) + AIR - el.getBoundingClientRect().top + el.scrollTop - el.clientHeight;
-    const room = screen && !p.all ? screen.getBoundingClientRect().height - over : 0;
-    if (over > 0 && room >= LEAST) {
-      screen.style.maxHeight = room + "px"; screen.classList.add("cut"); p.more.hidden = false;
+    const bar = node.querySelector(".do");
+    const shows = ends => {
+      const over = () => Math.max(...ends.map(n => n.getBoundingClientRect().bottom)) + AIR - el.getBoundingClientRect().top + el.scrollTop - el.clientHeight;
+      if (over() <= 0) return true;
+      if (!screen || p.all) return false;
+      p.more.hidden = false;                     // "Show all" comes with a shorter text and takes room too
+      for (let again = 0; again < 2 && over() > 0; again++) {
+        const room = Math.floor(screen.getBoundingClientRect().height - over());
+        if (room < LEAST) break;
+        screen.style.maxHeight = room + "px"; screen.classList.add("cut");
+      }
+      if (over() > 0.5) { whole(); return false; }
       screen.scrollTop = screen.scrollHeight || 0;          // the end of it
-      over = 0;
-    }
-    if (over <= 0) return node.classList.remove("loose");
+      return true;
+    };
+    if (shows([target, bar, ...bar.querySelectorAll("button")].filter(n => n.offsetParent))) return node.classList.remove("loose");
+    if (target === pick && shows([pick])) return;          // the choices show, the other buttons stay in the text
     const place = narrow.matches ? p.top : p.titled;
     if (jump.parentNode !== place) place.append(jump);
+    set(jump, target === pick ? "Answer" : "Reply");
     jump.hidden = false;
   }
   const button = (label, cls, onclick) => h("button", { type: "button", class: "b" + (cls ? " " + cls : ""), onclick }, label);
@@ -86,7 +97,7 @@ export function createReading(ctx, on) {
   function question(row) {
     const id = row.q.id;
     const meta = h("p", { class: "meta" }), title = h("h2", { tabindex: "-1" }), screen = h("pre", { class: "screen" }), more = h("button", { type: "button", class: "link" });
-    const note = h("p", { class: "mid" }), pick = h("div", { class: "pick" }), err = h("p", { class: "err", role: "alert" });
+    const note = h("p", { class: "mid" }), pick = h("div", { class: "pick", tabindex: "-1", role: "group", "aria-label": "Choices" }), err = h("p", { class: "err", role: "alert" });
     const area = h("textarea", { "aria-label": "Your reply to " + row.who });
     const words = h("span", {}), label = h("label", {}, words, area);
     const link = h("button", { type: "button", class: "link", onclick: () => ctx.open(pane.row.about.item ? "inbox" : "work", pane.row.about) });
@@ -98,12 +109,12 @@ export function createReading(ctx, on) {
     area.value = answers.get(id) || "";
     area.oninput = () => { answers.set(id, area.value); errors.delete(row.key); set(err, ""); };
     area.onkeydown = e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.repeat) sendBtn.click(); };
-    more.onclick = () => { if (!full.delete(id)) full.add(id); on.redraw(); };
-    const jump = reply(area), top = h("div", { class: "top" }, back()), titled = h("div", { class: "titled" }, title);
+    more.onclick = () => { if (!full.delete(id)) full.add(id); pane.width = null; on.redraw(); };
+    const jump = reply(area, pick), top = h("div", { class: "top" }, back()), titled = h("div", { class: "titled" }, title);
     const node = h("article", {}, top, h("div", {}, meta, titled, about), h("div", { class: "term" }, screen, more), note, pick, label,
       h("div", { class: "do" }, sendBtn, focus, dismiss, mute, touch ? null : keeps, wait, err), touch ? keeps : null);
     let mark;                                  // of the prompt that the choices are for
-    return { node, area, jump, top, titled, screen, more, update(row, d) {
+    return { node, area, jump, top, titled, screen, more, pick, update(row, d) {
       const q = row.q, blocked = q.kind === "blocked", talk = (d.discussions || []).some(t => t.address === q.address);
       if (mark !== undefined && mark !== q.mark) on.changed(row.key);
       mark = q.mark;
@@ -117,7 +128,7 @@ export function createReading(ctx, on) {
       const lines = clean(q.screen || "").replace(/\s+$/, "").split("\n"), all = full.has(id) !== (talk && !blocked);
       set(screen, (all ? lines : lines.slice(-LINES)).join("\n") || "(screen is empty)");
       this.all = all; this.short = lines.length <= LINES && !full.has(id);
-      more.hidden = this.short; set(more, all ? "Show less" : `Show all ${lines.length} lines`);
+      more.hidden = this.short && !screen.classList.contains("cut"); set(more, all ? "Show less" : `Show all ${lines.length} lines`);
       note.hidden = !q.viewOnly && !q.trust;
       set(note, q.trust ? TRUST : d.mode.herdr ? "Answer it in its own terminal: this session is not in a Herdr terminal on this computer."
         : "Answer it in its own terminal: without Herdr this page can show questions, not answer them.");

@@ -212,6 +212,10 @@ function list(lines, i, depth) {
   return [h(numbered ? "ol" : "ul", numbered && from !== 1 ? { start: from } : {}, items), end];
 }
 
+// what can be wider than the screen: the keyboard gets there to scroll it, and a screen reader says what it is
+const wide = name => ({ tabindex: "0", role: "group", "aria-label": name });
+const codeBlock = body => h("pre", wide("Code"), h("code", {}, body.join("\n")));
+
 function blocks(lines, depth) {
   const out = [];
   let i = 0;
@@ -226,7 +230,7 @@ function blocks(lines, depth) {
         if (indentOf(lines[i]) < 4 && t.startsWith(mark) && t === mark[0].repeat(t.length)) { i++; break; }
         body.push(dedent(lines[i], indent));
       }
-      out.push(h("pre", {}, h("code", {}, body.join("\n"))));
+      out.push(codeBlock(body));
     } else if ((m = HEAD.exec(line))) {
       let text = line.slice(m[0].length).trim(), end = text.length;
       while (text[end - 1] === "#") end--;
@@ -238,7 +242,7 @@ function blocks(lines, depth) {
     else if (isTable(lines, i)) {
       const head = cells(line), rows = [];
       for (i += 2; i < lines.length && lines[i].includes("|") && !starts(lines, i); i++) rows.push(h("tr", {}, cells(lines[i]).map(c => h("td", {}, inline(c)))));
-      out.push(h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, head.map(c => h("th", {}, inline(c))))), h("tbody", {}, rows))));
+      out.push(h("div", { class: "scroll", ...wide("Table") }, h("table", {}, h("thead", {}, h("tr", {}, head.map(c => h("th", {}, inline(c))))), h("tbody", {}, rows))));
     } else if (depth < DEPTH && QUOTE.test(line)) {
       const body = [];
       for (; i < lines.length; i++) {
@@ -254,7 +258,7 @@ function blocks(lines, depth) {
       const body = [];
       for (; i < lines.length && (!lines[i].trim() || indentOf(lines[i]) >= 4); i++) body.push(dedent(lines[i], 4));
       while (!body[body.length - 1].trim()) body.pop();
-      out.push(h("pre", {}, h("code", {}, body.join("\n"))));
+      out.push(codeBlock(body));
     } else {
       const body = [line.trimStart()];
       for (i++; i < lines.length && !starts(lines, i); i++) body.push(lines[i].trimStart());

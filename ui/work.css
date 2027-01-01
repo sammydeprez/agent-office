@@ -175,7 +175,7 @@
   .work summary, .reader summary, .md a { touch-action: manipulation; }
   .work summary:active, .reader summary:active, .md a:active { background: var(--hi); }
   .md a.alone { display: inline-block; min-width: 44px; padding-block: 12px; margin-block: 4px; }
-  .reader .body, .reader .discuss, .work .screen { overscroll-behavior: contain; }
+  .reader .body, .reader .discuss, .work .screen.scrolls { overscroll-behavior: contain; }
   .md .scroll, .history .scroll { overscroll-behavior-x: contain; }
 }
 /* low: the header has no room for the plan limits, as on a phone */

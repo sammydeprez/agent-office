@@ -173,6 +173,7 @@ export function createInbox(ctx) {
     if (!phone.matches || el.classList.contains("open")) return;
     if (fold) owed = true; else entry();
     el.classList.add("open"); list.inert = true;
+    if (!fold) reading.el.scrollTop = 0;         // opens at its top: a browser puts the place of the last one back
     reading.fit();                               // only now it has a size
     if (focus) reading.focus();
   }

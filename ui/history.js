@@ -115,6 +115,7 @@ export function createReader(ctx, sender) {
         locked: sender.quiet, moved: sender.moved, shown: () => dlg.open, leave: () => dlg.close() });
       dlg.replaceChildren(h("div", { class: "bar" }, h("b", {}, `${t.id} · ${titleOf(t)}`, h("span", { class: "mid" }, where(ws))), talk.button, raw,
         h("button", { type: "button", class: "b", onclick: () => dlg.close() }, "Close")), talk.box, body);
+      dlg.setAttribute("aria-label", `${t.id} · ${titleOf(t)}`);
       dlg.dataset.key = key;
       if (!dlg.open) dlg.showModal();
       let data = null;

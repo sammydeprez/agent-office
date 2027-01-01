@@ -716,9 +716,28 @@ class TitleTest(unittest.TestCase):
                 ("✽ Thinking… (esc to interrupt)\n", ""),
                 ("● " + "x" * 200 + ".", "x" * 139 + "…"),
                 ("❯ Fix the login page.\n\n  Also, make it fast.", ""),       # his own words
-                ("❯ Tidy up.\n\n● Tidied.\n\n" + rule + "\n❯ and the tests too.\n" + rule, "Tidied.")):
+                ("❯ Tidy up.\n\n● Tidied.\n\n" + rule + "\n❯ and the tests too.\n" + rule, "Tidied."),
+                # never the opposite of how it ended: the last paragraph counts, with or without a full stop
+                ("● All tests pass.\n\n● The deploy failed: no access to staging", "The deploy failed: no access to staging"),
+                ("● I am going to look at the cart first.\n\n⏺ Bash(npm test)\n  ⎿  42 passed\n\n● Blocked: I need the staging password",
+                 "Blocked: I need the staging password"),
+                ("● The cart is fixed.\n\n  - the mail is not", "the mail is not"),
+                ("● All green.\n\n  ## Not merged\n", "Not merged"),
+                ("● ## Result\n  the build is red", "the build is red"),
+                # what is no prose, and a word that only closes, give way to the paragraph before
+                ("● Done.", ""), ("● Finished ✅", ""), ("● The fix is in. Done.", "The fix is in."),
+                ("● Raised the timeout.\n\n● All set!", "Raised the timeout."),
+                ("● Raised the timeout.\n\n  ~~~python\n  retries = 3.\n  ~~~", "Raised the timeout."),
+                ("● ```\n  retries = 3.\n  ```", ""),
+                ("● Raised the timeout.\n\n      retries = 3.\n\n      wait(retries).", "Raised the timeout."),
+                ("● Run this to see it:\n\n  npm run build", "Run this to see it:"),
+                ("● Raised the timeout.\n\n  retries = 3", "Raised the timeout."),
+                ("• The cache is cleared\n\n• Ran npm test\n  └ 42 passed", "The cache is cleared"),
+                # nothing usable for another reason: nothing older is shown in its place
+                ("● All tests pass.\n\n● 🎉", "")):
             self.assertEqual(listed(screen), want or "Waits for your reply", screen)
         self.assertEqual(listed("The guide is new.\n", viewOnly=True), "The guide is new.")
+        self.assertEqual(listed("Raised the timeout.\n\n    retries = 3.\n", viewOnly=True), "Raised the timeout.")
         # a question and a stopped prompt keep their title
         self.assertEqual(listed("● Shall I merge it?\n\n  The branch is pushed."), "Shall I merge it?")
         self.assertEqual(listed("● It is pushed.", "blocked"), "Stopped on a prompt")
