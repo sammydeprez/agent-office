@@ -4,11 +4,8 @@ import re
 
 from pm import config
 from pm.http import CUT, SourceError, get_json
-from pm.sources import my_id, reading, setting, stamp
+from pm.sources import my_id, new_since, reading, setting, stamp
 
-DAY = 86400
-FIRST = 14 * DAY            # how far back the first run looks
-OVERLAP = 3600
 KEY = re.compile(r"[A-Z][A-Z0-9_]{0,19}-[0-9]{1,9}")
 FIELDS = "summary,status,priority,assignee,creator,created,updated"
 MINE = "statusCategory != Done AND (assignee = currentUser() OR creator = currentUser())"
@@ -23,12 +20,7 @@ def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tup
     with reading("Jira"):
         jira = _Jira(customer)
         jira.check_login()
-        try:
-            since = float(position) - OVERLAP
-        except ValueError:
-            since = now - FIRST
-        if since > now - OVERLAP:       # the clock was wrong: nobody knows what was read
-            since = now - FIRST
+        since = new_since(position, now)
         tickets = {}
         for issue in jira.search(MINE):
             tickets[issue["key"]] = issue

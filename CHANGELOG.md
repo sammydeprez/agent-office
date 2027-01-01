@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- GitHub as a source of follow-ups: your pull requests, those that wait for your review, open review
+  comments and the issues that are yours, in the repositories that you name. It reads only, with a
+  fine-grained token of your own in the Keychain. Setup is in the README.
 - One notification for a prompt that Claude Code will block by itself, not one each 20 seconds: the countdown
   on it counted as another question. For the same reason an answer from the page was often refused.
 - No notification for such a prompt when another agent started the session: that one goes on without an

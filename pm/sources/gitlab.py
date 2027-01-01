@@ -5,7 +5,7 @@ import urllib.parse
 
 from pm import config
 from pm.http import SourceError, get_json
-from pm.sources import my_id, reading, setting, stamp
+from pm.sources import mention, my_id, reading, setting, stamp
 
 MOVED = "moved"
 # the full reference of a merge request, such as group/project!7; no part can be "." or ".."
@@ -56,8 +56,7 @@ class _GitLab:
         user = get_json(self.url, "/api/v4/user", {}, self.headers)[0]
         if not self.mine(user):
             raise SourceError("did not accept the token as the login of me.gitlab in customer.json")
-        # me in a list of names; @me-too and @me.too are other people
-        self.my_name = re.compile(r"(?<![\w.-])@%s(?![\w-]|\.\w)" % re.escape(user["username"]))
+        self.my_name = mention(user["username"])
 
     def pages(self, path, params):
         """Everything in all pages of a list."""

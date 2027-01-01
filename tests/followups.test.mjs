@@ -84,6 +84,7 @@ test("done_leaves_the_list_and_can_be_undone", async () => {
   const reloaded = await open(page.server.lists);             // or the other device
   assert.deepEqual(reloaded.undoLines(), ["Done here, not changed in Jira: Item 2"]);
   assert.equal(doneText("devcenter"), "Done here, not changed in Dev Center");
+  assert.equal(doneText("github"), "Done here, not changed in GitHub");        // an issue stays open there
   page.later(3600 * 1000 + 1);
   assert.deepEqual(page.undoLines(), [], "after an hour the line is gone");
 });
@@ -235,6 +236,13 @@ test("what_was_not_checked_is_said_and_the_desk_agrees", async () => {
   page.server.lists.acme.sources = [source("azure", "Azure DevOps refused access (403)")];
   await page.update();
   assert.match(page.followups.problems("acme")[0].join(" "), /Pull requests may be missing.*the account of az login may read the project/);
+  // GitHub's 401 names the entry without the word Keychain, so that the card does not take it for old news once the entry is there
+  page.server.lists.acme.sources = [source("github", "GitHub refused the token, or it has expired (401): make a new one and store it as agent-office-acme-github")];
+  await page.update();
+  assert.match(page.followups.problems("acme")[0].join(" "), /Pull requests and issues may be missing or out of date\. Renew the token in the Keychain, then Refresh\.$/);
+  page.server.lists.acme.sources = [source("github", "GitHub is limiting requests")];
+  await page.update();
+  assert.match(page.followups.problems("acme")[0].join(" "), /New items from GitHub are missing until it works again/);
   // Dev Center has no token to paste either: its error says what to run
   for (const [error, advice] of [
     ["Dev Center needs a new sign-in: run python3 server.py sign-in acme devcenter in the folder of the office", /are missing until that is solved\. Then press Refresh\.$/],

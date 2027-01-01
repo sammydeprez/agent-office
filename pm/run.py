@@ -18,12 +18,12 @@ from pathlib import Path
 
 from pm import config, judge, rules
 from pm.http import SourceError
-from pm.sources import azure, boards, devcenter, gitlab, jira, slack
+from pm.sources import azure, boards, devcenter, github, gitlab, jira, slack
 from pm.store import Store
 
 LIMIT = 30 * 60         # seconds; a run that takes longer is killed, and everything it saved stays
 SOURCES = {"boards": boards.collect, "jira": jira.collect, "gitlab": gitlab.collect, "azure": azure.collect,
-           "slack": slack.collect, "devcenter": devcenter.collect}
+           "github": github.collect, "slack": slack.collect, "devcenter": devcenter.collect}
 # launchd starts the office with a short PATH, and these are where `claude` gets installed
 PROGRAMS = (str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin")
 
@@ -141,6 +141,7 @@ def _save(customer, store, now, name, records, position, meta):
     Board rows are not saved, see _board_items."""
     kinds = {kind: [r for r in records if r["kind"] == kind] for kind in ("message", "reply", "ticket", "mr", "ask")}
     new = sum(store.record(r["source"], r["key"]) is None for found in kinds.values() for r in found)
+    rules.gone(store, [r for r in records if r["kind"] == "gone"])
     for r in kinds["message"] + kinds["reply"]:
         store.put(r)
     me, earlier = customer["me"].get(name), store.sources().get(name, {})

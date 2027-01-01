@@ -16,11 +16,12 @@ LEVELS = ("read", "draft")
 DEFAULTS = {"level": "read", "me": {}, "sources": {}, "run_at": "07:30", "model": "sonnet", "budget_usd": 0.50}
 ID = re.compile(r"[a-z0-9-]{1,30}")
 # source -> name of the secret it needs, see `secret`
-SECRETS = {"jira": "jira", "gitlab": "gitlab", "slack": "composio", "devcenter": "devcenter"}
+SECRETS = {"jira": "jira", "gitlab": "gitlab", "slack": "composio", "devcenter": "devcenter",
+           "github": "github"}
 # every source that can be set up, apart from the boards; Azure DevOps needs no secret: `az` signs it in
-KNOWN = ("jira", "devcenter", "gitlab", "azure", "slack")
+KNOWN = ("jira", "devcenter", "gitlab", "github", "azure", "slack")
 # where the id of a source is not how it reads
-NAMES = {"azure": "Azure DevOps", "devcenter": "Dev Center"}
+NAMES = {"azure": "Azure DevOps", "devcenter": "Dev Center", "github": "GitHub"}
 
 
 class ConfigError(Exception):

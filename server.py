@@ -3269,6 +3269,12 @@ DEMO_PULL_REQUESTS = [
     ("to_do", "in_progress", "shop.web PR 9", 30, "shop.web PR 9: approved, not completed yet. New order overview"),
 ]
 
+# (part, group, number, hours ago, summary) of Globex, from GitHub: pull requests and issues share their numbers
+DEMO_GITHUB = [
+    ("waiting_on_you", "", 14, 3, "globex/portal#14: review asked. Show the delivery date"),
+    ("to_do", "assigned", 21, 26, "globex/portal#21: Export orders as CSV"),
+]
+
 # (part, group, number, hours ago, summary, what it is about) of Globex, from Dev Center
 DEMO_WORK_ITEMS = [
     ("waiting_on_you", "", 41, 4, "#41: Which address goes on the invoice? (Invoices as PDF)",
@@ -3299,7 +3305,7 @@ def demo_customers(state):
     if morning > now:
         morning = before(morning, 30)
     for cid, name, level, sources in (("acme", "Acme", "draft", {"jira": {}, "gitlab": {}, "slack": {"off": ["C2"]}}),
-                                      ("globex", "Globex", "read", {"jira": {}, "azure": {}, "devcenter": {}})):
+                                      ("globex", "Globex", "read", {"jira": {}, "github": {}, "azure": {}, "devcenter": {}})):
         folder = state.pm_base / cid
         folder.mkdir(parents=True)
         (folder / "customer.json").write_text(json.dumps(
@@ -3313,6 +3319,13 @@ def demo_customers(state):
                     record = {"source": "azure", "key": key, "thread": key, "kind": "message", "author": "Erin",
                               "mine": False, "ts": now - ago * 3600, "text": summary, "data": {},
                               "link": "https://azure.example/" + urllib.parse.quote(key)}
+                    store.put(record)
+                    store.add_item(part, summary, key, [record], by="rule", group=group)
+                for part, group, number, ago, summary in DEMO_GITHUB:
+                    key = "globex/portal#%d" % number
+                    record = {"source": "github", "key": key, "thread": key, "kind": "message", "author": "erin",
+                              "mine": False, "ts": now - ago * 3600, "text": summary, "data": {},
+                              "link": "https://github.example/globex/portal/%d" % number}
                     store.put(record)
                     store.add_item(part, summary, key, [record], by="rule", group=group)
                 for part, group, number, ago, summary, text in DEMO_WORK_ITEMS:

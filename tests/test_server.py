@@ -1398,13 +1398,13 @@ class DemoTest(unittest.TestCase):
         self.assertTrue(any(m["text"].endswith("\u2026") and len(m["text"]) == 4001 for of in said for m in of))
         self.assertIn([False, True, False], [[m["mine"] for m in of] for of in said])
         self.assertEqual({c["on"] for c in acme["channels"]}, {True, False})
-        self.assertEqual(([i["source"] for i in globex["parts"]["waiting_on_you"]], globex["left"], [s["error"] for s in globex["sources"]]), (["devcenter"], 0, [""] * 4))
-        self.assertEqual([i["source"] for part in ("to_do", "waiting_on_them") for i in globex["parts"][part]], ["azure", "devcenter", "azure"])
+        self.assertEqual(([i["source"] for i in globex["parts"]["waiting_on_you"]], globex["left"], [s["error"] for s in globex["sources"]]), (["github", "devcenter"], 0, [""] * 5))
+        self.assertEqual([i["source"] for part in ("to_do", "waiting_on_them") for i in globex["parts"][part]], ["azure", "github", "devcenter", "azure"])
         # the cards of Settings, without a look in the real Keychain
         with mock.patch.object(config, "has_secret", side_effect=AssertionError("the Keychain was asked")):
             cards = [state.pm_settings(c) for c in ("acme", "globex")]
         self.assertEqual([[s["name"] for s in c["sources"] if s["key"] == "missing"] for c in cards], [["gitlab"], []])
-        self.assertEqual([c["notSetUp"] for c in cards], [["devcenter", "azure"], ["gitlab", "slack"]])
+        self.assertEqual([c["notSetUp"] for c in cards], [["devcenter", "github", "azure"], ["gitlab", "slack"]])
         # the demo asks no source and makes no call to Claude, also not at 07:30
         self.assertEqual(state.pm_due(time.mktime((2026, 12, 28, 9, 0, 0, 0, 0, -1))), [])
         with mock.patch.object(server.time, "sleep"), mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError):
@@ -2957,7 +2957,7 @@ class FollowupsTest(OfficeOverHttp):
                                           keyName="agent-office-acme-jira"),
                                    source("slack", okAt=100.0, key="unknown", keyName="agent-office-acme-composio"),
                                    source("forum")],
-                               "notSetUp": ["devcenter", "gitlab", "azure"]})
+                               "notSetUp": ["devcenter", "gitlab", "github", "azure"]})
         self.assertNotRegex(json.dumps(got), "4711|U0SECRET|@|composio-9")
         with mock.patch.object(config, "has_secret", side_effect=AssertionError("the Keychain was asked")):
             self.fresh_state()

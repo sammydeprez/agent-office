@@ -7,9 +7,9 @@ export const SOURCES = { boards: "Boards", jira: "Jira", gitlab: "GitLab", azure
 export const GROUPS = [["in_progress", "In progress", true], ["sprint", "Current sprint", true],
                 ["assigned", "Other tickets", false], ["created", "Created by you, with someone else", false]];
 // what a source that refused the login leaves out
-const MISSING = { boards: "Board lines", jira: "Tickets", gitlab: "Merge requests", azure: "Pull requests", devcenter: "Tickets", github: "Pull requests", slack: "Messages" };
+const MISSING = { boards: "Board lines", jira: "Tickets", gitlab: "Merge requests", azure: "Pull requests", devcenter: "Tickets", github: "Pull requests and issues", slack: "Messages" };
 // Done on the page is not done in a ticket tracker: said for these
-const TRACKERS = ["jira", "devcenter"];
+const TRACKERS = ["jira", "devcenter", "github"];
 export const onlyHere = source => (TRACKERS.includes(source) ? `Only takes it off this list: nothing changes in ${SOURCES[source]}.` : "");
 export const doneText = source => (TRACKERS.includes(source) ? `Done here, not changed in ${SOURCES[source]}` : "Done");
 const UNDO_FOR = 3600 * 1000;        // how long a line with Undo stays

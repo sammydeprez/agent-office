@@ -9,11 +9,16 @@ and Slack and Dev Center when their time is up, or messages cannot be read ("inc
 known: keys of the live items, so that a ticket or merge request
 that left the queries is still followed; keys of other sources are ignored.
 """
+import re
 from contextlib import contextmanager
 from datetime import datetime
 
 from pm import config
 from pm.http import SourceError
+
+DAY = 86400
+FIRST = 14 * DAY            # how far back the first run looks
+OVERLAP = 3600
 
 
 @contextmanager
@@ -44,6 +49,20 @@ def my_id(customer, source):
     if not value:
         raise SourceError("needs me.%s in customer.json" % source)
     return str(value)
+
+
+def new_since(position, now):
+    """From when on a source that keeps the time of its last run as its position reads what is new."""
+    try:
+        since = float(position) - OVERLAP
+    except ValueError:
+        return now - FIRST
+    return now - FIRST if since > now - OVERLAP else since      # the clock was wrong: nobody knows what was read
+
+
+def mention(name, flags=0):
+    """@name in a text, me in a list of names: @me-too and @me.too are other people."""
+    return re.compile(r"(?<![\w.-])@%s(?![\w-]|\.\w)" % re.escape(name), flags)
 
 
 def stamp(text):

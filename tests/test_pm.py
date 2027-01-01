@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import server  # noqa: E402
 from pm import config, http, judge, rules, run, signin, store  # noqa: E402
 from pm import devcenter as devcenter_client  # noqa: E402
-from pm.sources import azure, boards, devcenter, gitlab, jira, slack  # noqa: E402
+from pm.sources import azure, boards, devcenter, github, gitlab, jira, slack  # noqa: E402
 
 DAY = 86400
 
@@ -930,6 +930,17 @@ class Fake:
                         return
                     time.sleep(0.1)
 
+            def do_POST(self):
+                sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fake.seen.append((self.path, sent, dict(self.headers)))
+                status, data, headers = fake.answer(self.path, sent)
+                body = data if isinstance(data, bytes) else json.dumps(data).encode()
+                self.send_response(status)
+                for name, value in {"Content-Length": str(len(body)), **headers}.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(body)
+
             def log_message(self, *args):
                 pass
 
@@ -1030,6 +1041,144 @@ def votes_reset(ts, *who, voters=None, listed=list, tid=30):
                          CodeReviewResetMultipleVotesExampleVoterIdentities=listed(numbers))
 
 
+def gh_time(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def gh_user(login, kind="User"):
+    return {"__typename": kind, "login": login} if login else None
+
+
+_ids = itertools.count(1)
+
+
+def gh_id(prefix):
+    return "%s_%d" % (prefix, next(_ids))
+
+
+def gh_comment(author="anna", ts=NOW - DAY, body="please rename this", kind="User", **more):
+    return {"id": gh_id("C"), "body": body, "createdAt": gh_time(ts), "publishedAt": gh_time(ts), "updatedAt": gh_time(ts),
+            "state": "SUBMITTED", "url": "https://github.com/acme/webshop/pull/7#c", "author": gh_user(author, kind), **more}
+
+
+def gh_review(state="COMMENTED", author="anna", ts=NOW - DAY, body="", kind="User"):
+    return {"id": gh_id("R"), "state": state, "body": body, "submittedAt": None if state == "PENDING" else gh_time(ts),
+            "updatedAt": gh_time(ts), "url": "https://github.com/acme/webshop/pull/7#r", "author": gh_user(author, kind)}
+
+
+def gh_thread(*comments, resolved=False):
+    return {"id": gh_id("T"), "isResolved": resolved, "comments": list(comments)}
+
+
+def gh_request(login="me", kind="User"):
+    """A pending request. A team has no login for the office."""
+    return {"requestedReviewer": {"__typename": kind, **({"login": login} if kind == "User" else {})} if kind else None}
+
+
+def gh_asked(ts, login="me"):
+    return {"__typename": "ReviewRequestedEvent", "createdAt": gh_time(ts), **gh_request(login)}
+
+
+def gh_ready(ts):
+    return {"__typename": "ReadyForReviewEvent", "createdAt": gh_time(ts)}
+
+
+def gh_pull(number=7, author="me", state="OPEN", draft=False, title="Add the basket", requests=(), reviews=(),
+            comments=(), threads=(), events=()):
+    return {"__typename": "PullRequest", "id": gh_id("P"), "number": number, "title": title, "state": state,
+            "isDraft": draft, "url": "https://github.com/acme/webshop/pull/%d" % number, "createdAt": gh_time(NOW - 5 * DAY),
+            "author": gh_user(author), "reviewRequests": list(requests), "reviews": list(reviews), "comments": list(comments),
+            "reviewThreads": list(threads), "timelineItems": list(events)}
+
+
+def gh_issue(number=3, author="anna", assignees=("me",), state="OPEN", title="Search is slow", comments=(),
+             updated=NOW - 60, mentions=False):
+    return {"__typename": "Issue", "id": gh_id("I"), "number": number, "title": title, "issueState": state,
+            "url": "https://github.com/acme/webshop/issues/%d" % number, "createdAt": gh_time(NOW - 5 * DAY),
+            "updatedAt": gh_time(updated), "author": gh_user(author), "assignees": [{"login": a} for a in assignees],
+            "comments": list(comments), "mentions": mentions}
+
+
+class FakeHub:
+    """api.github.com with made-up repositories of "acme": {name: [pull requests and issues]}. It answers the
+    queries of the module and no other text. size: how many things a page of a list holds."""
+
+    def __init__(self, test, repos=None, size=100, login="me"):
+        self.repos, self.size, self.login = repos if repos is not None else {"webshop": []}, size, login
+        self.errors = {}            # name of a query -> (status, answer)
+        self.server = Fake(test, self.answer)
+        self.seen = self.server.seen
+        patch = mock.patch.object(github, "API", self.server.url)
+        patch.start()
+        test.addCleanup(patch.stop)
+
+    def asked(self):
+        """(name of the query, variables) of every request."""
+        return [(next(n for n, q in github.QUERIES.items() if q == sent["query"]), sent["variables"])
+                for _, sent, _ in self.seen]
+
+    def answer(self, path, sent):
+        name = next((n for n, q in github.QUERIES.items() if q == sent["query"]), None)
+        if path != "/graphql" or not name:
+            return 404, {"message": "Not Found"}, {}
+        if name in self.errors:
+            return self.errors[name][0], self.errors[name][1], {}
+        variables = sent["variables"]
+        if name == "viewer":
+            return 200, {"data": {"viewer": {"login": self.login}}}, {}
+        if "." in name:
+            kind, field = name.split(".")
+            node = next(n for n in self.nodes() if n["id"] == variables["id"])
+            return 200, {"data": {"node": {field: self.page(node[field], variables["after"])}}}, {}
+        repo = self.repos.get(variables["name"])
+        if variables["owner"] != "acme" or repo is None:
+            return 200, {"data": {"repository": None}, "errors": [
+                {"type": "NOT_FOUND", "path": ["repository"], "message": "made-up-token-123"}]}, {}
+        if name == "pulls":
+            found = [t for t in repo if t["__typename"] == "PullRequest" and t["state"] == "OPEN"]
+            return 200, {"data": {"repository": {"pullRequests": self.page(found, variables["after"])}}}, {}
+        if name == "issues":
+            found = [t for t in repo if t["__typename"] == "Issue" and self.fits(t, variables["filter"])]
+            return 200, {"data": {"repository": {"issues": self.page(found, variables["after"])}}}, {}
+        found = next((t for t in repo if t["number"] == variables["number"]), None)
+        here = {"nameWithOwner": "acme/" + variables["name"]}
+        data = {"repository": {**here, "issueOrPullRequest": self.shown({**found, "repository": here}) if found else None}}
+        if found:
+            return 200, {"data": data}, {}
+        return 200, {"data": data, "errors": [{"type": "NOT_FOUND", "path": ["repository", "issueOrPullRequest"],
+                                               "message": "made-up-token-123"}]}, {}
+
+    @staticmethod
+    def fits(issue, wanted):
+        if wanted.get("states") and issue["issueState"] not in wanted["states"]:
+            return False
+        if "assignee" in wanted and wanted["assignee"].lower() not in [a["login"].lower() for a in issue["assignees"]]:
+            return False
+        if "createdBy" in wanted and (issue["author"] or {}).get("login", "").lower() != wanted["createdBy"].lower():
+            return False
+        if "since" in wanted and issue["updatedAt"] < wanted["since"]:
+            return False
+        return "mentioned" not in wanted or issue["mentions"]
+
+    def nodes(self):
+        for things in self.repos.values():
+            for thing in things:
+                yield thing
+                yield from thing.get("reviewThreads", ())
+
+    def shown(self, thing):
+        """A node as GitHub gives it: every list is a connection with its first page."""
+        if not isinstance(thing, dict):
+            return thing
+        return {k: self.page(v, None) if isinstance(v, list) else v for k, v in thing.items() if k != "mentions"}
+
+    def page(self, found, after):
+        start = int(after or 0)
+        end = start + self.size
+        return {"nodes": [self.shown(n) for n in found[start:end]],
+                "pageInfo": {"hasNextPage": end < len(found), "endCursor": str(end) if found[start:end] else None}}
+
+
 class SourceTest(CustomerTest):
     def setUp(self):
         super().setUp()
@@ -1101,6 +1250,324 @@ class SourceTest(CustomerTest):
                 return 200, single[iid], {}
             return 404, {"message": "404 Not found"}, {}
         return Fake(self, answer)
+
+    def hub_customer(self, repos=("webshop",), me="me", **more):
+        return {"id": "acme", "me": {"github": me}, "folders": [],
+                "sources": {"github": {"owner": "acme", "repos": list(repos), **more}}}
+
+    def read_hub(self, known=(), position="", now=NOW, **more):
+        return {r["key"]: r for r in github.collect(self.hub_customer(**more), position, now, tuple(known))[0]}
+
+    def run_hub(self, s, fake, **more):
+        """One run with the real GitHub source and the rules: the live items of the rules."""
+        records = list(self.read_hub(self.known(s), **more).values())
+        rules.gone(s, [r for r in records if r["kind"] == "gone"])
+        rules.tickets(s, [r for r in records if r["kind"] == "ticket"], True, NOW, "me")
+        rules.merge_requests(s, [r for r in records if r["kind"] == "mr"], NOW)
+        return [(i["part"], i["group"], i["summary"].split(": ", 1)[1].rsplit(".", 1)[0])
+                for i in self.live(s) if i["state"] != "closed" and i["part"] != "news"]
+
+    def test_github_asks_by_graphql_and_only_reads(self):
+        self.assertEqual(github.API, "https://api.github.com")
+        for name, query in github.QUERIES.items():
+            self.assertTrue(query.startswith("query"), name)
+            self.assertNotIn("mutation", query, name)
+        fake = FakeHub(self, {"web.app": [gh_pull(), gh_issue()]})
+        records = self.read_hub(repos=["web.app", "web.app"])
+        self.assertEqual(sorted(records), ["acme/web.app#3", "acme/web.app#7"])
+        self.assertEqual({path for path, _, _ in fake.seen}, {"/graphql"})
+        self.assertEqual({h["Authorization"] for _, _, h in fake.seen}, {"Bearer " + TOKEN})
+        self.assertEqual([n for n, _ in fake.asked()].count("pulls"), 1, "a repository that is listed twice is read once")
+        self.assertEqual({(v["owner"], v["name"]) for n, v in fake.asked() if n != "viewer"}, {("acme", "web.app")})
+        self.assertNotIn("webshop", "".join(github.QUERIES.values()))
+
+    def test_github_says_what_is_wrong_before_it_asks_anything(self):
+        fake = FakeHub(self)
+        good = {"owner": "acme", "repos": ["webshop"]}
+        for change in ({"owner": ""}, {"owner": "ac/me"}, {"owner": "-acme"}, {"owner": "acme?x"}, {"owner": ["acme"]},
+                       {"repos": []}, {"repos": "webshop"}, {"repos": None}, {"repos": ["a/b"]}, {"repos": [".."]},
+                       {"repos": ["."]}, {"repos": ["web shop"]}, {"repos": [1]}, {"skip_users": "bot"}):
+            customer = {**self.hub_customer(), "sources": {"github": {**good, **change}}}
+            with self.assertRaisesRegex(http.SourceError, r"^GitHub needs sources\.github\.%s" % next(iter(change)), msg=change):
+                github.collect(customer, "", NOW)
+        with self.assertRaisesRegex(http.SourceError, r"needs me\.github"):
+            github.collect({**self.hub_customer(), "me": {}}, "", NOW)
+        self.assertEqual(fake.seen, [])
+
+    def test_github_errors_say_what_to_do_and_quote_nothing(self):
+        fake = FakeHub(self, {"webshop": [gh_pull()]}, login="ME")
+        self.assertTrue(self.read_hub(), "the login is compared without case")
+
+        def says(**more):
+            with self.assertRaises(http.SourceError) as caught:
+                self.read_hub(**more)
+            shown = "".join(traceback.format_exception(type(caught.exception), caught.exception,
+                                                       caught.exception.__traceback__))
+            self.assertNotIn(TOKEN, shown)
+            return str(caught.exception)
+        fake.login = "anna"
+        self.assertEqual(says(), "GitHub did not accept the token as the login of me.github in customer.json")
+        fake.login = "me"
+        fake.errors["viewer"] = 401, {"message": "Bad credentials " + TOKEN}
+        self.assertEqual(says(), "GitHub refused the token, or it has expired (401): make a new one and store it as "
+                                 "agent-office-acme-github")
+        limited = "GitHub is limiting requests"
+        for status, answer in ((403, {"message": TOKEN}), (429, {}),
+                               (200, {"errors": [{"type": "RATE_LIMITED", "message": TOKEN}]}),
+                               (200, {"errors": [{"type": "RATE_LIMIT"}]}),
+                               (200, {"errors": [{"message": "You have exceeded a secondary rate limit. " + TOKEN}]})):
+            fake.errors["viewer"] = status, answer
+            self.assertEqual(says(), limited, answer)
+        fake.errors = {"viewer": (200, {"data": {"viewer": {"login": "me"}}, "errors": [{"message": TOKEN}]})}
+        self.assertEqual(says(), "GitHub gave an error")
+        cannot = ("GitHub cannot read acme/%s: check that the token is for this repository, that it may read pull requests "
+                  "and issues, and that the organisation has approved it")
+        fake.errors = {}
+        self.assertEqual(says(repos=["webshop", "secret"]), cannot % "secret")
+        # what the token may not read, with data beside it
+        denied = {"type": "FORBIDDEN", "path": ["repository", "issues"], "message": TOKEN}
+        fake.errors["issues"] = 200, {"data": {"repository": None}, "errors": [denied]}
+        self.assertEqual(says(), cannot % "webshop")
+        # without an error, and nothing there
+        fake.errors["issues"] = 200, {"data": {"repository": None}}
+        self.assertEqual(says(), cannot % "webshop")
+        # "not found" is only forgiven for the one thing that is read by its number
+        for name in ("pulls", "one"):
+            fake.errors = {name: (200, {"data": {"repository": {}}, "errors": [
+                {"type": "NOT_FOUND", "path": ["repository", "somethingElse"], "message": TOKEN}]})}
+            self.assertEqual(says(), cannot % "webshop")
+        fake.errors = {"one": (200, {"data": {"repository": {}}, "errors": [{"type": "SERVICE_UNAVAILABLE"}]})}
+        self.assertEqual(says(), "GitHub gave an error while it read acme/webshop")
+        fake.errors = {"one": (200, b"<html>" + TOKEN.encode())}
+        self.assertEqual(says(), "GitHub sent an answer that cannot be read, or the request could not be made")
+
+    def test_github_follows_every_page_at_every_level(self):
+        comments = lambda: [gh_comment(body="one?"), gh_comment("ben", body="two?")]
+        pull = gh_pull(requests=[gh_request("anna"), gh_request("ben")], comments=comments(),
+                       reviews=[gh_review(body="three?"), gh_review("APPROVED", "ben", body="four?")],
+                       threads=[gh_thread(*comments()), gh_thread(*comments())])
+        asked = gh_pull(8, "anna", requests=[gh_request("ben"), gh_request()], events=[gh_asked(NOW - 50), gh_asked(NOW - 40)])
+        tickets = [gh_issue(3, assignees=("ben", "me"), comments=comments()), gh_issue(4, comments=comments())]
+        fake = FakeHub(self, {"webshop": [pull, asked] + tickets}, size=1)
+        records = self.read_hub()
+        self.assertEqual(sum(r["kind"] == "message" for r in records.values()), 4 + 4 + 4)
+        self.assertEqual(len(records["acme/webshop#7"]["data"]["open_discussions"]), 3)
+        self.assertEqual((records["acme/webshop#8"]["data"]["reviewer_me"], records["acme/webshop#8"]["data"]["review_asked_at"]),
+                         (True, NOW - 40))
+        self.assertEqual([records["acme/webshop#%d" % n]["data"]["assignee"] for n in (3, 4)], ["me", "me"])
+        self.assertEqual({n for n, _ in fake.asked() if "." in n},
+                         {"PullRequest.reviewRequests", "PullRequest.reviews", "PullRequest.comments",
+                          "PullRequest.reviewThreads", "PullRequest.timelineItems", "PullRequestReviewThread.comments",
+                          "Issue.assignees", "Issue.comments"})
+        self.assertEqual({n for n in github.QUERIES if "." in n}, {n for n, _ in fake.asked() if "." in n})
+        for cursor in ("1", None):          # the same again, or no word where to go on
+            page = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": cursor}}
+            fake.errors["PullRequest.comments"] = 200, {"data": {"node": {"comments": page}}}
+            with self.assertRaisesRegex(http.SourceError, "^GitHub gave the same page of a list twice$"):
+                self.read_hub()
+
+    def test_github_review_asked_of_me(self):
+        s = self.open()
+        pull = gh_pull(author="anna", draft=True, requests=[gh_request()], events=[gh_asked(NOW - 900)])
+        fake = FakeHub(self, {"webshop": [pull]})
+        asked = [("waiting_on_you", "", "review asked")]
+        self.assertEqual(self.run_hub(s, fake), [], "a draft does not ask")
+        pull["isDraft"] = False
+        pull["timelineItems"] = [gh_asked(NOW - 900), gh_ready(NOW - 800)]
+        self.assertEqual(self.run_hub(s, fake), asked)
+        self.assertEqual(s.record("github", "acme/webshop#7")["data"]["review_asked_at"], NOW - 800)
+        first, = self.live(s)
+        self.assertEqual(self.run_hub(s, fake), asked)
+        self.assertEqual(self.live(s), [first], "the same again changes nothing")
+        # what I wrote before I was asked is no answer
+        s.put(rec("acme/webshop#7/comment/a", "acme/webshop#7", NOW - 850, source="github", mine=True))
+        self.assertEqual(rules.own_replies(s, NOW), [])
+        # any review takes me out of the requests, and that answers it
+        pull["reviewRequests"], pull["reviews"] = [], [gh_review("COMMENTED", "me", NOW - 700)]
+        self.assertEqual(self.run_hub(s, fake), [])
+        pull["reviewRequests"] = [gh_request()]
+        pull["timelineItems"] += [gh_asked(NOW - 600)]
+        self.assertEqual(self.run_hub(s, fake), asked, "asked again")
+        s.act(next(i["id"] for i in self.live(s) if i["state"] != "closed"), "done")
+        self.assertEqual(self.run_hub(s, fake), [], "what I marked done stays away")
+        pull["timelineItems"] += [gh_asked(NOW - 500, "ben"), gh_ready(NOW - 400)]
+        self.assertEqual(self.run_hub(s, fake), asked, "published again")
+        # a request to a team that I am in is not one to me, and neither is one to somebody else
+        fake.repos["webshop"] = [gh_pull(9, "anna", requests=[gh_request(kind="Team"), gh_request("ben"), gh_request(kind=None)])]
+        self.assertEqual(self.run_hub(self.open("team"), fake), [])
+        self.assertEqual([n for n, _ in fake.asked()][-2:], ["issues", "issues"], "it was not even read")
+
+    def test_github_on_my_pull_request(self):
+        def mine(skip=(), **more):
+            FakeHub(self, {"webshop": [gh_pull(**more)]})
+            return self.run_hub(self.open("c%d" % len(list(self.base.iterdir()))), None, skip_users=list(skip))
+        comments = [("waiting_on_you", "", "answer the open comments")]
+        changes = [("waiting_on_you", "", "a reviewer waits for your changes")]
+        waits = [("waiting_on_them", "", "waiting for the review")]
+        approved = [("to_do", "in_progress", "approved, not merged yet")]
+        nobody = [("to_do", "in_progress", "no reviewer yet")]
+        anna, my = lambda: gh_comment("anna"), lambda: gh_comment("me", body="done")
+        self.assertEqual(mine(), nobody)
+        self.assertEqual(mine(threads=[gh_thread(my(), anna())]), comments)
+        self.assertEqual(mine(threads=[gh_thread(anna(), my())]), nobody)
+        self.assertEqual(mine(threads=[gh_thread(anna(), resolved=True)]), nobody)
+        self.assertEqual(mine(threads=[gh_thread(gh_comment("linter", kind="Bot"))]), comments)
+        self.assertEqual(mine(threads=[gh_thread(anna(), gh_comment("me", state="PENDING"))]), comments,
+                         "a draft of my answer is no answer")
+        self.assertEqual(mine(threads=[gh_thread(my(), gh_comment("build", body="ok"))], skip=["Build"]), nobody)
+        self.assertEqual(mine(requests=[gh_request("anna")]), waits)
+        self.assertEqual(mine(requests=[gh_request(kind="Team")]), waits)
+        self.assertEqual(mine(requests=[gh_request(kind=None)]), waits, "a team that the token cannot see")
+        self.assertEqual(mine(reviews=[gh_review("COMMENTED")]), waits)
+        self.assertEqual(mine(reviews=[gh_review("COMMENTED", "me")]), nobody, "my answers in threads are reviews too")
+        self.assertEqual(mine(reviews=[gh_review("COMMENTED", "linter", kind="Bot")]), nobody)
+        self.assertEqual(mine(reviews=[gh_review("APPROVED")]), approved)
+        self.assertEqual(mine(reviews=[gh_review("APPROVED")], requests=[gh_request("ben")]), waits)
+        self.assertEqual(mine(reviews=[gh_review("CHANGES_REQUESTED")]), changes)
+        self.assertEqual(mine(reviews=[gh_review("CHANGES_REQUESTED", None), gh_review("APPROVED", "ben")]), changes)
+        self.assertEqual(mine(reviews=[gh_review("CHANGES_REQUESTED", ts=NOW - 90), gh_review("COMMENTED", ts=NOW - 60)]),
+                         changes, "a comment does not take the request back")
+        self.assertEqual(mine(reviews=[gh_review("APPROVED", ts=NOW - 60), gh_review("CHANGES_REQUESTED", ts=NOW - 90)]),
+                         approved, "the latest one counts, in whatever order they come")
+        self.assertEqual(mine(reviews=[gh_review("CHANGES_REQUESTED")], requests=[gh_request("anna")]), waits,
+                         "asked again")
+        self.assertEqual(mine(reviews=[gh_review("DISMISSED")]), nobody)
+        self.assertEqual(mine(draft=True), nobody)
+
+    def test_github_conversation_bots_and_mentions(self):
+        talk = [gh_comment("anna", NOW - 400, "@Me: which date? and @me-too, @me.too, x@me.example"),
+                gh_comment("linter", NOW - 390, "score 7", "Bot"), gh_comment(None, NOW - 380, "@me gone"),
+                gh_comment("build", NOW - 370, "built"), gh_comment("me", NOW - 360, "tomorrow"),
+                gh_comment("ben", NOW - 30 * DAY, "long ago"),
+                gh_comment("ben", NOW - 30 * DAY, "edited", updatedAt=gh_time(NOW - 100))]
+        reviews = [gh_review("COMMENTED", "anna", NOW - 300, "body of a review"), gh_review("APPROVED", "ben", NOW - 200),
+                   gh_review("COMMENTED", "linter", NOW - 200, "a report", "Bot"),
+                   gh_review("PENDING", "me", NOW - 100, "not sent")]
+        notes = [gh_thread(gh_comment("linter", NOW - 250, "@me unused", "Bot"), gh_comment("me", NOW - 240, "kept")),
+                 gh_thread(gh_comment("anna", NOW - 230, "old"), gh_comment("me", NOW - 220, "fixed"), resolved=True)]
+        pull = gh_pull(comments=talk, reviews=reviews, threads=notes, title="Ask @me about @ben")
+        fake = FakeHub(self, {"webshop": [pull]})
+        records = self.read_hub(skip_users=["Build"])
+        record = records.pop("acme/webshop#7")
+        self.assertEqual((record["text"], record["ts"], record["link"]),
+                         ("Ask @you about @ben", NOW - 230, "https://github.com/acme/webshop/pull/7"))
+        shown = sorted((r["ts"] - NOW, r["kind"], r["author"], r["data"]["discussion"].split("_")[0], r["text"])
+                       for r in records.values())
+        self.assertEqual(shown[1:], [
+            (-400, "message", "anna", "conversation", "@you: which date? and @me-too, @me.too, x@me.example"),
+            (-380, "message", "", "conversation", "@you gone"),
+            (-360, "message", "me", "conversation", "tomorrow"),
+            (-300, "message", "anna", "conversation", "body of a review"),
+            (-250, "message", "linter", "T", "@you unused"),
+            (-240, "message", "me", "T", "kept"),
+            (-220, "reply", "me", "T", "fixed")])
+        self.assertEqual(shown[0][4], "edited")
+        self.assertEqual(record["data"]["open_discussions"], sorted(["conversation", notes[0]["id"]]))
+        # the position: only what is new or edited since then, with an hour of overlap; the rest stays as it is
+        later = self.read_hub(position=str(NOW + 3600 - 330), now=NOW + 7200, skip_users=["Build"])
+        self.assertEqual(sorted(r["text"] for r in later.values() if r["data"].get("discussion") == "conversation"),
+                         ["body of a review", "edited"])
+        self.assertEqual(later["acme/webshop#7"]["data"], record["data"])
+        self.assertEqual(later["acme/webshop#7"]["ts"], record["ts"])
+
+    def test_github_conversation_is_answered_in_the_conversation_only(self):
+        s = self.open()
+        question = gh_comment("anna", NOW - 400, "which date?")
+        pull = gh_pull(comments=[question])
+        FakeHub(self, {"webshop": [pull]})
+
+        def read():
+            records = list(self.read_hub().values())
+            rules.merge_requests(s, [r for r in records if r["kind"] == "mr"], NOW)
+            for r in records:
+                if r["kind"] != "mr":
+                    s.put(r)
+            return rules.own_replies(s, NOW)
+        read()
+        asked = [r for r in s.records() if r["text"] == "which date?"]
+        item = s.add_item("waiting_on_you", "Anna asks", asked[0]["thread"], asked)
+        pull["reviewThreads"] = [gh_thread(gh_comment("anna", NOW - 300), gh_comment("me", NOW - 200), resolved=True)]
+        self.assertEqual(read(), [], "a reply in a review thread")
+        pull["reviews"] = [gh_review("COMMENTED", "me", NOW - 100, "on Friday")]
+        self.assertEqual(read(), [item])
+
+    def test_github_issues(self):
+        s = self.open()
+        mine = gh_issue(3, comments=[gh_comment("anna", body="@me when?"), gh_comment("linter", kind="Bot")])
+        made = gh_issue(4, "me", assignees=())
+        named = gh_issue(5, assignees=("ben",), mentions=True)
+        old = gh_issue(6, assignees=(), mentions=True, updated=NOW - 20 * DAY)
+        other = gh_issue(8, assignees=("ben",))
+        closed = gh_issue(9, state="CLOSED")
+        fake = FakeHub(self, {"webshop": [mine, made, named, old, other, closed, gh_pull(10, "anna")]})
+        records = self.read_hub()
+        self.assertEqual(sorted(r["key"] for r in records.values() if r["kind"] == "ticket"),
+                         ["acme/webshop#3", "acme/webshop#4", "acme/webshop#5"])
+        ticket = records["acme/webshop#3"]
+        self.assertEqual((ticket["data"], ticket["link"], ticket["author"], ticket["mine"]),
+                         ({"status": "open", "category": "new", "priority": "", "in_sprint": False, "assignee": "me",
+                           "creator": "anna", "created": NOW - 5 * DAY}, "https://github.com/acme/webshop/issues/3", "anna", False))
+        self.assertEqual([(r["text"], r["thread"]) for r in records.values() if r["kind"] == "message"],
+                         [("@you when?", "acme/webshop#3")])
+        todo = [("to_do", "assigned", "Search is slow"), ("to_do", "created", "Search is slow")]
+        self.assertEqual(sorted(self.run_hub(s, fake)), todo)
+        self.assertEqual(sorted(i["thread"] for i in self.live(s) if i["part"] == "to_do"), ["acme/webshop#3", "acme/webshop#4"])
+        # unassigned: it left the queries, and is read by its number
+        mine["assignees"] = []
+        self.assertEqual(self.run_hub(s, fake), todo[1:])
+        self.assertIn(("one", {"owner": "acme", "name": "webshop", "number": 3}), fake.asked())
+        mine["assignees"] = [{"login": "Me"}]
+        self.assertEqual(sorted(self.run_hub(s, fake)), todo, "assigned again, whatever the case of the login")
+        mine["issueState"] = "CLOSED"
+        self.assertEqual(self.run_hub(s, fake), todo[1:])
+        mine["issueState"] = "OPEN"
+        self.assertEqual(sorted(self.run_hub(s, fake)), todo)
+
+    def test_github_finished_moved_and_deleted(self):
+        for state, known in (("MERGED", "merged"), ("CLOSED", "closed")):
+            s = self.open(known)
+            fake = FakeHub(self, {"webshop": [gh_pull()]})
+            self.assertEqual(len(self.run_hub(s, fake)), 1)
+            fake.repos["webshop"] = [gh_pull(state=state, comments=[gh_comment()])]
+            self.assertEqual(self.run_hub(s, fake), [])
+            self.assertEqual(s.record("github", "acme/webshop#7")["data"]["state"], known)
+            self.assertEqual(len(s.records()), 1, "no comments of a finished one")
+        # deleted or moved away: closed under its old key, whether it was a pull request or an issue
+        s = self.open("gone")
+        fake = FakeHub(self, {"webshop": [gh_pull(), gh_issue()], "api": [gh_issue(11)]})
+        self.assertEqual(len(self.run_hub(s, fake, repos=["webshop", "api"])), 3)
+        moved = fake.repos["webshop"]
+        fake.repos["webshop"] = []
+        self.assertEqual(len(self.run_hub(s, fake, repos=["webshop", "api"])), 1)
+        self.assertEqual({i["thread"] for i in self.live(s) if i["state"] != "closed" and i["part"] != "news"}, {"acme/api#11"})
+        self.assertEqual(s.record("github", "acme/webshop#7")["data"]["state"], "closed")
+        self.assertEqual(s.record("github", "acme/webshop#3")["data"]["category"], "done")
+        self.assertEqual(len(self.run_hub(s, fake, repos=["webshop", "api"])), 1)
+        # and back again
+        fake.repos["webshop"] = moved
+        self.assertEqual(len(self.run_hub(s, fake, repos=["webshop", "api"])), 3)
+        # GitHub can answer with what it moved to
+        fake.errors["one"] = 200, {"data": {"repository": {"nameWithOwner": "acme/webshop", "issueOrPullRequest": {
+            "__typename": "Issue", "number": 3, "repository": {"nameWithOwner": "acme/other"}}}}}
+        fake.repos["webshop"] = []
+        for number in (3, 99):          # another repository, or another number
+            records = github.collect(self.hub_customer(), "", NOW, ("acme/webshop#%d" % number,))[0]
+            self.assertEqual([r["kind"] for r in records], ["gone"])
+        # keys of other sources, and of a repository that is not in the settings, are left alone
+        fake = FakeHub(self)
+        self.assertEqual(github.collect(self.hub_customer(), "", NOW, (
+            "SHOP-1", "acme/webshop!7", "web PR 7", "acme/gone#1", "globex/webshop#1", "41"))[0], [])
+        self.assertEqual([n for n, _ in fake.asked() if n == "one"], [])
+
+    def test_github_builds_links_itself_when_githubs_are_not_its_own(self):
+        pull = gh_pull(comments=[gh_comment(url="https://example.test/x")], threads=[gh_thread(gh_comment(url=None))])
+        pull["url"] = "javascript:alert(1)"
+        ticket = gh_issue()
+        ticket["url"] = "http://github.com/acme/webshop/issues/3"
+        FakeHub(self, {"webshop": [pull, ticket]})
+        records = self.read_hub()
+        self.assertEqual({r["link"] for r in records.values()},
+                         {"https://github.com/acme/webshop/pull/7", "https://github.com/acme/webshop/issues/3"})
 
     def test_http_refuses_another_host_and_redirects(self):
         other = Fake(self, lambda path, query: (200, {}, {}))
@@ -2356,11 +2823,12 @@ class CenterTest(CustomerTest):
         code = {str(p.relative_to(root)): p.read_text(encoding="utf-8")
                 for p in [*root.glob("*.py"), *root.glob("pm/**/*.py"), *root.glob("*.js"), *root.glob("ui/*.js")]}
         for word, files in (("access_token", {"pm/devcenter.py"}), ("tools/call", {"pm/devcenter.py", "pm/http.py"}),
-                            ("refresh_token", {"pm/devcenter.py"}), ("_access", {"pm/devcenter.py"}), ('"Bearer "', {"pm/devcenter.py", "pm/sources/azure.py"})):
+                            ("refresh_token", {"pm/devcenter.py"}), ("_access", {"pm/devcenter.py"}), ('"Bearer "', {"pm/devcenter.py", "pm/sources/azure.py", "pm/sources/github.py"})):
             self.assertEqual({name for name, text in code.items() if word in text}, files, word)
         # nor reads the sign-in: only sources with a key of their own call config.secret, each with a fixed name
         read = {(name, found) for name, text in code.items() for found in re.findall(r"(?<!has_)(?<!save_)(?<!def )\bsecret\((.*?)\)", text)}
-        self.assertEqual(read, {("pm/config.py", "customer, name"), ("pm/devcenter.py", 'customer["id"], SECRET'),
+        self.assertEqual(read, {("pm/sources/github.py", 'customer["id"], config.SECRETS["github"]'),
+                                ("pm/config.py", "customer, name"), ("pm/devcenter.py", 'customer["id"], SECRET'),
                                 *(("pm/sources/%s.py" % name, 'customer["id"], config.SECRETS["%s"]' % name) for name in ("jira", "gitlab", "slack"))})
 
     def test_calls_are_spread_out(self):
@@ -4401,6 +4869,29 @@ class RunTest(CustomerTest):
 
     def live(self):
         return [i for i in self.store().items(math.inf) if i["state"] != "closed"]
+
+    def test_a_second_run_over_the_same_github_data_changes_nothing(self):
+        patch = mock.patch.object(config, "secret", return_value=TOKEN)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.now = NOW
+        FakeHub(self, {"webshop": [
+            gh_pull(comments=[gh_comment(body="which date?")], threads=[gh_thread(gh_comment())]),
+            gh_pull(8, "anna", requests=[gh_request()], events=[gh_asked(NOW - 900)]),
+            gh_issue(comments=[gh_comment(body="@me when?")])]})
+        self.customer(me={"github": "me"}, sources={"github": {"owner": "acme", "repos": ["webshop"]}})
+        collect = {"github": github.collect}
+        seen = []
+        for later in (0, 3600):
+            result = self.run_once(later, sources=collect)
+            self.assertEqual((result["failed"], result["error"], result["judge_error"]), ([], "", ""))
+            s = self.store()
+            seen.append((len(self.asked), [(i["part"], i["summary"], i["state"]) for i in self.live()],
+                         [tuple(r) for r in s.db.execute("SELECT key, hash FROM records ORDER BY key")],
+                         len(s.db.execute("SELECT 1 FROM item_log").fetchall())))
+        self.assertEqual(seen[0], seen[1])
+        self.assertEqual(self.asked[0]["source"], "GitHub")
+        self.assertNotIn(TOKEN, "\n".join(self.store().db.iterdump()))
 
     def test_run_counts_old_items_apart(self):
         s = self.store()

@@ -237,7 +237,7 @@ The page is light or dark as your device is, unless you choose one on the Settin
 ## Customers and follow-ups
 
 Do you work for several customers? Give each one a project manager. It reads that customer's
-tickets, work items, merge requests, pull requests, Slack messages and boards every weekday morning and keeps its list,
+tickets, work items, issues, merge requests, pull requests, Slack messages and boards every weekday morning and keeps its list,
 shown in the Inbox: **Waiting on you**, **To do**, **Waiting on others** and **News**. Without
 customers the Inbox holds only your agents. `python3 server.py demo` shows two made-up ones.
 
@@ -260,8 +260,8 @@ or anywhere else. A changed draft stays in your browser until an hour after its 
 an hour under **Closed by you**, with **Undo**. What a rule closed (you answered, or the ticket
 is finished) stays under **Closed for you** for 7 days. One new reply of yours in a chat closes
 all open questions there, so have a look at that list. A reply that the project manager had
-already read when it listed the question closes nothing. A question in a GitLab discussion or an
-Azure DevOps thread also leaves the list when that is resolved, unless you brought it back with **Undo**. The
+already read when it listed the question closes nothing. A question in a GitLab discussion, an
+Azure DevOps thread or a GitHub review thread also leaves the list when that is resolved, unless you brought it back with **Undo**. The
 end of the list says when each customer was checked, with **Refresh**. A line above the list
 says what went wrong: a source that failed, a check that stopped, messages that are not judged
 yet, and what to do about it. "All clear" shows only when everything was checked since the
@@ -297,10 +297,11 @@ name is `agent-office-<id>-<source>`; the command asks for the token without sho
 
 ```sh
 security add-generic-password -a "$USER" -s agent-office-acme-gitlab -w
+security add-generic-password -a "$USER" -s agent-office-acme-github -w
 security add-generic-password -a "$USER" -s agent-office-acme-composio -w     # for Slack
 ```
 
-A GitLab token needs only `read_api`.
+A GitLab token needs only `read_api`. For GitHub, see **GitHub** below.
 
 That question cuts off what is longer than 128 characters, and Jira Cloud tokens are. Paste this
 line first, then copy the token, then press Enter. It stores what is on the clipboard, prints
@@ -343,6 +344,51 @@ add:
 - On your own pull request, open comments and a vote "waiting for the author" or "rejected" wait on
   you, a reviewer without a vote means you wait on them, and when all have approved it is on your
   to-do list until it is completed.
+
+**GitHub** (pull requests, reviews, review comments and issues of github.com: no CI results,
+Actions, Projects, Discussions or notifications, and no GitHub Enterprise Server). Add the organisation or user that
+owns the repositories, their names, and your login:
+
+```json
+"me": { "github": "<your login>" },
+"sources": { "github": { "owner": "<organisation>", "repos": ["webshop", "api"] } }
+```
+
+- `repos` is required: only these are read. A repository that the token cannot read stops the
+  source with its name, so that the list never says "All clear" about something it did not see.
+- `skip_users` (optional): logins whose comments are left out. Comments of bots in the
+  conversation are left out anyway; their unresolved review comments count.
+
+It needs a **fine-grained personal access token** that can only read:
+
+1. On github.com: your picture, **Settings**, **Developer settings**, **Personal access tokens**,
+   **Fine-grained tokens**, **Generate new token**.
+2. Give it a name, such as "Agent Office", and an **Expiration**.
+3. **Resource owner**: the organisation (the `owner` above), not yourself.
+4. **Repository access**: **Only select repositories**, and pick those of `repos`.
+5. **Permissions**, **Repository permissions**: **Pull requests**: Read-only, **Issues**: Read-only.
+   **Metadata**: Read-only is added by itself. Nothing else.
+6. **Generate token**, copy it, and put it in the Keychain as above
+   (`agent-office-<id>-github`).
+
+- An organisation can require that an owner approves the token. Until then it reads nothing that is
+  private.
+- It expires. The card in Settings then says that the token was refused: make a new one and replace
+  the entry (add `-U` to the command).
+- Do not use a classic token or the login of `gh`: both can write.
+
+What it reads, and when it waits on you:
+
+- The open pull requests that you wrote, and those where your review is asked from you personally.
+  A request to a team that you are in cannot be recognised. Your review is asked until you review,
+  not on a draft, and again when you are asked again or the pull request is published.
+- On your own pull request, an unresolved review thread whose last comment is not yours and a
+  review that asks for changes wait on you; asking that reviewer again passes it back. A pending
+  request means you wait on them. Approved, it is on your to-do list until it is merged.
+- Comments in the conversation and in reviews go to the project manager. Only your later comment in
+  the conversation or in a review answers them, not a reply in a review thread.
+- The open issues that are assigned to you or that you created, and those that mention you and
+  changed since the last check. **Done** takes an item off this list; nothing changes in GitHub.
 
 **Dev Center** (work items, their comments and their open questions) has a sign-in in the browser
 instead of a token that you paste. Add the address of the site, without anything behind it:
@@ -424,6 +470,8 @@ in the file. A new time does not start a second morning check on a day that had 
 - Slack text also passes through Composio.
 - The sign-in of Dev Center goes only to the host of `sources.devcenter.url`. It could change and
   delete there; this code only reads.
+- The GitHub token goes only to `api.github.com`. The office only sends queries, and the token
+  itself cannot write.
 - The token of `az` goes only to the `url` of `sources.azure`, which has to be Azure DevOps. It
   can do there what you can; this code only reads.
 - The push after the morning check holds counts only, also of sources that failed. When both

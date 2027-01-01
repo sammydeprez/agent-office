@@ -117,7 +117,7 @@ def _merge_outcome(data):
     if data.get("vote_against"):        # Azure DevOps: -5 waiting for the author, -10 rejected
         return "waiting_on_you", "", "a reviewer rejected it" if data["vote_against"] <= -10 else "a reviewer waits for your changes"
     if data.get("approved"):
-        return "to_do", "in_progress", "approved, not completed yet"
+        return "to_do", "in_progress", data.get("approved_says", "approved, not completed yet")
     if data["has_reviewer"]:
         return "waiting_on_them", "", "waiting for the review"
     return "to_do", "in_progress", "no reviewer yet"
@@ -170,6 +170,17 @@ def _merge_request(store, r, now):
             item = store.add_item(part, clip("%s: %s. %s" % (r["key"], say, r["text"])), r["thread"], [r],
                                   by="rule", group=group)
             store.update_item(item, "rule", state="open")       # asked again while it was snoozed
+
+
+def gone(store, records) -> None:
+    """What the tracker does not have any more under this key, such as a deleted or moved issue: finished, as
+    a merge request and as a ticket, and its items close."""
+    for r in records:
+        with store.transaction():
+            old = store.record(r["source"], r["key"])
+            if old:
+                store.put({**old, "data": {**old["data"], "state": "closed", "category": "done"}})
+                _close(store, [i for i in _live(store) if i["thread"] == r["thread"]])
 
 
 def asks(store, source, records, read) -> None:
