@@ -2,6 +2,7 @@
 // others write: they go in as text only.
 
 import { h, ago, clock, dayClock, once } from "./dom.js";
+import { markdown } from "./markdown.js";
 
 const HOUR = 3600;
 export const money = v => "$" + (v >= 100 ? Math.round(v) : v.toFixed(2));
@@ -95,9 +96,24 @@ export function createReader(ctx, sender) {
       refresh = null;
       const key = ws.path + "|" + t.id;
       const body = h("div", { class: "body" }, "Loading…");
+      // the reports formatted, or as they were written: the choice is kept in this browser
+      let plain = ctx.prefs.get("plain", "") === "1";
+      const reports = [];                       // [node, file] of each text shown
+      const show = ([node, f]) => {
+        const cut = f.cut ? "… (cut here; the file is longer)" : "";
+        node.replaceChildren(...(plain ? [h("pre", {}, f.text + (cut && "\n" + cut))]
+          : [h("div", { class: "md" }, markdown(f.text)), ...(cut ? [h("p", { class: "mid" }, cut)] : [])]));
+      };
+      const raw = h("button", { type: "button", class: "b", "aria-pressed": String(plain) }, "Plain text");
+      raw.onclick = () => {
+        plain = !plain;
+        ctx.prefs.set("plain", plain ? "1" : "0");
+        raw.setAttribute("aria-pressed", String(plain));
+        reports.forEach(show);
+      };
       talk = ctx.discuss.part({ about: { ticket: { ws: ws.path, id: t.id } }, customer: ws.customer, title: t.id, repos: () => [[ws.path, ws.repo]],
         locked: sender.quiet, moved: sender.moved, shown: () => dlg.open, leave: () => dlg.close() });
-      dlg.replaceChildren(h("div", { class: "bar" }, h("b", {}, `${t.id} · ${titleOf(t)}`), talk.button,
+      dlg.replaceChildren(h("div", { class: "bar" }, h("b", {}, `${t.id} · ${titleOf(t)}`, h("span", { class: "mid" }, where(ws))), talk.button, raw,
         h("button", { type: "button", class: "b", onclick: () => dlg.close() }, "Close")), talk.box, body);
       dlg.dataset.key = key;
       if (!dlg.open) dlg.showModal();
@@ -115,7 +131,11 @@ export function createReader(ctx, sender) {
       const lead = decides && data.files.find(f => f.file === decides.file), brief = data.files.find(f => f.file === "brief.md");
       const others = newest(data.files.filter(f => f !== lead && f !== brief));
       const when = f => h("span", { class: "mid" }, dayClock(f.mtime));
-      const text = f => h("pre", {}, f.text + (f.cut ? "\n… (cut here; the file is longer)" : ""));
+      const text = f => {
+        const one = [h("div", { class: "report" }), f];
+        reports.push(one); show(one);
+        return one[0];
+      };
       const whole = f => [h("h3", {}, f.file, when(f)), text(f)];
       body.replaceChildren(...(lead ? whole(lead) : []), ...form(ws, t, key), ...others.flatMap(whole),
         // the brief is last and folded, unless it is all there is
