@@ -717,6 +717,7 @@ def hours_text(report, names, wanted=None):
     counted = time.strftime("%d %b %H:%M", time.localtime(report["counted"])) if report["counted"] else "never"
     out = [f"Hours per customer, {report['month']} (record from {report['from'] or '-'}, last counted {counted})"]
     out += [hours.problem_text(report)] if report["problem"] else []
+    out += [hours.older_text(report)] if report["older"] else []
     if report["first"]:
         return "\n".join(out + ["No figures yet: the first count is not complete."])
     out += ["Active: an agent itself thinks, writes or runs a tool. Waiting for you, another agent or a timer is left out.",
@@ -3046,9 +3047,9 @@ def make_handler(state: State, tailnet: Tailnet):
                 if not secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token):
                     return self._send(403, b'{"ok":false,"error":"forbidden"}', "application/json")
                 q = urllib.parse.parse_qs(self.path.partition("?")[2], keep_blank_values=True)      # "" is "no customer"
-                month = (q.get("month") or [""])[0]
-                if not re.fullmatch(r"\d{4}-\d{2}", month):
-                    month = time.strftime("%Y-%m")
+                month = (q.get("month") or [""])[0] or time.strftime("%Y-%m")
+                if not hours.is_month(month):
+                    return self._send(400, b'{"error": "There is no such month. A month is written as 2027-01."}', "application/json")
                 if path == "/api/hours":
                     return self._send(200, json.dumps(state.hours(month)).encode(), "application/json")
                 if state.hours(month)["first"]:             # a part would look like the whole
@@ -3700,7 +3701,7 @@ def sign_in(customer, base=pm_config.BASE):
 def hours_command(ap, args, store=None):
     store = store or HOURS_DIR
     month = args.month or time.strftime("%Y-%m")
-    if len(args.what) > 1 or not re.fullmatch(r"\d{4}-\d{2}", month):
+    if len(args.what) > 1 or not hours.is_month(month):
         ap.error("hours takes one customer at most, and a month as 2027-01")
     load_config()
     root = Path(args.root or CONFIG["root"]).expanduser().resolve()

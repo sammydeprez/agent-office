@@ -5,8 +5,8 @@ the time before a message, a question to you, a permission prompt that you answe
 on a timer, and what comes after a session broke off.
 
 What is kept, in hours.db, holds figures, names of customers, repos, tickets, roles and models, and what is needed to
-read only what is new: no text of a message, prompt, command or file, and no path. It only ever grows, so that a day
-stays when its logs are deleted. Each log is taken in with one transaction: a crash loses and doubles nothing.
+read only what is new: no text of a message, prompt, command or file, and no path. A day stays when its logs are
+deleted. Each log is taken in with one transaction: a crash loses and doubles nothing.
 """
 import calendar
 import contextlib
@@ -25,7 +25,6 @@ from pathlib import Path
 DEFINITION = 1          # of "active" and of the other figures; count again under a new number when a rule changes
 TOOL_CAP = 900          # a tool step longer than this counts for this long, and is flagged
 MODEL_LIMIT = 900       # a longer wait for the model is a session that broke off: left out, and counted as such
-KEPT_LOGS = 29          # days of logs that Claude Code surely still has: a new definition covers those fully
 
 # List prices in dollars per million tokens: (input, output, cache read, 5-minute cache write, 1-hour cache write).
 # As on PRICES_OF at platform.claude.com/docs/en/about-claude/pricing and developers.openai.com/api/docs/pricing.
@@ -62,7 +61,9 @@ create table if not exists spans (def, day, customer, a real, b real);
 create index if not exists spans_day on spans (def, day, customer);
 create table if not exists typed (def, day, customer, n integer, primary key (def, day, customer));
 create table if not exists seen (def, k blob, primary key (def, k)) without rowid;
-create table if not exists files (def, k blob, size integer, mtime real, pos integer, head blob, state text, primary key (def, k));
+create table if not exists files (def, k blob, size integer, mtime real, pos integer, head blob, state text, ino integer, primary key (def, k));
+create table if not exists gave (def, day, k blob, primary key (def, day, k)) without rowid;
+create table if not exists held (def, w blob, k blob, step text, done integer not null default 0);
 create table if not exists meta (k primary key, v);
 """
 
@@ -75,11 +76,14 @@ SETUP = ("session_context", "prompt_snapshot", "instructions")      # written wh
 _AT = (r"""(?:^|[;&|(\n]\s*|\bcmd["']?\s*:\s*["'`]\s*|\b(?:ba|z|da)?sh\s+-[a-z]*c\s+\\?["']\s*)(?:(?:do|then)\s+)?"""
        r"""(?:\w+=\S+\s+)*(?:timeout\s+\S+\s+)?""")
 _BREAK = r"(?:;|\n|\\n)"                                                 # also as Codex writes a new line inside its code
-_IN_LOOP = r"(?:(?!" + _BREAK + r"\s*done\b)[\s\S]){0,600}?"
+_HEADER = r"(?:(?!" + _BREAK + r"\s*done\b)[\s\S]){0,600}?"
 WAITS = re.compile(_AT + r"(?:hc\s+wait\b|hc\s+run\b(?![^;&|\n]*--bg)|gh\s+(?:run\s+watch\b|pr\s+checks\b[^;&|\n]*--watch)|"
                          r"glab\s+ci\s+status\b[^;&|\n]*--live|codex\s+exec\b|claude\s+-p\b)")
-LOOP = re.compile(_AT + r"(?:for|until|while)\b" + _IN_LOOP + _BREAK + r"\s*(?=do\b)" + _IN_LOOP +
-                  r"(?:[;&|\n({]|\\n|\bdo|\bthen)\s*sleep\s")
+LOOP = re.compile(_AT + r"(?:for|until|while)\b" + _HEADER + _BREAK + r"\s*(?=do\b)")
+# what is looked for inside a loop: a loop in it opening, one closing, or a sleep
+IN_LOOP = re.compile(r"(?P<open>" + _BREAK + r"\s*(?=do\b))|"
+                     r"(?P<close>(?:(?:;|&|\n|\\n|\)|\})\s*|(?:(?<=done)|(?<=fi)|(?<=esac))\s+)done\b)|"
+                     r"(?:[;&|\n({]|\\n|\bdo|\bthen)\s*sleep\s")
 SLEEPS = re.compile(_AT + r"(?:do\s+|then\s+)?sleep\s+([0-9.]+)([smh]?)")
 BRIEF = re.compile(r"""([^\s"'`()<>\[\]=:,]*)\.agent-work/(?:tickets|archive)/([A-Za-z0-9][A-Za-z0-9._-]*)/""")
 
@@ -108,6 +112,10 @@ def _by_day(a, b):
         a = end
 
 
+def is_month(text):
+    return bool(re.fullmatch(r"20\d\d-(0[1-9]|1[0-2])", text))
+
+
 def _slug(text):
     return re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-")
 
@@ -134,6 +142,19 @@ def price_of(row):
     return None if price is None else sum(row[n] * p for n, p in zip(TOKENS, price)) / 1e6
 
 
+def sleeps_in_loop(command):
+    """Whether a loop sleeps: itself or a loop in it, between its do and the done of the same depth."""
+    for loop in LOOP.finditer(command):
+        depth = 1
+        for found in IN_LOOP.finditer(command, loop.end()):
+            if not found.lastgroup:
+                return True
+            depth += 1 if found.lastgroup == "open" else -1
+            if not depth:
+                break
+    return False
+
+
 def how_waits(name, given):
     """What a tool call waits for: "skip" for you, another agent or a timer as a whole, else the seconds it sleeps."""
     if name in QUESTIONS_TO_YOU or name in WAITING_TOOLS:
@@ -142,7 +163,7 @@ def how_waits(name, given):
     if not isinstance(command, str) or not ("sleep" in command or "wait" in command or "watch" in command or "--live" in command
                                              or "hc " in command or "codex" in command or "claude" in command):
         return 0
-    if WAITS.search(command) or "sleep" in command and LOOP.search(command):
+    if WAITS.search(command) or "sleep" in command and sleeps_in_loop(command):
         return "skip"
     return sum(float(n.rstrip(".") or 0) * {"m": 60, "h": 3600}.get(unit, 1) for n, unit in SLEEPS.findall(command) if n.count(".") < 2)
 
@@ -170,13 +191,20 @@ def _mark(name, given):
     return [str(name), len(text), _hash(text).hex() if len(text) >= 8 else ""]
 
 
-def _tied(window, st, mark):
-    """Whether a prompt is surely about this step: its command is on the screen, or the hook named this session."""
-    _, _, _, address, screen = window
+def _seen(window, st, cwd_key, a, b):
+    """Whether a prompt can be about the step a to b: it was open while the step ran, in its session where the record
+    has one, else in its folder."""
+    cwd, asked, answered, session, _ = window
+    return a <= asked + 5 and b >= answered - 5 and (str(st["session"])[:8] == session if session else cwd == cwd_key)
+
+
+def _fits(window, mark):
+    """Whether what is on the screen is this step: its command; where the session is known, also its tool's name."""
+    _, _, _, session, screen = window
     name, size, command = mark
     if command and any(_hash(screen[i:i + size]).hex() == command for i in range(len(screen) - size + 1)):
         return True
-    return st.get("main", True) and address == str(st["agent"])[:8] and _squeeze(name) in screen
+    return bool(session and name) and _squeeze(name) in screen
 
 
 class Places:
@@ -255,14 +283,20 @@ class Places:
         return None, ""
 
     def __call__(self, cwd):
-        """(customer, repo, ticket, the hashes of the folders that the step lies in)."""
+        """(customer, repo, ticket) of a folder."""
         if cwd not in self.memo:
-            lineage = set()
-            if cwd:
-                for folder in (Path(cwd), self.main_folder(cwd)):
-                    lineage.update(_hash(f).hex() for f in (folder, *folder.parents))
-            self.memo[cwd] = (*self._place(cwd), sorted(lineage))
+            self.memo[cwd] = self._place(cwd)
         return self.memo[cwd]
+
+    def said(self, text):
+        """[customer, ticket] of each ticket that a description names and that only one workspace of that customer has.
+        A name of one plain word, such as "review", is a word that a description may use for itself."""
+        found = []
+        for ticket, folders in self.workspaces().items():
+            if len(ticket) >= 4 and not ticket.isalpha() and re.search(rf"(?<![\w-]){re.escape(ticket)}(?![\w-])", text):
+                owners = [self(str(folder))[0] for folder in folders]
+                found += [[customer, ticket] for customer in set(owners) if owners.count(customer) == 1]
+        return sorted(found)
 
     def _place(self, cwd):
         if not cwd:
@@ -304,23 +338,31 @@ class Counter:
         self.clear()
 
     def clear(self):
-        self.rows, self.spans, self.typed = {}, {}, {}
+        self.rows, self.spans, self.typed, self.holds = {}, {}, {}, []
 
     # ----- what a step adds -----
 
     def new(self, *parts):
         return self.db.execute("insert or ignore into seen values (?, ?)", (DEFINITION, _hash(*parts))).rowcount == 1
 
-    def add(self, st, at, place, model, **figures):
-        customer, repo, ticket, lineage = place
+    def ticket(self, st, place):
+        """(customer, repo, ticket) of a step of this agent. The folder names the ticket, else the brief that the agent
+        got, else its description: each for the customer of that ticket's workspace only."""
+        customer, repo, ticket = place
         if not ticket:
-            here = {t for workspace, t in st["tickets"] if workspace in lineage}
+            here = {t for c, t in st.get("briefs") or st.get("said") or [] if c == customer}
             ticket = here.pop() if len(here) == 1 else ""
-        row = self.rows.setdefault((DEFINITION, _day(at), customer, repo, ticket, st["tool"], st["role"], model or ""), dict.fromkeys(FIGURES, 0))
+        return customer, repo, ticket
+
+    def add(self, st, at, place, model, **figures):
+        customer, repo, ticket = self.ticket(st, place)
+        key = (DEFINITION, _day(at), customer, repo, ticket, st["tool"], st["role"], model or "")
+        row = self.rows.setdefault(key, dict.fromkeys(FIGURES, 0))
         for name, value in figures.items():
             row[name] += value
         if self.new("run", st["agent"], customer):
             row["runs"] += 1
+        return key
 
     def work(self, st, a, b, place, model, kind, capped=False):
         """a to b was active: "model" or "tool" time."""
@@ -329,8 +371,8 @@ class Counter:
             self.spans.setdefault((day, place[0]), []).append((x, y))
 
     def brief(self, st, text, cwd):
-        """The first message of an agent that another one sent: the ticket whose folder it names, in that workspace."""
-        found = {tuple(x) for x in st["tickets"]}
+        """The first message of an agent that another one sent: the ticket whose folder it names, of that customer."""
+        found = {tuple(x) for x in st["briefs"]}
         for prefix, ticket in BRIEF.findall(text):
             if prefix.startswith(("/", "~")):
                 folder = Path(os.path.expanduser(prefix))
@@ -339,24 +381,47 @@ class Counter:
             else:
                 continue
             if any((folder / ".agent-work" / part / ticket).is_dir() for part in ("tickets", "archive")):
-                found.add((_hash(folder).hex(), ticket))
-        st["tickets"] = sorted(map(list, found))
+                found.add((self.places(str(folder))[0], ticket))
+        st["briefs"] = sorted(map(list, found))
 
-    def tool_step(self, st, a, b, place, model, waits, mark, cwd_key):
-        if waits == "skip":
-            return
-        # prompts that the office saw in this folder while the step ran: a tied one drops it, as you answered by hand
-        seen = [w for w in self.windows if w[0] == cwd_key and a <= w[1] + 5 and b >= w[2] - 5]
-        if any(_tied(w, st, mark) for w in seen):
-            return
-        if seen:
-            self.add(st, a, place, model, unsure=1)
-        capped = b - a - waits > TOOL_CAP
+    def tool_step(self, st, a, b, place, model, waits, mark, cwd_key, by_hand=False):
+        counted = waits != "skip" and not by_hand
+        capped, start, end = b - a - (waits if counted else 0) > TOOL_CAP, a, b
         if capped:
             end = a + TOOL_CAP
-        else:
-            a, end = min(b, a + waits), b
-        self.work(st, a, end, place, model, "tool", capped)
+        elif counted:
+            start = min(b, a + waits)
+        # prompts that the office saw while the step ran. A step that fits one is held back until all logs are read:
+        # only when it is the one step that fits, you answered that prompt for it
+        seen = [w for w in self.windows if _seen(w, st, cwd_key, a, b)]
+        fit = next((w for w in seen if _fits(w, mark)), None)
+        if fit:
+            step = [{k: st.get(k) for k in ("tool", "role", "agent", "briefs", "said")}, start, end, place, model, capped]
+            self.holds.append((_hash(*fit), json.dumps(step) if counted else None))
+        elif counted:
+            if seen:
+                self.add(st, a, place, model, unsure=1)
+            self.work(st, start, end, place, model, "tool", capped)
+
+    def release(self):
+        """Where two steps or more fit one prompt, it is not sure which was meant: nothing is taken out for it."""
+        twice = "w in (select w from held where def = ? group by w having count(*) > 1)"
+        self.clear()
+        self.db.execute("begin immediate")
+        try:
+            held = self.db.execute(f"select k, step from held where def = ? and not done and step is not null and {twice}",
+                                   (DEFINITION, DEFINITION)).fetchall()
+            for key, step in held:
+                st, a, b, place, model, capped = json.loads(step)
+                self.add(st, a, place, model, unsure=1)
+                self.work(st, a, b, place, model, "tool", capped)
+                self.write(key)
+                self.clear()
+            self.db.execute(f"update held set done = 1 where def = ? and {twice}", (DEFINITION, DEFINITION))
+            self.db.execute("commit")
+        except BaseException:
+            self.db.execute("rollback")
+            raise
 
     # ----- the logs -----
 
@@ -413,8 +478,8 @@ class Counter:
         elif results:
             waits, model, mark = st["tools"].pop(results[0].get("tool_use_id"), [0, "", ["", 0, ""]])
             by_hand = str((d.get("permissionDecision") or {}).get("source", "")).startswith("user") or d.get("toolDenialKind") == "user-rejected"
-            if new and last is not None and at > last and not by_hand:
-                self.tool_step(st, last, at, place, model, waits, mark, _hash(cwd))
+            if new and last is not None and at > last:
+                self.tool_step(st, last, at, place, model, waits, mark, _hash(cwd), by_hand)
             st.update(mid=None, end=bool(d.get("toolEndsTurn")), setup=None)
         else:                                   # a message: what came before it was waiting
             text = _text(content)
@@ -435,7 +500,7 @@ class Counter:
         kind, sub = d.get("type"), payload.get("type")
         if kind in ("session_meta", "turn_context"):
             if kind == "session_meta":
-                st["agent"] = payload.get("session_id") or payload.get("id") or st["agent"]
+                st["agent"] = st["session"] = payload.get("session_id") or payload.get("id") or st["agent"]
             if payload.get("cwd"):
                 st["place"], st["cwd"] = list(self.places(payload["cwd"])), _hash(payload["cwd"]).hex()
                 self.folders[st["agent"]] = payload["cwd"]
@@ -444,19 +509,30 @@ class Counter:
             return
         place = tuple(st["place"])
         if kind == "token_usage_record":
-            usage = payload.get("usage") or {}
-            # an older form of Codex writes token_count only; when that of this request came first, it is counted
-            st["records"], before = True, st.pop("snapshot", None)
-            if self.new("message", payload.get("response_id") or (st["agent"], d.get("timestamp"))) and before != _usage(usage):
-                self.codex_tokens(st, at, place, payload.get("model") or st["model"], usage)
+            # a rollout with these never uses token_count: what was taken from that goes out again
+            for row, used in st.pop("counted", []):
+                figures = self.rows.setdefault(tuple(row), dict.fromkeys(FIGURES, 0))
+                for name, value in used.items():
+                    figures[name] -= value
+            st["records"] = True
+            if self.new("message", payload.get("response_id") or (st["agent"], d.get("timestamp"))):
+                self.codex_tokens(st, at, place, payload.get("model") or st["model"], payload.get("usage") or {})
             return
         if kind == "event_msg" and sub == "token_count":
             info = payload.get("info") or {}
-            total, usage = info.get("total_token_usage"), info.get("last_token_usage")
-            # the same snapshot is written again and again
-            if not st.get("records") and total and usage and self.new("count", json.dumps([total, usage], sort_keys=True)):
-                st["snapshot"] = _usage(usage)
-                self.codex_tokens(st, at, place, st["model"], usage)
+            total, last = info.get("total_token_usage"), info.get("last_token_usage")
+            before = st.get("total")
+            # an older form of Codex has only the total of the session, written again and again: what it rose by
+            if st.get("records") or not total or total == before:
+                return
+            st["total"] = total
+            # a fork carries the totals it started from: those are counted with the session they come from
+            if self.new("count", json.dumps([total, last], sort_keys=True)):
+                rose = [max(0, a - b) for a, b in zip(_usage(total), _usage(before or {}))]
+                used = dict(zip(("input", "cache_read", "cache_write_5m", "output"), rose), cache_write_1h=0)
+                tier = dict(zip(("input", "cache_read", "cache_write_5m", "output"), _usage(last or {})), cache_write_1h=0)
+                row = self.add(st, at, place, _priced_as(st["model"], tier), **used)
+                st.setdefault("counted", []).append((row, used))
             return
         if kind == "event_msg":
             if sub == "task_started":
@@ -508,7 +584,8 @@ class Counter:
 
     # ----- writing -----
 
-    def save(self, key, size, mtime, pos, head, state):
+    def write(self, key):
+        """Puts what was counted from one log into the database."""
         db = self.db
         columns = KEY + FIGURES
         db.executemany(f"insert into rows ({', '.join(columns)}) values ({', '.join('?' * len(columns))}) on conflict ({', '.join(KEY)}) "
@@ -527,15 +604,24 @@ class Counter:
             db.executemany("insert into spans values (?, ?, ?, ?, ?)", [where + (a, b) for a, b in merged])
         db.executemany("insert into typed values (?, ?, ?, ?) on conflict (def, day, customer) do update set n = n + excluded.n",
                        [(DEFINITION, day, customer, n) for (day, customer), n in self.typed.items()])
-        db.execute("insert or replace into files values (?, ?, ?, ?, ?, ?, ?)", (DEFINITION, key, size, mtime, pos, head, json.dumps(state)))
+        db.executemany("insert or ignore into gave values (?, ?, ?)",
+                       [(DEFINITION, day, key) for day in {k[1] for k in self.rows} | {day for day, _ in self.typed}])
+        db.executemany("insert into held (def, w, k, step) values (?, ?, ?, ?)", [(DEFINITION, w, key, step) for w, step in self.holds])
+
+    def save(self, key, size, mtime, pos, head, state, ino):
+        self.write(key)
+        self.db.execute("insert or replace into files values (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (DEFINITION, key, size, mtime, pos, head, json.dumps(state), ino))
 
     def take_in(self, path, start, feed):
         """What is new in one log. start() gives the state of a log that was not read yet."""
         key = _hash("file", path)
         try:
             stat = path.stat()
-            known = self.db.execute("select size, mtime, pos, head, state from files where def = ? and k = ?", (DEFINITION, key)).fetchone()
-            if known and (known[0], known[1]) == (stat.st_size, stat.st_mtime):
+            known = self.db.execute("select size, mtime, pos, head, state, ino from files where def = ? and k = ?", (DEFINITION, key)).fetchone()
+            # the same file, size and time: not opened. A rewrite in place that keeps the last line that was taken
+            # goes unseen, also when it grew: these logs are only added to
+            if known and (known[5], known[0], known[1]) == (stat.st_ino, stat.st_size, stat.st_mtime):
                 return 0
             fh = path.open("rb")
         except OSError:
@@ -565,7 +651,7 @@ class Counter:
                             feed(state, d)
                     except (ValueError, AttributeError, TypeError, KeyError, RecursionError):
                         continue
-                self.save(key, stat.st_size, stat.st_mtime, pos, mark(pos, state.get("tail", 0)), state)
+                self.save(key, stat.st_size, stat.st_mtime, pos, mark(pos, state.get("tail", 0)), state, identity)
                 self.db.execute("commit")
             except BaseException:
                 self.db.execute("rollback")
@@ -580,8 +666,9 @@ def _text(content):
 
 
 def _windows(path):
-    """(folder, from, to, address, screen) of the prompts that the office saw stop an agent. The folder as a hash, as the
-    states keep it. The screen is only looked at, never kept."""
+    """(folder, from, to, session, screen) of the prompts that the office saw stop an agent. The folder as a hash, as the
+    states keep it. The session is "" when the office saw a terminal: it knows one by its address only when a hook told
+    it (viewOnly). The screen is only looked at, never kept."""
     found = []
     try:
         lines = Path(path).read_text(errors="replace").splitlines() if path else []
@@ -591,7 +678,8 @@ def _windows(path):
         try:
             q = json.loads(line)
             if q["kind"] == "blocked" and q["status"] in ("answered", "closed") and q["cwd"]:
-                found.append((_hash(q["cwd"]), float(q["askedAt"]), float(q["answeredAt"]), q.get("address"), _squeeze(q.get("screen") or "")))
+                session = str(q.get("address") or "") if q.get("viewOnly") else ""
+                found.append((_hash(q["cwd"]), float(q["askedAt"]), float(q["answeredAt"]), session, _squeeze(q.get("screen") or "")))
         except (ValueError, KeyError, TypeError):
             continue
     return found
@@ -632,9 +720,6 @@ def count(store, root, configs, customer_of, claude, codex, questions=None, now=
                 _meta(db, "stopped", json.dumps({"at": now, "who": list(broken)}) if broken else None)
                 if broken:
                     return {"files": 0, "read": 0, "stopped": list(broken)}
-                if not db.execute("select 1 from meta where k = ?", (f"whole_from {DEFINITION}",)).fetchone():
-                    first = not db.execute("select 1 from meta where k like 'whole_from %'").fetchone()
-                    db.execute("insert into meta values (?, ?)", (f"whole_from {DEFINITION}", "" if first else _day(now - KEPT_LOGS * 86400)))
                 _meta(db, "run", now)
                 try:
                     done = _count(db, Places(root, configs, customer_of), claude, Path(codex), questions)
@@ -663,39 +748,46 @@ def _count(db, places, claude, codex, questions):
         done["read"] += read
 
     def state(**more):
-        return {"t": None, "mid": None, "end": False, "setup": None, "tools": {}, "heard": False, "tickets": [], "tail": 0, **more}
+        return {"t": None, "mid": None, "end": False, "setup": None, "tools": {}, "heard": False, "briefs": [], "said": [], "tail": 0,
+                **more}
     # the sessions first: a forked agent carries a copy of its session's lines, and they are the session's
     for path in sorted(claude.glob("*/*.jsonl")):
-        take(path, lambda: state(tool="Claude Code", role="main session", agent=path.stem, main=True), counter.claude)
+        take(path, lambda: state(tool="Claude Code", role="main session", agent=path.stem, session=path.stem, main=True), counter.claude)
     for path in sorted(claude.glob("*/*/subagents/**/*.jsonl")):
         def start():
             try:
                 meta = json.loads(path.with_suffix(".meta.json").read_text())
             except (OSError, ValueError):
                 meta = {}
-            said = str(meta.get("description") or "")
-            named = [[_hash(folder).hex(), t] for t, folders in places.workspaces().items()
-                     if len(t) >= 4 and re.search(rf"(?<![\w-]){re.escape(t)}(?![\w-])", said) for folder in folders]
-            return state(tool="Claude Code", role=str(meta.get("agentType") or "agent"), agent=path.stem, main=False, tickets=sorted(named))
+            # it belongs to the session whose folder it is in
+            return state(tool="Claude Code", role=str(meta.get("agentType") or "agent"), agent=path.stem, main=False,
+                         session=path.relative_to(claude).parts[1], said=places.said(str(meta.get("description") or "")))
         take(path, start, counter.claude)
     for path in sorted(codex.rglob("*.jsonl")):
-        take(path, lambda: state(tool="Codex", role="codex", main=True, agent=path.stem, model="", place=["", "", "", []], cwd="",
-                                 waiting=False), counter.codex)
+        take(path, lambda: state(tool="Codex", role="codex", main=True, agent=path.stem, session=path.stem, model="",
+                                 place=["", "", ""], cwd="", waiting=False), counter.codex)
+    counter.release()
     return done
 
 
 # ----- what is shown -----
 
 def _chosen(db):
-    """{day: the definition whose figures count for it}: the newest that was counted completely and covers the day
-    whole, else the oldest that has it."""
+    """{day: the definition whose figures count for it}. A newer definition, once counted completely, replaces a day
+    only when every log that gave to it was counted again, as far as it had been: else the day stays as it was."""
     meta = dict(db.execute("select k, v from meta"))
-    complete = {int(k.split()[1]) for k in meta if str(k).startswith("complete ")}
+    complete = sorted(int(k.split()[1]) for k in meta if str(k).startswith("complete "))
     days = {}
     for d, day in db.execute("select def, day from rows union select def, day from typed"):
         if d in complete:
-            days.setdefault(day, []).append(d)
-    return {day: max([d for d in found if day >= meta.get(f"whole_from {d}", "")] or [min(found)]) for day, found in days.items()}
+            days[day] = min(d, days.get(day, d))
+    lost = ("select 1 from gave g join files o on o.def = g.def and o.k = g.k left join files n on n.def = ? and n.k = g.k "
+            "where g.def = ? and g.day = ? and (n.k is null or n.pos < o.pos) limit 1")
+    for day in days:
+        for d in complete:
+            if d > days[day] and not db.execute(lost, (d, days[day], day)).fetchone():
+                days[day] = d
+    return days
 
 
 def _counting(store):
@@ -728,9 +820,10 @@ def _state(store, meta):
 
 
 def _read(store, month):
-    """(rows as dicts, {(day, customer): [clock seconds, typed]}, all days, what is kept under meta) of a month."""
+    """(rows as dicts, {(day, customer): [clock seconds, typed]}, {day: definition} of all days, what is kept under
+    meta) of a month."""
     if not (Path(store) / "hours.db").is_file():
-        return [], {}, [], {}
+        return [], {}, {}, {}
     with contextlib.closing(_open(store)) as db:
         db.execute("begin")                  # one moment, while a count may be writing
         chosen = _chosen(db)
@@ -744,7 +837,7 @@ def _read(store, month):
             for d, day, customer, value in db.execute(query, (month + "%",)):
                 if mine(d, day):
                     days.setdefault((day, customer), [0, 0])[place] = value
-        return rows, days, sorted(chosen), dict(db.execute("select k, v from meta"))
+        return rows, days, dict(sorted(chosen.items())), dict(db.execute("select k, v from meta"))
 
 
 def _recorded(month, all_days, counted):
@@ -753,7 +846,7 @@ def _recorded(month, all_days, counted):
         return None, False
     start = date.fromisoformat(month + "-01")
     end = (start + timedelta(days=31)).replace(day=1) - timedelta(days=1)
-    first, last = max(start.isoformat(), all_days[0]), min(end.isoformat(), _day(counted))
+    first, last = max(start.isoformat(), next(iter(all_days))), min(end.isoformat(), _day(counted))
     if first > last:
         return None, False
     # the day of the count itself is not over
@@ -806,6 +899,7 @@ def report(store, month):
     """The month per customer, the most active first, with its agents and tickets. While no count is complete there are
     no figures: a part would look like the whole."""
     rows, days, all_days, meta = _read(store, month)
+    old = [d for day, d in all_days.items() if day.startswith(month) and d != DEFINITION]
     first, running, problem = _state(store, meta)
     counted = meta.get("counted")
     recorded, partial = _recorded(month, all_days, counted)
@@ -850,8 +944,8 @@ def report(store, month):
         for parts in (c["agents"], c["tickets"]):
             for part, minutes in zip(parts, _minutes([x["active"] for x in parts], c["min"])):
                 part["min"] = minutes
-    return {"month": month, "months": sorted({d[:7] for d in all_days}, reverse=True), "from": all_days[0] if all_days else None,
-            "counted": counted, "definition": DEFINITION, "first": first, "running": running, "problem": problem,
+    return {"month": month, "months": sorted({d[:7] for d in all_days}, reverse=True), "from": next(iter(all_days), None),
+            "counted": counted, "definition": DEFINITION, "older": {"days": len(old), "definitions": sorted(set(old))} if old else None, "first": first, "running": running, "problem": problem,
             "recorded": recorded, "partial": partial, "pricesOf": PRICES_OF,
             "customers": sorted(customers.values(), key=lambda c: (-c["active"], c["customer"]))}
 
@@ -865,7 +959,18 @@ def problem_text(report):
     if p["kind"] == "stopped":
         what = "the customers folder" if p["who"][0].startswith("(") else f"the customer.json of {', '.join(p['who'])}"
         return f"Counting stopped at {at}: {what} cannot be read. Correct that; the next count takes up everything since."
+    if report["first"]:
+        return f"The first count, of {at}, failed ({p['why']}). There are no figures yet."
     return f"The count of {at} failed ({p['why']}). What came after the last complete count is missing."
+
+
+def older_text(report):
+    """Which days of the month an earlier rule still counts, or an empty string."""
+    old = report["older"]
+    if not old:
+        return ""
+    return (f"{old['days']} day{' is' if old['days'] == 1 else 's are'} counted by an earlier rule (definition "
+            f"{', '.join(map(str, old['definitions']))}). A day keeps it while not every log of it was counted again.")
 
 
 def csv_text(store, month, customer=None):
@@ -892,9 +997,8 @@ def csv_text(store, month, customer=None):
         writer.writerow((r["day"], safe(r["customer"] or "no customer"), safe(r["repo"]), safe(r["ticket"]), r["tool"], safe(r["role"]),
                          safe(r["model"]), *figures, "", "", "" if usd is None else round(usd, 6), "no" if usd is None else "yes",
                          int(sum(r[n] for n in TOKENS)) if usd is None else 0, *recorded, r["def"]))
-    chosen = {r["day"]: r["def"] for r in rows}
     for (day, cid), (clock, typed) in sorted(days.items()):
         if wanted(cid):
             writer.writerow((day, safe(cid or "no customer"), "", "", "", "all agents, whole day", "", *[""] * len(columns),
-                             round(clock, 1), int(typed), "", "", "", *recorded, chosen.get(day, DEFINITION)))
+                             round(clock, 1), int(typed), "", "", "", *recorded, all_days[day]))
     return out.getvalue()

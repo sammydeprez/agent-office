@@ -188,18 +188,22 @@ Nothing is sent anywhere by itself.
   than 15 minutes counts for 15; a wait for the model longer than that is left out. Both
   are counted and shown.
 - A command that sleeps counts without the seconds it sleeps. One that only waits (`for`,
-  `while` or `until` with a `sleep` inside, also inside `bash -c`, `hc wait`, `gh run watch`,
-  a foreground agent) does not count at all.
+  `while` or `until` with a `sleep` inside, also in a loop within it or inside `bash -c`,
+  `hc wait`, `gh run watch`, a foreground agent) does not count at all.
 - A permission prompt leaves out the whole tool step it was about, also the time in which
-  the tool then ran: the log does not say when you answered. It is tied to a step by the
-  command on the prompt or by the session that asked. A prompt that cannot be tied takes
-  out nothing; the row says how many steps had one nearby.
+  the tool then ran: the log does not say when you answered. Where the office knows which
+  session asked (a hook told it), only a step of that session can be meant; where it only
+  saw a terminal, the command on the prompt decides. Nothing is taken out unless exactly one
+  step fits; the row says how many steps had such a prompt nearby.
 - **Clock** is the time in which at least one agent was active: agents side by side count
   once. **Messages** are what you typed in Claude Code, not what you typed in Codex or
   answered on a prompt.
 - A step belongs to the customer of its folder. A ticket is named only when that is
-  certain: a folder or worktree named after it, or the brief or description that an agent
-  was started with, in the workspace of that brief. The rest is "no ticket".
+  certain: a folder or worktree named after it, or the brief that an agent was started
+  with, else its description. That goes with the agent through every folder of the customer
+  whose workspace has the ticket, never to another customer; a description counts only when
+  one workspace of that customer has the ticket, and not for a ticket named with one plain
+  word (`review`), which a description may just use. The rest is "no ticket".
 - A worktree belongs to the customer of its repo, also when it lies in a folder that
   another customer's settings list.
 - The time in which Claude Code compacts a conversation is left out.
@@ -219,8 +223,10 @@ only".
 If a `customer.json` cannot be read, nothing is counted, so that no time goes under another
 name. A count that stopped or failed is said with its time, on the page and by the command
 (with `--csv` on stderr, and the command then fails); the next count takes it all up. While
-the first count goes on there are no figures and no CSV, and after a change of the rules the
-earlier figures stay until the new count is complete.
+the first count goes on there are no figures and no CSV. After a change of the rules a day
+is counted again only when every log that gave to it is still there, and only once the new
+count is complete; else the day stays as it was, and the page and CSV say by which
+definition it was counted.
 
 The office counts at its start and then every hour, in a process of its own at low
 priority, and reads only what is new in `~/.claude/projects` and `~/.codex/sessions`. The

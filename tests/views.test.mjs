@@ -471,7 +471,7 @@ test("history_shows_the_hours_of_each_customer_and_of_the_chosen_one_only", asyn
     agents: [{ role: "<b>builder</b>", tool: "Codex", min, runs: 2, input: 5, output: 1500, cacheRead: 2e6, cacheWrite: 0, cost: 3.5, unpriced: [] }],
     tickets: Array.from({ length: 12 }, (_, i) => ({ repo: "api", ticket: i ? "T-" + "ABCDEFGHIJKL"[i] : "", min, cost: 0, unpriced: ["claude-x"] })) });
   const record = { month: "2026-01", months: ["2026-01", "2025-12"], from: "2025-12-22", counted: NOW, pricesOf: "2027-01-01", first: false, running: false,
-    partial: true, recorded: ["2026-01-01", "2026-01-12"], problem: { kind: "stopped", at: NOW, who: ["globex"] }, customers: [row("acme", 78), row("", 30)] };
+    partial: true, recorded: ["2026-01-01", "2026-01-12"], older: { days: 2, definitions: [1] }, problem: { kind: "stopped", at: NOW, who: ["globex"] }, customers: [row("acme", 78), row("", 30)] };
   for (const customer of ["", "acme"]) {
     const page = await open("work", { customer }), history = page.view("work").querySelector("details.history");
     const real = globalThis.fetch;
@@ -489,10 +489,13 @@ test("history_shows_the_hours_of_each_customer_and_of_the_chosen_one_only", asyn
     const status = history.querySelector(".hours").querySelector('[role="status"]');
     assert.match(status.textContent, /^Counting stopped .*: the customer\.json of globex cannot be read\./);
     assert.equal(status.className, "err");
-    assert.match(history.textContent, /Record from .*January 2026, up to /, "the part of the month right above its figures");
+    assert.match(history.textContent, /Record from 22 December\. 2 days are counted by an earlier rule \(definition 1\)\./, "the day first, whatever the browser speaks");
+    assert.match(history.textContent, /January 2026, up to 15 January 12:00\./, "the part of the month right above its figures");
     assert.equal(history.textContent.includes("1 h 48 min agent hours · 2 messages from you · $2,469 + no price for claude-x at list price"), !customer);
     const first = history.querySelector(".hrs");
     assert.match(first.textContent, /<b>builder<\/b>1 h 18 min\$3\.5022\.0M2kCodex/, "as text, never as HTML");
+    assert.deepEqual(first.querySelectorAll("th").map(x => x.textContent).filter(x => /cost|price/i.test(x)), ["List price", "List price"]);
+    assert.equal(first.querySelectorAll("td.price").length, 1 + 10, "a cost and the models without a price may wrap");
     assert.match(first.textContent, /no ticket1 h 18 minno price for claude-xapi.*No ticket: work that could not be tied/);
     assert.doesNotMatch(first.textContent, /T-L/, "the ten largest first");
     await press(page, first, "Show all 12");
@@ -519,9 +522,15 @@ test("hours_that_are_not_there_yet_or_cannot_be_read_say_so_and_are_looked_for_a
   month.value = "2025-12"; month.onchange(); await page.settle();
   assert.match(section.textContent, /December 2025 could not be read\. Check that the office is running\./);
   assert.equal(month.options.length, 2, "the months stay");
-  record = { month: "2025-12", months: ["2026-01", "2025-12"], first: false, counted: NOW - 9000, problem: null, customers: [] };
+  record = { month: "2025-12", months: ["2026-01", "2025-12"], first: false, counted: NOW - 9000, problem: null, customers: [],
+    partial: true, recorded: ["2025-12-22", "2025-12-31"] };
   await press(page, section, "Try again");
-  assert.match(section.textContent, /Not counted since .*Nothing recorded in December 2025\./);
+  assert.equal(document.activeElement, month, "the button goes away: the focus is on the month");
+  assert.match(section.textContent, /Not counted since .*December 2025: only 22 to 31 December is recorded\..*Nothing recorded in December 2025\./);
+  record = { month: "2026-01", months: [], first: true, running: false, counted: null, customers: [], problem: { kind: "failed", at: NOW } };
+  month.value = "2026-01"; month.onchange(); await page.settle();
+  const said = section.querySelector('[role="status"]').textContent;
+  assert.equal(said, "The first count failed on 15 January at 12:00. There are no figures yet. The office tries again every hour.");
   globalThis.setTimeout = wait;
 });
 

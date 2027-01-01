@@ -82,10 +82,10 @@
 .history .hrs summary::after { content: ""; flex-basis: 100%; order: 1; }     /* the break after the active hours */
 .history .hrs summary .cost, .history .hrs summary .clock, .history .hrs summary .typed { order: 2; }
 @container (min-width: 560px) {
-  .history .cols { display: grid; grid-template-columns: minmax(0, 1fr) 7.5em 8em 7.5em 5em; column-gap: 12px; align-items: baseline; padding-left: 16px; }
-  .history .hrs summary { position: relative; }
+  .history .cols { display: grid; grid-template-columns: minmax(0, 1fr) 112px 120px 112px 76px; column-gap: 12px; align-items: baseline; padding-left: 16px; }
+  .history .hrs summary { position: relative; column-gap: 12px; align-content: start; padding-block: 11px; }
   .history .hrs summary::after { content: none; }
-  .history .hrs summary::before { position: absolute; left: 0; top: 12px; margin: 0; }
+  .history .hrs summary::before { position: absolute; left: 0; top: 11px; margin: 0; }
   .history .cols.heads { display: grid; color: var(--mid); font-size: 14px; font-weight: 600; padding-block: 4px; }
   .history .cols .num { text-align: end; }
   .history .cols .unit { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
@@ -95,6 +95,7 @@
 .history .hrs .scroll { margin-bottom: 10px; }
 .history .hours th.num, .history .hours td.num { text-align: end; font-variant-numeric: tabular-nums; }
 .history .hours th:first-child, .history .hours td:first-child { white-space: normal; overflow-wrap: anywhere; min-width: 12ch; }
+.history .hours td.price { white-space: normal; min-width: 9ch; }
 .history table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .history th, .history td { text-align: start; padding: 5px 10px 5px 0; border-top: 1px solid var(--line); white-space: nowrap; }
 .history th { color: var(--mid); font-weight: 600; border-top: 0; }

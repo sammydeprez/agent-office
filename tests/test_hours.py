@@ -132,6 +132,9 @@ class ActiveTest(Case):
                 ("Bash", "cd /x && timeout 300 bash -c 'until grep -q done log; do sleep 5; done'", {}, 0),
                 ("Bash", "make; while true\ndo\n  check\n  sleep 5\ndone", {}, 0),
                 ("Bash", "for f in *.py; do wc $f; done; sleep 540", {}, 60),
+                ("Bash", "while true; do for x in a b; do echo $x; done; sleep 30; done", {}, 0),
+                ("Bash", "until ok\ndo\n  for f in a; do\n    wc $f\n  done\n  sleep 5\ndone", {}, 0),
+                ("Bash", "for a in 1; do for b in 2; do :; done done; sleep 540", {}, 60),
                 ("Bash", "sleep 540 && tail log", {}, 60),
                 ("Bash", "sleep 9m", {}, 60),
                 ("Bash", "make a & make b & wait", {}, 600),          # its own two jobs are work
@@ -144,20 +147,45 @@ class ActiveTest(Case):
                 self.assertEqual(self.active(), 10 + tool_seconds)
 
     def test_a_prompt_of_the_office_takes_out_only_the_step_it_is_tied_to(self):
-        # two sessions in one folder, each 10 s of model and a step of 600 s; one prompt: (what the office kept, active, unsure)
-        for name, prompt, active, unsure in (
-                ("its command is on the screen", {"address": "t1", "screen": "Bash command\n  │ deploy --to pro│duction\n 1. Yes"}, 620, 1),
-                ("the session that the hook named", {"address": "a", "screen": "Claude needs your permission to use Bash"}, 620, 1),
-                ("neither", {"address": "t1", "screen": "Do you want to proceed?"}, 1220, 2),
-                ("another folder", {"address": "a", "screen": "Bash", "cwd": str(self.portal)}, 1220, 0)):
+        # two sessions in one folder, each 10 s of model and a step of 600 s, and one prompt that the office kept:
+        # (the second command, the prompt, active, unsure)
+        same, other = "deploy --to production", "run the long checks"
+        on_screen = "Bash command\n  \u2502 deploy --to pro\u2502duction\n 1. Yes"
+        hook = {"viewOnly": True, "address": "a", "screen": "Claude needs your permission to use Bash"}
+        for name, second, prompt, active, unsure in (
+                ("no session, the command fits one step", other, {"address": "t1", "screen": on_screen}, 620, 1),
+                ("no session, it fits two", same, {"address": "t1", "screen": on_screen}, 1220, 2),
+                ("no session, no command", other, {"address": "t1", "screen": "Do you want to proceed?"}, 1220, 2),
+                ("the session decides", other, hook, 620, 0),
+                ("the session decides, the command is the same", same, {**hook, "screen": on_screen}, 620, 0),
+                ("the session decides, wherever it was then", same, {**hook, "cwd": str(self.portal)}, 620, 0),
+                ("another session", same, {**hook, "address": "z", "screen": on_screen}, 1220, 0),
+                ("no session, another folder", other, {"address": "t1", "screen": on_screen, "cwd": str(self.portal)}, 1220, 0)):
             with self.subTest(name):
                 shutil.rmtree(self.store, True)
-                self.write("a", Log(self.shop).msg(0).run(0, seconds=600, command="deploy --to production"))
-                self.write("b", Log(self.shop).msg(0).run(0, seconds=600, command="run the long checks"))
+                self.write("a", Log(self.shop).msg(0).run(0, seconds=600, command=same))
+                self.write("b", Log(self.shop).msg(0).run(0, seconds=600, command=second))
                 self.questions.write_text(json.dumps({"kind": "blocked", "status": "answered", "cwd": str(self.shop),
                                                       "askedAt": DAY + 12, "answeredAt": DAY + 512, **prompt}) + "\n")
                 self.count()
                 self.assertEqual((self.active(), self.report()["unsure"]), (active, unsure))
+        # one that fits in the log, answered by hand there: the other step is not the one that was asked about either
+        shutil.rmtree(self.store, True)
+        self.write("b", Log(self.shop).msg(0).run(0, seconds=600, command=same,
+                                                  permissionDecision={"decision": "accept", "source": "user_temporary"}))
+        self.questions.write_text(json.dumps({"kind": "blocked", "status": "answered", "cwd": str(self.shop), "address": "t1",
+                                              "screen": on_screen, "askedAt": DAY + 12, "answeredAt": DAY + 512}) + "\n")
+        self.count()
+        self.assertEqual(self.active(), 10 + 610)
+        # the second step that fits is written after the first count: then neither is sure, and the first comes back
+        shutil.rmtree(self.store, True)
+        (self.claude / "p" / "b.jsonl").unlink()
+        self.count()
+        self.assertEqual((self.active(), self.report()["agents"][0]["runs"]), (10, 1))
+        self.write("b", Log(self.shop).msg(0).run(0, seconds=600, command=same))
+        self.count()
+        self.count()
+        self.assertEqual((self.active(), round(self.report()["clock"]), self.report()["unsure"]), (1220, 610, 2))
 
     def test_a_session_that_broke_off(self):
         log = Log(self.shop).msg(0).says(10, stop="tool_use").says(7210)               # two hours without a word
@@ -254,6 +282,14 @@ class OnceTest(Case):
         again.replace(path)
         self.count()
         self.assertEqual(self.active(), 120)
+        seen = path.stat()                                            # another file of the same size and time
+        before, after = path.read_text().rsplit("\n", 2)[0], path.read_text().rsplit("\n", 2)[1]
+        again.write_text(before + "\n" + after.replace('"uuid": "u', '"uuid": "v') + "\n")         # another last step
+        os.utime(again, ns=(seen.st_atime_ns, seen.st_mtime_ns))
+        again.replace(path)
+        self.assertEqual((path.stat().st_size, path.stat().st_mtime_ns), (seen.st_size, seen.st_mtime_ns))
+        self.count()
+        self.assertEqual(self.active(), 140)                          # its 20 seconds of the tool count, the rest once
 
     def test_a_crash_halfway_loses_and_doubles_nothing(self):
         for name, at in (("a", 0), ("b", 100), ("c", 200)):
@@ -320,6 +356,40 @@ class PlaceTest(Case):
         self.assertEqual([t["ticket"] for t in self.report("globex")["tickets"]], [""])
         self.assertNotIn("NOT-THERE", [t["ticket"] for t in self.report()["tickets"]])
 
+    def test_a_ticket_goes_with_the_agent_through_its_customer(self):
+        for folder in ("C-Acme/shop", "C-Acme/hub", "C-Globex/portal"):
+            (self.root / folder / ".git").mkdir(parents=True, exist_ok=True)
+            (self.root / folder / ".agent-work" / "tickets" / "SHIP-7").mkdir(parents=True)
+        brief = f"Brief {self.shop}/.agent-work/tickets/SHOP-142/brief.md"
+
+        def agent(n, text, description, *folders):
+            log = Log(self.root / folders[0], True).msg(0, text, who="coordinator")
+            for i, folder in enumerate(folders):
+                log.cwd = str(self.root / folder)
+                log.run(i * 30)
+            self.write(f"s/subagents/agent-{n}", log, {"agentType": f"a{n}", "description": description})
+
+        def tickets(customer):
+            got = self.report(customer)
+            return sorted((t["repo"], t["ticket"], round(t["active"])) for t in got["tickets"]) if got else []
+        # the brief's ticket: in the folder above and a sister repo, never for another customer; the description is not asked
+        agent(1, brief, "Build SHIP-7", "C-Acme", "C-Acme/hub", "C-Globex/portal")
+        self.count()
+        self.assertEqual(tickets("acme"), [("(workspace)", "SHOP-142", 30), ("hub", "SHOP-142", 30)])
+        self.assertEqual(tickets("globex"), [("portal", "", 30)])
+        shutil.rmtree(self.store)
+        # a description alone: only a ticket that one workspace of the customer has
+        agent(1, "no path", "Build SHIP-7 and SHOP-142", "C-Acme", "C-Globex")
+        self.count()
+        self.assertEqual(tickets("acme"), [("(workspace)", "SHOP-142", 30)])       # SHIP-7 is in two of theirs
+        self.assertEqual(tickets("globex"), [("(workspace)", "SHIP-7", 30)])
+        # a folder named with one plain word is not named by a description that only uses the word
+        shutil.rmtree(self.store)
+        (self.shop / ".agent-work" / "tickets" / "review").mkdir()
+        agent(1, "no path", "review the diff", "C-Acme")
+        self.count()
+        self.assertEqual(tickets("acme"), [("(workspace)", "", 30)])
+
 
 class TypedTest(Case):
     def test_only_what_he_typed_counts(self):
@@ -362,20 +432,33 @@ class CodexTest(Case):
         def line(at, kind, **payload):
             return json.dumps({"timestamp": stamp(DAY + at), "type": kind, "payload": payload}) + "\n"
 
-        def snapshot(at, total, out):
-            return line(at, "event_msg", type="token_count", info={"total_token_usage": {"total_tokens": total},
-                        "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": out}})
+        def used(given, out):
+            return {"input_tokens": given, "cached_input_tokens": given * 6 // 10, "output_tokens": out}
+
+        def snapshot(at, given, out, last):                           # the total of the session so far, and of one request
+            return line(at, "event_msg", type="token_count", info={"total_token_usage": used(given, out),
+                                                                    "last_token_usage": used(100, last)})
         copied = line(0, "event_msg", type="task_started") + line(10, "response_item", type="reasoning", id="r1") \
-            + snapshot(10, 107, 7) + snapshot(11, 107, 7)             # the same snapshot again
+            + snapshot(10, 100, 7, 7) + snapshot(11, 100, 7, 7)       # the same snapshot again
         head = lambda sid: line(0, "session_meta", session_id=sid, cwd=str(self.shop)) \
             + line(0, "turn_context", cwd=str(self.shop), model="gpt-6.2-sol")
+
+        def tokens():
+            self.count()
+            row = self.report()
+            return tuple(sum(a[k] for a in row["agents"]) for k in ("input", "cacheRead", "output"))
         self.codex.mkdir()
         (self.codex / "a.jsonl").write_text(head("c1") + copied)
-        (self.codex / "b.jsonl").write_text(head("c2") + copied + line(20, "response_item", type="reasoning", id="r2")
-                                            + snapshot(20, 216, 9))
-        self.count()
-        row = self.report()
-        self.assertEqual((self.active(), sum(a["output"] for a in row["agents"])), (20, 16))
+        fork = head("c2") + copied + line(20, "response_item", type="reasoning", id="r2") + snapshot(20, 200, 16, 9)
+        (self.codex / "b.jsonl").write_text(fork)
+        self.assertEqual(tokens(), (80, 120, 16))
+        self.assertEqual(self.active(), 20)
+        (self.codex / "b.jsonl").write_text(fork + snapshot(30, 500, 40, 24))      # grown: only what the total rose by
+        self.assertEqual(tokens(), (200, 300, 40))
+        # a rollout with a token_usage_record never uses token_count, also what it had taken from it before
+        record = line(40, "token_usage_record", response_id="p9", model="gpt-6.2-sol", usage=used(100, 8))
+        (self.codex / "b.jsonl").write_text(fork + snapshot(30, 500, 40, 24) + record + snapshot(41, 600, 48, 8))
+        self.assertEqual(tokens(), (80, 120, 15))                     # of a: 100 in, 7 out; of b: the record alone
 
 
 class KeptTest(Case):
@@ -405,8 +488,18 @@ class KeptTest(Case):
             self.assertEqual([self.active("acme"), self.active("globex")], [30, 30])     # until complete: the old one
             self.count()
             self.assertEqual(self.active(), 30)
+            self.assertEqual(hours.report(self.store, "2026-03")["older"], None)
             path.unlink()
         self.assertEqual(self.active(), 30)
+        # under the next definition one log of the day is gone: the day stays as it was, and says by which rule
+        with mock.patch.object(hours, "DEFINITION", hours.DEFINITION + 2):
+            self.count()
+            got = hours.report(self.store, "2026-03")
+            self.assertEqual([self.active("acme"), self.active("globex")], [30, 30])
+            self.assertEqual(got["older"], {"days": 1, "definitions": [hours.DEFINITION - 1]})
+            self.assertEqual({r["definition"] for r in csv.DictReader(io.StringIO(hours.csv_text(self.store, "2026-03")))},
+                             {str(hours.DEFINITION - 1)})
+            self.assertIn("1 day is counted by an earlier rule (definition 2)", server.hours_text(got, {}))
 
     def test_csv(self):
         self.write("a", Log(self.shop).msg(0).run(0))
@@ -524,6 +617,12 @@ class ShownTest(Case):
             with self.assertRaises(urllib.error.HTTPError) as refused:
                 get("/api/hours", token="wrong")
             refused.exception.close()
+            for wrong in ("/api/hours?month=2026-13", "/api/hours.csv?month=2026-00"):
+                with self.assertRaises(urllib.error.HTTPError) as unknown:
+                    get(wrong)
+                self.assertEqual((unknown.exception.code, json.loads(unknown.exception.read())["error"]),
+                                 (400, "There is no such month. A month is written as 2027-01."))
+                unknown.exception.close()
             state.hours_dir = self.tmp / "none"                        # nothing counted yet: no CSV
             self.assertTrue(json.loads(get("/api/hours?month=2026-03"))["first"])
             with self.assertRaises(urllib.error.HTTPError) as early:
@@ -556,6 +655,13 @@ class ShownTest(Case):
         tracker.write_text("")
         self.assertTrue(server.main_sessions_only([tracker, line]))
         self.assertIn("no ticket", said.getvalue())
+        wrong = io.StringIO()
+        with mock.patch.object(server, "count_hours", side_effect=AssertionError("counted")), \
+                mock.patch.object(sys, "argv", ["server.py", "hours", "--month", "2026-13"]), \
+                contextlib.redirect_stderr(wrong), self.assertRaises(SystemExit) as stopped:
+            server.main()
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertIn("a month as 2027-01", wrong.getvalue())
 
 
 if __name__ == "__main__":

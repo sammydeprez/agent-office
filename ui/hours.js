@@ -1,7 +1,7 @@
 // "Hours per customer" in History: how long the agents themselves worked. The record is counted by the server, every
 // hour; this only reads it. Names of roles, repos and tickets come from files: they go in as text only.
 
-import { h, once, dayClock } from "./dom.js";
+import { h, once, day, clock } from "./dom.js";
 
 const FRESH = 300;        // seconds after which an open list is read again
 const AGAIN = 4000;       // milliseconds between looks while the first count goes on
@@ -16,12 +16,16 @@ const many = n => (n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round
 const counted = (n, one, more = one + "s") => `${n.toLocaleString("en-US")} ${n === 1 ? one : more}`;
 const thisMonth = now => { const t = new Date(now * 1000); return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}`; };
 const noon = day => new Date(day + "T12:00");
-const named = month => noon(month + "-15").toLocaleDateString([], { month: "long", year: "numeric" });
-const dayName = day => noon(day).toLocaleDateString([], { day: "numeric", month: "long" });
+// the page is in English: a day is written one way, whatever the browser speaks
+const named = month => noon(month + "-15").toLocaleDateString("en-GB", { month: "long", year: "numeric" });
+const dayName = iso => noon(iso).toLocaleDateString("en-GB", { day: "numeric", month: "long" });
+const dayOf = ts => ["today", "yesterday"].includes(day(ts)) ? day(ts) : new Date(ts * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "long" });
+const stamp = ts => `${dayOf(ts)} ${clock(ts)}`;
 
-// numbers: which columns hold figures, they stand at the right
+// numbers: which columns hold figures, they stand at the right; a price may wrap, as it names the models without one
 function table(label, heads, numbers, rows) {
-  const cell = (tag, i, x) => h(tag, numbers.includes(i) ? { class: "num" } : {}, x);
+  const price = heads.indexOf("List price");
+  const cell = (tag, i, x) => h(tag, numbers.includes(i) ? { class: tag === "td" && i === price ? "num price" : "num" } : {}, x);
   return h("div", { class: "scroll", tabindex: "0", role: "region", "aria-label": label }, h("table", {},
     h("thead", {}, h("tr", {}, ...heads.map((x, i) => cell("th", i, x)))),
     h("tbody", {}, ...rows.map(r => h("tr", {}, ...r.map((x, i) => cell("td", i, x)))))));
@@ -32,15 +36,16 @@ function covered(data, now) {
   if (!data?.partial || !data.recorded) return "";
   const [first, last] = data.recorded, month = named(data.month), today = data.month === thisMonth(now);
   if (!today) return `${month}: only ${Number(first.slice(8))} to ${dayName(last)} is recorded.`;
-  return `${month}${first.endsWith("-01") ? "" : `: recorded from ${dayName(first)}`}, up to ${dayClock(data.counted)}.`;
+  return `${month}${first.endsWith("-01") ? "" : `: recorded from ${dayName(first)}`}, up to ${stamp(data.counted)}.`;
 }
 
 // why figures are missing, if they are: only this is said in red
 function problem(data, now) {
   const p = data?.problem;
-  if (p?.kind === "stopped") return `Counting stopped ${dayClock(p.at)}: ${p.who[0]?.startsWith("(") ? "the customers folder" : "the customer.json of " + p.who.join(", ")} cannot be read. Correct that; the next count takes up everything since.`;
-  if (p) return `The count of ${dayClock(p.at)} failed. Hours after the last complete count are missing. The office tries again every hour.`;
-  if (data?.counted && !data.running && now - data.counted > STALE) return `Not counted since ${dayClock(data.counted)}. Hours after that are missing. The office tries again every hour.`;
+  if (p?.kind === "stopped") return `Counting stopped ${stamp(p.at)}: ${p.who[0]?.startsWith("(") ? "the customers folder" : "the customer.json of " + p.who.join(", ")} cannot be read. Correct that; the next count takes up everything since.`;
+  if (p && data.first) return `The first count failed ${day(p.at) === "today" ? "" : `on ${dayOf(p.at)} `}at ${clock(p.at)}. There are no figures yet. The office tries again every hour.`;
+  if (p) return `The count of ${stamp(p.at)} failed. Hours after the last complete count are missing. The office tries again every hour.`;
+  if (data?.counted && !data.running && now - data.counted > STALE) return `Not counted since ${stamp(data.counted)}. Hours after that are missing. The office tries again every hour.`;
   return "";
 }
 
@@ -88,14 +93,14 @@ export function createHours(ctx) {
       const all = every.has(c.customer) || c.tickets.length <= TICKETS;
       const more = h("button", { type: "button", class: "b" }, `Show all ${c.tickets.length}`);
       more.onclick = () => { every.add(c.customer); drawTickets(); };
-      tickets.replaceChildren(table(`Tickets of ${name}`, ["Ticket", "Active", "Cost", "Repo"], [1, 2],
+      tickets.replaceChildren(table(`Tickets of ${name}`, ["Ticket", "Active", "List price", "Repo"], [1, 2],
         (all ? c.tickets : c.tickets.slice(0, TICKETS)).map(t => [t.ticket || "no ticket", hm(t.min), money(t), t.repo])), ...(all ? [] : [more]));
     };
     drawTickets();
     const box = h("details", { class: "hrs" }, h("summary", { class: "cols" }, h("b", {}, name), ...figures(c)),
       !c.customer && h("p", { class: "mid" }, "Work in folders that belong to no customer. Not in any customer's hours."),
       h("p", { class: "mid" }, notes.filter(Boolean).join(" ")),
-      table(`Agents of ${name}`, ["Agent", "Active", "Cost", "Runs", "Tokens in", "Tokens out", "App"], [1, 2, 3, 4, 5],
+      table(`Agents of ${name}`, ["Agent", "Active", "List price", "Runs", "Tokens in", "Tokens out", "App"], [1, 2, 3, 4, 5],
         c.agents.map(a => [a.role, hm(a.min), money(a), String(a.runs), many(a.input + a.cacheRead + a.cacheWrite), many(a.output), a.tool])),
       tickets,
       c.tickets.some(t => !t.ticket) && h("p", { class: "mid" }, "No ticket: work that could not be tied to one ticket for certain, such as coordination."));
@@ -128,8 +133,10 @@ export function createHours(ctx) {
     status.textContent = wrong || (!data ? "Reading…" : here?.first ? `First count going on. It takes about a minute; the hours appear here when it is done.` : "");
     status.hidden = !status.textContent;
     retry.hidden = !failed;
-    when.textContent = !here || here.first ? "" : [here.counted ? `Last counted ${dayClock(here.counted)}.` : "",
-      here.from ? `Record from ${dayName(here.from)}.` : ""].filter(Boolean).join(" ");
+    const old = here?.older;
+    when.textContent = !here || here.first ? "" : [here.counted ? `Last counted ${stamp(here.counted)}.` : "",
+      here.from ? `Record from ${dayName(here.from)}.` : "",
+      old ? `${counted(old.days, "day is", "days are")} counted by an earlier rule (definition ${old.definitions.join(", ")}). A day keeps it while not every log of it was counted again.` : ""].filter(Boolean).join(" ");
     when.hidden = !when.textContent;
     part.textContent = here && !here.first ? covered(here, d.now) : "";
     part.hidden = !part.textContent;
@@ -147,7 +154,7 @@ export function createHours(ctx) {
 
   const choose = () => { pending = true; failed = unsaved = false; read(); draw(); };
   month.onchange = () => { chosen = month.value; choose(); };
-  retry.onclick = choose;
+  retry.onclick = () => { month.focus(); choose(); };      // the button goes away
   save.onclick = async () => {
     const only = d.only && d.only.id, [first, last] = data.partial && data.recorded ? data.recorded : [];
     const span = !first ? month.value : first === last ? first : `${first}-to-${last.slice(8)}`;
