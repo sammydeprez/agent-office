@@ -88,9 +88,10 @@ def _answered(store, item, read):
         return all(d in resolved or any(r["data"].get("discussion") == d and r["ts"] > max(about[d][-1]["ts"], reopened)
                                         for r in replies) for d in asked)
     # open discussions on my merge request, or a vote against it: the tracker says when those are answered,
-    # see merge_requests
-    if any(r["kind"] == "mr" and r["data"]["mine"] and (r["data"]["open_notes_for_me"] or r["data"].get("vote_against"))
-           and r["data"]["state"] not in FINISHED for r in records):
+    # see merge_requests. GitHub also says when a review is: as long as it asks mine, it is not
+    if any(r["kind"] == "mr" and r["data"]["state"] not in FINISHED
+           and (r["data"]["mine"] and (r["data"]["open_notes_for_me"] or r["data"].get("vote_against"))
+                or r["data"].get("answered_by_tracker") and r["data"]["reviewer_me"]) for r in records):
         return False
     # a review is answered by a comment after the request, also when the author wrote something after that
     # without a note of the request I was a reviewer from the start; the record's own time moves on
@@ -178,7 +179,8 @@ def gone(store, records) -> None:
     for r in records:
         with store.transaction():
             old = store.record(r["source"], r["key"])
-            if old:
+            # only when it gets finished, as merge requests and tickets: what is brought back later stays
+            if old and old["data"].get("state") not in FINISHED and old["data"].get("category") != "done":
                 store.put({**old, "data": {**old["data"], "state": "closed", "category": "done"}})
                 _close(store, [i for i in _live(store) if i["thread"] == r["thread"]])
 

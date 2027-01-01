@@ -356,6 +356,7 @@ owns the repositories, their names, and your login:
 
 - `repos` is required: only these are read. A repository that the token cannot read stops the
   source with its name, so that the list never says "All clear" about something it did not see.
+  When you take one out, rename it or write it otherwise, its items leave the list.
 - `skip_users` (optional): logins whose comments are left out. Comments of bots in the
   conversation are left out anyway; their unresolved review comments count.
 
@@ -367,7 +368,8 @@ It needs a **fine-grained personal access token** that can only read:
 3. **Resource owner**: the organisation (the `owner` above), not yourself.
 4. **Repository access**: **Only select repositories**, and pick those of `repos`.
 5. **Permissions**, **Repository permissions**: **Pull requests**: Read-only, **Issues**: Read-only.
-   **Metadata**: Read-only is added by itself. Nothing else.
+   **Metadata**: Read-only is added by itself. Nothing else. These are what the office expects to
+   need; they are not yet proven with a real token.
 6. **Generate token**, copy it, and put it in the Keychain as above
    (`agent-office-<id>-github`).
 

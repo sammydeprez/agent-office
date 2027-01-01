@@ -19,6 +19,7 @@ REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 # "<owner>/<repo>#<number>": pull requests and issues of a repository share their numbers
 KEY = re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9_.-]{1,100})#([1-9][0-9]{0,9})")
 STATES = {"OPEN": "opened", "MERGED": "merged", "CLOSED": "closed"}          # as rules.py knows them
+WHOLE = ("pullRequests", "issues", "reviewThreads", "comments")     # a hole in one of these is not "nothing"
 VERDICTS = ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")        # a review with a comment only changes none of them
 TALK = "conversation"       # the discussion of all that is not in a review thread; it is never resolved
 
@@ -88,11 +89,15 @@ def collect(customer: dict, position: str, now: float, known: tuple = ()) -> tup
                          {"mentioned": github.login, "since": _iso(since)}):
                 for issue in github.issues(repo, wish):
                     issues[github.key(repo, issue["number"])] = issue
+        records = []
         for key in known:       # it left the queries: read it once more by its number
             found = KEY.fullmatch(key)
-            if found and found.group(1) == github.owner and found.group(2) in github.repos and key not in issues:
+            if not found:
+                continue
+            if found.group(1) != github.owner or found.group(2) not in github.repos:
+                records.append(_gone(key))      # renamed, removed or written otherwise: not followed under this key
+            elif key not in issues:
                 wanted[key] = found.group(2), int(found.group(3))
-        records = []
         for key, (repo, number) in wanted.items():
             thing = github.one(repo, number)
             if not thing:
@@ -119,8 +124,21 @@ def _login(person):
     return ((person or {}).get("login") or "").lower()
 
 
+def _hidden(error, data):
+    """Whether this error only says that the token may not see who was asked to review, and nothing is there."""
+    path = error.get("path")
+    if error.get("type") != "FORBIDDEN" or not isinstance(path, list) or path[-1:] != ["requestedReviewer"]:
+        return False
+    try:
+        for step in path:
+            data = data[step]
+    except (KeyError, IndexError, TypeError):
+        return False
+    return data is None
+
+
 def _gone(key):
-    """A pull request or issue that was deleted or moved away, see rules.gone."""
+    """A pull request or issue that is not there under this key any more, see rules.gone."""
     return {"source": "github", "key": key, "thread": key, "kind": "gone"}
 
 
@@ -134,7 +152,7 @@ class _GitHub:
         if not isinstance(repos, list) or not repos or not all(
                 isinstance(r, str) and REPO.fullmatch(r) and r not in (".", "..") for r in repos):
             raise SourceError("needs sources.github.repos in customer.json: a list of names of repositories, not empty")
-        self.repos = list(dict.fromkeys(repos))
+        self.repos = list({r.lower(): r for r in reversed(repos)}.values())[::-1]      # GitHub knows no case
         skip = settings.get("skip_users", [])
         if not isinstance(skip, list):
             raise SourceError("needs sources.github.skip_users in customer.json: it must be a list")
@@ -164,6 +182,8 @@ class _GitHub:
         kinds = {e.get("type") for e in errors}
         if kinds & {"RATE_LIMITED", "RATE_LIMIT"} or any("rate limit" in str(e.get("message")).lower() for e in errors):
             raise SourceError("is limiting requests")
+        errors = [e for e in errors if not _hidden(e, data)]
+        kinds = {e.get("type") for e in errors}
         where = "%s/%s" % (self.owner, repo)
         cannot = ("cannot read %s: check that the token is for this repository, that it may read pull requests and "
                   "issues, and that the organisation has approved it" % where)
@@ -178,13 +198,20 @@ class _GitHub:
             raise SourceError("gave an error while it read " + where)
         if repo and "." not in name and not data["repository"]:
             raise SourceError(cannot)
+        if name == "one" and not errors and data["repository"]["issueOrPullRequest"] is None:
+            raise ValueError("nothing there, and no word why")
         return data
 
-    def pages(self, connection, more):
+    def pages(self, field, connection, more):
         """Everything in all pages of a list. more(cursor) gives the next page."""
         found, seen = [], set()
         while True:
-            found += [node for node in connection["nodes"] if node is not None]
+            nodes = connection["nodes"]
+            if field in WHOLE and None in nodes:
+                raise ValueError("an entry is missing")
+            if field == "reviewRequests":       # one that cannot be seen is still a request, not one to me
+                nodes = [node or {"requestedReviewer": None} for node in nodes]
+            found += [node for node in nodes if node is not None]
             info = connection["pageInfo"]
             if not info["hasNextPage"]:
                 return found
@@ -196,14 +223,14 @@ class _GitHub:
 
     def all(self, node, kind, field, repo):
         """A list of a pull request, issue or thread, of which the first page is there."""
-        return self.pages(node[field], lambda after: self.send(
+        return self.pages(field, node[field], lambda after: self.send(
             "%s.%s" % (kind, field), {"id": node["id"], "after": after}, repo)["node"][field])
 
     def of_repository(self, name, field, repo, **variables):
         def page(after):
             asked = {"owner": self.owner, "name": repo, "after": after, **variables}
             return self.send(name, asked, repo)["repository"][field]
-        return self.pages(page(None), page)
+        return self.pages(field, page(None), page)
 
     def check_login(self):
         if _login(self.send("viewer", {})["viewer"]) != self.me:
@@ -326,6 +353,7 @@ class _GitHub:
                            "vote_against": -5 if mine and changes else 0,
                            "approved": mine and not requests and not changes and "APPROVED" in verdicts.values(),
                            "approved_says": "approved, not merged yet", "review_asked_at": asked_at,
+                           "answered_by_tracker": True,     # a comment does not take me out of the requests
                            **({"open_discussions": sorted(still_open + [TALK])} if state == "opened" else {})}}
         return [record] + messages
 
