@@ -78,7 +78,7 @@ function floorCanvas() {                          // wooden boards
 /* The parts that room colours of your own (config.json, "themes") may change, by the colour they replace. */
 const PARTS = { wall: 0xf3ead8, trim: 0x2fb5a0, desk: 0xe7c08c, deskLegs: 0xb98a55, chair: 0x3d4a8a, sofa: 0x3d4fb8, sofaBack: 0x3345a3, rug: 0x39408f, shelf: 0x9a6a3c };
 
-export function createOffice(container, { onSelect, colors = null } = {}) {
+export function createOffice(container, { onSelect, colors = null, arrange } = {}) {
   const own = Object.fromEntries(Object.entries(colors || {}).filter(([part]) => PARTS[part]).map(([part, hex]) => [PARTS[part], parseInt(hex.slice(1), 16)]));
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -314,37 +314,80 @@ export function createOffice(container, { onSelect, colors = null } = {}) {
   }
 
   /* ---------- labels ---------- */
-  function label(cls) { const el = document.createElement("div"); el.className = cls; tags.append(el); return el; }
-  const tagEls = new Map();
+  const leaders = document.createElement("div"); tags.append(leaders);     // under the tags: a line to a tag that had to move away
+  function label(name) {
+    const el = document.createElement("div"); el.className = "tag person"; tags.append(el);
+    const line = document.createElement("u"); line.className = "lead"; line.hidden = true; leaders.append(line);
+    el.addEventListener("click", () => onSelect && onSelect(name));
+    el.addEventListener("pointerenter", e => { if (e.pointerType === "mouse") point(name); });
+    el.addEventListener("pointerleave", () => point(null));
+    tagEls.set(name, el); looks.set(name, { line, dx: 0, dy: 0, sx: 0, sy: 0, level: 0 });
+    return el;
+  }
+  function unlabel(name) { tagEls.get(name).remove(); looks.get(name).line.remove(); tagEls.delete(name); looks.delete(name); stale = true; }
+  const tagEls = new Map(), looks = new Map(), tagState = new Map();     // per name: the element, its size and place, and the place kept
+  let stale = true, waiting = false, solved = 0, before = 0, pointed = null;      // stale: a size or who matters changed
+  function point(name) { if (pointed !== name) { pointed = name; stale = true; } }
   const proj = new THREE.Vector3();
   function screen(x, y, z) {
     proj.set(x, y, z).project(camera);
     return [(proj.x + 1) / 2 * container.clientWidth, (1 - proj.y) / 2 * container.clientHeight];
   }
-  function put(el, x, y) { el.style.transform = `translate(-50%, -100%) translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`; }
-  function place2d(el, x, y, z) { put(el, ...screen(x, y, z)); }
   const narrow = () => container.clientWidth < 600;      // a phone
+  const phoneUpright = matchMedia("(pointer: coarse) and (orientation: portrait) and (max-width: 820px)");
+  function measure() {          // all sizes in one go: as the tag is, and with a long name cut short
+    for (const el of tagEls.values()) el.classList.remove("tight", "bare");
+    const size = n => (n && n.offsetWidth ? [n.offsetWidth, n.offsetHeight] : null);
+    for (const [name, el] of tagEls) Object.assign(looks.get(name), { name: size(el.querySelector("b")) || [60, 14], bubble: size(el.querySelector("span")) });
+    for (const el of tagEls.values()) el.classList.add("tight");
+    for (const [name, el] of tagEls) { const b = el.querySelector("b"); looks.get(name).short = (b && b.offsetWidth) || 60; }
+    for (const [name, el] of tagEls) dress(el, looks.get(name).level);
+  }
+  function dress(el, level) { el.classList.toggle("tight", level === 1 || level === 2); el.classList.toggle("bare", level === 2); el.classList.toggle("gone", level === 3); }
+  const RANK = { blocked: 0, working: 2, present: 3, recent: 5, away: 6 };
   function placeTags() {
-    // lowest on screen first; a tag that would cover one already placed is lifted above it
-    // (on a phone it steps aside or down instead, never far from its agent)
-    const items = [...tagEls].map(([name, el]) => { const p = people.get(name).g.position, [x, y] = screen(p.x, p.y + 1.78, p.z);
-      return { el, x, y, w: el.offsetWidth || 60, h: el.offsetHeight || 20, first: narrow() && el.classList.contains("blocked") }; })
-      .sort((a, b) => b.first - a.first || b.y - a.y);      // on a phone "I need you!" stays with its agent
-    const placed = [];
-    const hits = it => placed.find(o => Math.abs(o.x - it.x) < (o.w + it.w) / 2 && it.y > o.y - o.h - 2 && it.y - it.h < o.y + 2);
-    for (const it of items) {
-      if (narrow()) {
-        const { x, y, w, h } = it, spots = [[0, 0], [0, -1], [0, 1], [-.6, 0], [.6, 0], [-.6, -1], [.6, -1], [-.6, 1], [.6, 1]];
-        const free = spots.find(([dx, dy]) => (it.x = x + dx * w, it.y = Math.max(h, y + dy * (h + 3)), !hits(it)));
-        if (!free) { it.x = x; it.y = Math.max(h, y); }      // over one another is better than far off
-      } else for (let pass = 0; pass < 4; pass++) {
-        const hit = hits(it);
-        if (!hit) break;
-        it.y = hit.y - hit.h - 3;
+    const now = performance.now(), dt = Math.min((now - before) / 1000, 0.1);
+    before = now;
+    let moved = false;
+    for (const [name, look] of looks) {
+      const p = people.get(name).g.position, [x, y] = screen(p.x, p.y + 1.78, p.z);
+      if (!(Math.abs(x - look.at?.[0]) < 1 && Math.abs(y - look.at?.[1]) < 1)) moved = true;
+      look.x = x; look.y = y;
+    }
+    // worked out again only when something changed, and then at most eight times a second
+    if (stale || (now - solved >= 120 && (moved || waiting))) {
+      if (stale) measure();
+      const input = [...looks].map(([name, look]) => {
+        const state = people.get(name).state, asked = name === selected || name === pointed, pm = front && front.name === name;
+        const keep = asked || pm || state === "blocked" || state === "working" || state === "present";
+        const rank = state === "blocked" ? 0 : name === selected ? 1 : name === pointed && !keep ? 4 : pm ? 3 : RANK[state] ?? 6;
+        const bubble = look.bubble && state === "blocked" ? [look.bubble[0], look.bubble[1] + 6] : look.bubble;      // it hops
+        look.at = [look.x, look.y];
+        return { id: name, x: look.x, y: look.y, rank, keep, urgent: state === "blocked", name: look.name, short: asked ? look.name[0] : look.short, bubble };
+      });
+      const got = arrange(input, { w: container.clientWidth, h: container.clientHeight }, tagState, now);
+      waiting = got.waiting; solved = now; stale = false;
+      for (const [name, place] of got.places) {
+        const look = looks.get(name), back = look.level === 3;
+        Object.assign(look, place);
+        if (back || !look.placed) { look.sx = place.dx; look.sy = place.dy; look.placed = true; }
+        dress(tagEls.get(name), place.level);
       }
-      placed.push(it); put(it.el, it.x, it.y);
+    }
+    const k = reduceMotion ? 1 : 1 - Math.exp(-dt * 10);          // a new place is slid to, not jumped to
+    for (const [name, look] of looks) {
+      look.sx += (look.dx - look.sx) * k; look.sy += (look.dy - look.sy) * k;
+      const x = look.x + look.sx, y = look.y + look.sy, far = look.level < 3 && Math.hypot(look.sx, look.sy) > 14;
+      write(tagEls.get(name).style, `translate(-50%, -100%) translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`);
+      look.line.hidden = !far;
+      if (far) {          // from the head to the edge of the tag that faces it
+        const ty = look.sy > 0 ? y - look.name[1] : y, len = Math.hypot(x - look.x, ty - look.y);
+        look.line.style.width = len.toFixed(1) + "px";
+        write(look.line.style, `translate(${look.x.toFixed(1)}px, ${look.y.toFixed(1)}px) rotate(${Math.atan2(ty - look.y, x - look.x).toFixed(3)}rad)`);
+      }
     }
   }
+  function write(style, transform) { if (style.transform !== transform) style.transform = transform; }
 
   /* ---------- camera ---------- */
   function aim(drift = view.drift) {
@@ -368,23 +411,49 @@ export function createOffice(container, { onSelect, colors = null } = {}) {
     const aspect = w / h, half = Math.max((maxX - minX) / 2, (maxY - minY) / 2 * aspect) * 1.02 / view.zoom;
     const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
     // on a phone the room sits low in its space, to leave the name tags room above it
-    const lift = narrow() ? Math.max(0, half / aspect - (maxY - minY) / 2) * 0.85 : 0;
+    const lift = narrow() || phoneUpright.matches ? Math.max(0, half / aspect - (maxY - minY) / 2) * 0.85 : 0;
     camera.left = cx - half; camera.right = cx + half; camera.top = cy + half / aspect + lift; camera.bottom = cy - half / aspect + lift;
     camera.updateProjectionMatrix();
+    stale = true;
   }
-  let drag = null, moved = false;
-  const dom = renderer.domElement;
-  dom.addEventListener("pointerdown", e => { drag = { x: e.clientX, az: view.az }; moved = false; dom.setPointerCapture(e.pointerId); });
-  dom.addEventListener("pointermove", e => {
-    if (drag) {
-      if (Math.abs(e.clientX - drag.x) > 4) moved = true;
-      view.az = Math.max(0.12, Math.min(1.45, drag.az - (e.clientX - drag.x) * 0.005)); resize();
-    } else dom.style.cursor = pick(e) ? "pointer" : "grab";
+  let drag = null, moved = false, pinch = null, held = null;
+  const dom = renderer.domElement, fingers = new Map();
+  const zoomTo = z => { view.zoom = Math.max(0.7, Math.min(2.2, z)); resize(); };
+  const apart = () => { const [a, b] = [...fingers.values()]; return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1; };
+  function press(name) {          // a finger is on somebody: his name shows that the tap was felt
+    if (held) tagEls.get(held)?.classList.remove("down");
+    held = name;
+    if (held) tagEls.get(held)?.classList.add("down");
+  }
+  // one finger or the mouse turns the room, two fingers zoom it
+  dom.addEventListener("pointerdown", e => {
+    fingers.set(e.pointerId, e); dom.setPointerCapture(e.pointerId);
+    if (fingers.size === 1) { drag = { x: e.clientX, az: view.az }; moved = false; if (e.pointerType !== "mouse") press(at(e)); }
+    else { pinch = { apart: apart(), zoom: view.zoom }; drag = null; moved = true; press(null); }
   });
-  dom.addEventListener("pointerup", e => { if (drag && !moved && onSelect) onSelect(pick(e) || near(e)); drag = null; });
+  dom.addEventListener("pointermove", e => {
+    if (fingers.has(e.pointerId)) fingers.set(e.pointerId, e);
+    if (pinch) { if (fingers.size > 1) zoomTo(pinch.zoom * apart() / pinch.apart); }
+    else if (drag) {
+      if (Math.abs(e.clientX - drag.x) > (e.pointerType === "mouse" ? 4 : 8)) { moved = true; press(null); }
+      if (moved) { view.az = Math.max(0.12, Math.min(1.45, drag.az - (e.clientX - drag.x) * 0.005)); resize(); }
+    } else if (e.pointerType === "mouse") {
+      const who = pick(e);
+      dom.style.cursor = who ? "pointer" : "grab";
+      point(who);          // pointing at somebody gives a name that was left out
+    }
+  });
+  function lift(e) {
+    fingers.delete(e.pointerId);
+    if (!fingers.size) pinch = null;          // the finger that stays after a pinch turns nothing
+    drag = null; press(null);
+  }
+  dom.addEventListener("pointerup", e => { const tap = drag && !moved; lift(e); if (tap && onSelect) onSelect(at(e)); });
+  dom.addEventListener("lostpointercapture", lift);          // also when the page held the pointerup back, or a touch was taken over
+  dom.addEventListener("pointerleave", () => point(null));
   dom.addEventListener("wheel", e => {
     if (!e.ctrlKey && !e.metaKey) return;      // plain scrolling still scrolls the page
-    e.preventDefault(); view.zoom = Math.max(0.7, Math.min(2.2, view.zoom * (e.deltaY < 0 ? 1.08 : 0.93))); resize();
+    e.preventDefault(); zoomTo(view.zoom * (e.deltaY < 0 ? 1.08 : 0.93));
   }, { passive: false });
   const ray = new THREE.Raycaster(), mouse = new THREE.Vector2();
   function pick(e) {
@@ -394,17 +463,29 @@ export function createOffice(container, { onSelect, colors = null } = {}) {
     const hit = ray.intersectObjects(scene.children, true).find(h => h.object.userData.agent);
     return hit ? hit.object.userData.agent : null;
   }
-  // A name is small to tap on a phone, so a tap just beside one counts for the nearest. Done here and not with a
-  // bigger box around each name: the boxes would cover the names next to them.
-  function near(e) {
-    if (!narrow()) return null;
-    let best = null, at = 12;
+  // A name and a person are small to tap, so a tap just beside one counts for the nearest: within 22 px of it with
+  // a finger (44 across). Done here and not with a bigger box around each name: the boxes would cover the names next to them.
+  function near(e, reach) {
+    const stage = dom.getBoundingClientRect(), x = e.clientX, y = e.clientY;
+    let best = null, least = reach;
     for (const [name, el] of tagEls) {
-      const r = el.getBoundingClientRect();
-      const d = Math.hypot(Math.max(r.left - e.clientX, 0, e.clientX - r.right), Math.max(r.top - e.clientY, 0, e.clientY - r.bottom));
-      if (d <= at) { at = d; best = name; }
+      let d = Infinity;
+      if (!el.classList.contains("gone")) {
+        const r = el.getBoundingClientRect();
+        d = Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
+      }
+      if (reach) {          // and the person himself, head to feet
+        const p = people.get(name).g.position, [hx, hy] = screen(p.x, p.y + 1.5, p.z), [fx, fy] = screen(p.x, 0, p.z);
+        const t = Math.max(0, Math.min(1, ((x - stage.left - hx) * (fx - hx) + (y - stage.top - hy) * (fy - hy)) / ((fx - hx) ** 2 + (fy - hy) ** 2 || 1)));
+        d = Math.min(d, Math.hypot(x - stage.left - hx - t * (fx - hx), y - stage.top - hy - t * (fy - hy)));
+      }
+      if (d <= least) { least = d; best = name; }
     }
     return best;
+  }
+  function at(e) {          // who is under the mouse or the finger
+    if (e.pointerType === "mouse") return pick(e) || (narrow() ? near(e, 12) : null);
+    return near(e, 0) || pick(e) || near(e, 22);
   }
 
   /* ---------- extras: a cat and a robot vacuum ---------- */
@@ -506,14 +587,20 @@ export function createOffice(container, { onSelect, colors = null } = {}) {
     if (a.state === "present") return "Standing by";
     return "";
   }
+  function tagText(id, cls, name, said) {          // only when it changed: a new size means new places
+    const el = tagEls.get(id), look = looks.get(id), key = JSON.stringify([cls, name, said]);
+    if (look.key === key) return;
+    look.key = key; stale = true;
+    el.className = "tag person " + cls;
+    setText(el, [["b", name], ["span", said]]);
+  }
   function update(data) {
     for (const a of data.agents) {
       if (!(a.name in PLACES) && !assign(a.name, a.room)) PLACES[a.name] = null;   // null: no desk left
       let p = people.get(a.name);
       if (!p) {
         p = makeCharacter(a.name, !!a.robot); people.set(a.name, p);
-        const el = label("tag person"); tagEls.set(a.name, el);
-        el.addEventListener("click", () => onSelect && onSelect(a.name));
+        label(a.name);
       }
       if (p.state !== a.state || !p.place) {
         p.state = a.state;
@@ -526,16 +613,14 @@ export function createOffice(container, { onSelect, colors = null } = {}) {
           sendTo(p, PLACES[a.name]);
         }
       }
-      const el = tagEls.get(a.name);
-      el.className = "tag person " + a.state + (selected === a.name ? " sel" : "");
-      setText(el, [["b", a.name], ["span", says(a)]]);
+      tagText(a.name, a.state + (selected === a.name ? " sel" : ""), a.name, says(a));
     }
   }
   let front = null, frontFurn = null;
   function setFrontDesk(pm) {            // { id, name, says, state }, or null for no front desk
     if (front && (!pm || front.name !== pm.id)) {
       scene.remove(front.g); front.g.traverse(o => { if (o.geometry) o.geometry.dispose(); });
-      people.delete(front.name); tagEls.get(front.name).remove(); tagEls.delete(front.name); delete desks[front.name];
+      people.delete(front.name); unlabel(front.name); delete desks[front.name];
       room.remove(frontFurn.group, frontFurn.chair); front = null;      // removed, not hidden: a hidden desk can still be clicked
     }
     if (!pm) return;
@@ -543,14 +628,16 @@ export function createOffice(container, { onSelect, colors = null } = {}) {
       if (!frontFurn) frontFurn = deskAt(FRONT.desk);
       for (const o of [frontFurn.group, frontFurn.chair]) { room.add(o); o.traverse(m => { m.userData.agent = pm.id; }); }
       front = makeCharacter(pm.id, false); people.set(pm.id, front); desks[pm.id] = frontFurn;
-      const el = label("tag person"); tagEls.set(pm.id, el); el.addEventListener("click", () => onSelect && onSelect(pm.id));
+      label(pm.id);
       sendTo(front, FRONT);
     }
     front.state = pm.state; front.ring.material.color.setHex(STATE_COLOR[pm.state]);
-    const el = tagEls.get(pm.id); el.className = "tag person pm " + pm.state;
-    setText(el, [["b", pm.name], ["span", pm.says]]);
+    tagText(pm.id, "pm " + pm.state, pm.name, pm.says);
   }
-  function setSelected(name) { selected = name; for (const [n, el] of tagEls) el.classList.toggle("sel", n === name); }
+  function setSelected(name) {
+    selected = name; stale = true;
+    for (const [n, el] of tagEls) { el.classList.toggle("sel", n === name); looks.get(n).key = null; }
+  }
 
   const sized = new ResizeObserver(resize);
   sized.observe(container);
