@@ -249,6 +249,18 @@ textarea { width: 100%; min-height: 104px; resize: vertical; background: var(--u
 }
 
 /* ---------- a finger, and a screen that folds. A computer with a mouse gets none of this. ---------- */
+/* On every view: big enough, apart, felt at once, no zoom and no scrolling of the page behind */
+@media (pointer: coarse) {
+  input, select, textarea { font-size: 16px !important; }          /* iOS zooms in on anything smaller */
+  button, nav a { min-width: 44px; }
+  button, a, summary, select, input, textarea, label { touch-action: manipulation; }
+  :is(button, a, summary, select, label:has(> input[type="checkbox"])):active:not(:disabled) { opacity: .6; }
+  .list, .read, main > section, dialog, .screen, .scroll, .pop, .parts, #warn { overscroll-behavior: contain; }
+  nav { gap: 8px; }
+  .row + .row, .checked div + div { margin-top: 8px; }
+  .parts { gap: 8px; }
+  .problems { margin-top: 8px; }
+}
 @media (pointer: coarse) {
   button, select, summary, input:not([type="checkbox"]), .link, .find input, .usage summary { min-height: 44px; }
   summary { align-content: center; }
@@ -260,8 +272,8 @@ textarea { width: 100%; min-height: 104px; resize: vertical; background: var(--u
   header, #warn { padding-left: calc(20px + env(safe-area-inset-left)); }
   .list { container-type: inline-size; }
   @container (max-width: 500px) {
-    .parts { gap: 0; }
-    .parts button { padding-inline: 8px; }
+    .parts { padding-inline: 8px; }
+    .parts button { padding-inline: 6px; }
     .parts .long { display: none; }
     .parts .short { display: inline; }
   }

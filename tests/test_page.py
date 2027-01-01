@@ -51,6 +51,18 @@ class LookTest(unittest.TestCase):
                 self.assertEqual(re.findall(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|DOMParser|srcdoc", f.read_text()), [])
 
 
+class TouchTest(unittest.TestCase):
+    """The rules of ui/style.css that every view relies on with a finger."""
+
+    def test_the_shared_rules_for_a_finger(self):
+        css = (HERE / "ui" / "style.css").read_text()
+        for rule in (r"input, select, textarea \{ font-size: 16px !important; \}", r":active:not\(:disabled\)[^{]*\{ opacity",
+                     r"touch-action: manipulation", r"overscroll-behavior: contain", r"button[^{]*\{ min-width: 44px"):
+            with self.subTest(rule=rule):
+                self.assertRegex(css, rule)
+        self.assertIn('addEventListener("touchstart"', (HERE / "ui" / "app.js").read_text())     # iOS shows :active only then
+
+
 def node_version():
     """The major version of node, or 0 without it."""
     if not shutil.which("node"):

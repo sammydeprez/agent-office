@@ -306,6 +306,7 @@ export function createApp(token, { loadRoom = url => import(url), build = "" } =
     tick();
   }, 5000);
 
+  document.addEventListener("touchstart", () => {}, { passive: true });      // without a listener iOS shows no :active
   goTo(location.hash.slice(1), viewOf(prefs.get("start", "auto")));
   tick();
   listen();
