@@ -696,6 +696,33 @@ class TitleTest(unittest.TestCase):
         for above in ("A heading\n\n", "- a point\n● ", "─" * 20 + "\n"):
             self.assertEqual(self.title(above + "Shall I merge it?"), "Shall I merge it?", above)
 
+    def test_in_a_list_a_finished_turn_shows_what_was_said(self):
+        listed = lambda screen, kind="reply", **more: server.list_title({"screen": screen, "kind": kind, **more})
+        rule = "─" * 40
+        for screen, want in (
+                ("● Done. The tests pass and the\n  branch is pushed.\n\n✻ Worked for 54s", "The tests pass and the branch is pushed."),
+                ("● The shop page is live.\n\n✻ Churned for 1m 2s · done 2:34 PM", "The shop page is live."),
+                ("● It is merged.\n\n※ recap: We fixed the cart. Next is the mail.\n  Then the search. (disable recaps in /config)", "It is merged."),
+                ("● It is merged. ※ recap: We fixed the cart. Next.", "It is merged."),
+                ("● It is merged.\n\n             Jump to bottom (click) ↓", "It is merged."),
+                ("● It is merged. Jump to bottom (ctrl+End) ↓\n", "It is merged."),
+                ("● It is merged.\n\n  ┌────┬────┐\n  │ a. │ b. │\n  └────┴────┘\n\n  | a | b. |", "It is merged."),
+                ("● The fix is in.\n\n  ```\n  total = price.\n  ```\n\n  return total;\n\n  $ npm test --run.", "The fix is in."),
+                ("● I ran them.\n\n⏺ Bash(npm test)\n  ⎿  42 passed.\n\n     Done in 3s.\n", "I ran them."),
+                ("● All three are in.\n\n  3.\n\n  4)", "All three are in."),
+                ("● Two things:\n\n  1. The cart is fixed.\n  2. The mail goes out.", "The mail goes out."),
+                ("● The **setup guide** has `new` pictures.", "The setup guide has new pictures."),
+                ("● All green.\n\n  ~/Work/shop · Opus · ctx 80%\n  ▸▸ auto mode on (shift+tab to cycle)", "All green."),
+                ("✽ Thinking… (esc to interrupt)\n", ""),
+                ("● " + "x" * 200 + ".", "x" * 139 + "…"),
+                ("❯ Fix the login page.\n\n  Also, make it fast.", ""),       # his own words
+                ("❯ Tidy up.\n\n● Tidied.\n\n" + rule + "\n❯ and the tests too.\n" + rule, "Tidied.")):
+            self.assertEqual(listed(screen), want or "Waits for your reply", screen)
+        self.assertEqual(listed("The guide is new.\n", viewOnly=True), "The guide is new.")
+        # a question and a stopped prompt keep their title
+        self.assertEqual(listed("● Shall I merge it?\n\n  The branch is pushed."), "Shall I merge it?")
+        self.assertEqual(listed("● It is pushed.", "blocked"), "Stopped on a prompt")
+
     def test_titles_are_never_in_a_push(self):
         old = dict(server.CONFIG["notify"])
         self.addCleanup(lambda: server.CONFIG["notify"].update(old))
@@ -710,6 +737,10 @@ class TitleTest(unittest.TestCase):
             self.assertEqual([i["title"] for i in q.listing()["open"]], ["Shall I drop the zebra table?"])
         self.assertEqual(len(notifier.pending), 2)
         self.assertNotIn("zebra", " ".join(notifier.pending))
+        # what the list shows of a turn that asks nothing is no question, to no push
+        item = {"name": "bo", "kind": "reply", "screen": "● The zebra table is gone."}
+        self.assertEqual(server.question_title(item), "Waits for your reply")
+        self.assertEqual(server.app_question(item)[1], "● The zebra table is gone.")
 
 
 class NotifierTest(unittest.TestCase):
@@ -1355,7 +1386,7 @@ class DemoTest(unittest.TestCase):
                          [("blocked", True, False), ("reply", True, False), ("reply", False, True)])
         self.assertEqual([o["key"] for o in asked[0]["options"]], ["1", "2", "3"])
         self.assertEqual([q["title"] for q in asked], ["Do you want to proceed?", "Shall I put the dark mode live?",
-                                                       "Waits for your reply"])
+                                                       "The setup guide now has the new screenshots."])
         # an answer in the demo types into no terminal
         with mock.patch.object(server, "hc", side_effect=AssertionError):
             self.assertEqual(state.answer(asked[0]["id"], None, ["1"]), (True, ""))
@@ -2620,9 +2651,9 @@ class FollowupsTest(OfficeOverHttp):
         with contextlib.closing(store.Store(config.load(cid, self.base))) as s:
             yield s
 
-    def add(self, part="waiting_on_you", key="m1", cid="acme", link="https://chat.example/m1", **more):
+    def add(self, part="waiting_on_you", key="m1", cid="acme", link="https://chat.example/m1", mine=False, **more):
         with self.store(cid) as s:
-            r = {"source": "slack", "key": key, "thread": key, "kind": "message", "author": "Anna", "mine": False, "ts": 100.0,
+            r = {"source": "slack", "key": key, "thread": key, "kind": "message", "author": "Anna", "mine": mine, "ts": 100.0,
                  "link": link, "text": self.MARK, "data": {}}
             s.put(r)
             return s.add_item(part, "Anna asks " + self.MARK, key, [r], **{"draft": "Draft " + self.MARK, **more})
@@ -2702,10 +2733,12 @@ class FollowupsTest(OfficeOverHttp):
         self.assertEqual(out["parts"]["waiting_on_you"][0], {
             "id": first, "part": "waiting_on_you", "summary": "Anna asks " + self.MARK, "draft": "Draft " + self.MARK,
             "link": "https://chat.example/m1", "source": "slack", "author": "Anna", "at": 100.0, "until": None, "group": "", "madeBy": "pm",
-            "since": 100.0, "old": True})
+            "since": 100.0, "old": True, "byMe": False})
         self.assertEqual([(i["id"], i["link"]) for i in out["parts"]["waiting_on_you"][1:]], [(second, None)])
         self.assertEqual([(i["id"], i["link"], i["group"], i["madeBy"]) for i in out["parts"]["to_do"]], [(ticket, None, "In progress", "rule")])
         self.assertEqual((out["parts"]["news"], [(i["id"], i["part"]) for i in out["closedForYou"]]), ([], [(closed, "news")]))
+        own = self.add("to_do", "m5", mine=True)            # its newest message is the user's own
+        self.assertEqual([i["byMe"] for i in self.get()[1]["parts"]["to_do"] if i["id"] == own], [True])
         self.customer("acme", level="read")
         self.assertNotIn("Draft", json.dumps(self.get()[1]))
 

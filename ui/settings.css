@@ -76,6 +76,12 @@
   .settings .wrap { display: grid; grid-template-columns: var(--half) minmax(0, 1fr); align-items: start; max-width: none; padding-inline: 0; }
   .settings .half { padding-inline: 20px; }
 }
+/* With a finger: rows that switch or open something stand apart, and what only a hover showed is there to read */
+@media (pointer: coarse) {
+  .settings .set + .set, .settings .agent + .agent { margin-top: 8px; }
+  .settings dd [title] > [aria-hidden] { display: none; }
+  .settings dd [title] > .sr { position: static; width: auto; height: auto; clip-path: none; white-space: normal; overflow-wrap: anywhere; }
+}
 /* where a field, Save and Cancel do not fit on one line, the two buttons stay together under the field */
 @media (pointer: coarse) and (max-width: 500px), (pointer: coarse) and (min-width: 821px) and (max-width: 1100px) {
   .settings .edit :is(input, select):not([type="checkbox"]) { width: 100%; }

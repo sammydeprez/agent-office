@@ -142,17 +142,21 @@ export function createCustomers(ctx) {
   const failed = s => `failed${s.failedSince ? ` since ${dayClock(s.failedSince)}` : ""}: ${s.error}`;
   // [[how it reads, its colour]] of one source, from what the last check said and what the Keychain has
   function standing(s, live, sources) {
+    // a board that cannot be read is no alarm in the Inbox: this card is where it is told, with what to do
+    const unread = s.name === "boards" ? live.boardProblems : [];
+    const boards = !unread.length ? [] : [[`${unread.length} ${unread.length === 1 ? "board was" : "boards were"} not read.`, "err"],
+      ...unread.map(b => [`${b.path}: ${b.error.replace(/\.$/, "")}.`, "mid"]),
+      ["Where it differs from Jira is not in the list. Correct the file, then press Refresh in the Inbox.", "mid"]];
     const jira = sources.find(x => x.name === "jira");
     if (s.name === "boards" && !s.error) {      // what is wrong with the boards themselves is said either way
-      if (!jira) return [["Not compared: that needs Jira.", "mid"]];
-      if (jira.error && !jira.incomplete) return [["Not compared: Jira failed.", "mid"]];
-      if (jira.okAt == null) return [["Not compared: Jira was not read yet.", "mid"]];
+      if (!jira) return [["Not compared: that needs Jira.", "mid"], ...boards];
+      if (jira.error && !jira.incomplete) return [["Not compared: Jira failed.", "mid"], ...boards];
+      if (jira.okAt == null) return [["Not compared: Jira was not read yet.", "mid"], ...boards];
     }
     // an error about the key is old news once the key is there: only a check can clear it
     if (s.key === "there" && /Keychain/.test(s.error) && !/server\.py sign-in|cannot save/.test(s.error)) return [[there(SOURCES[s.name] || s.name), "mid"]];
     let run = s.error ? [s.incomplete ? `not read completely: ${s.error}` : failed(s), "err"] : s.okAt == null ? ["never read yet", "mid"] : ["working", "good"];
-    const unread = s.name === "boards" ? live.boardProblems.length : 0;
-    if (unread && !s.error) run = [`${unread} ${unread === 1 ? "board was" : "boards were"} not read. The Inbox says why.`, "err"];
+    if (unread.length) return s.error ? [run, ...boards] : boards;
     if (s.name === "slack" && !s.error && s.okAt != null && live.channels) {
       const off = live.channels.filter(c => !c.on).length;
       const n = live.channels.length;

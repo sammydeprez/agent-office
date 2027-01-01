@@ -5,6 +5,11 @@ import { h, age, ago, dayClock, once, midnight, date } from "./dom.js";
 import { SOURCES, onlyHere } from "../followups.js";
 
 const LINES = 12;          // of a terminal screen, until you ask for all of it
+const AIR = 8;             // below the buttons, so that they do not stand on the edge
+const LEAST = 96;          // of a screen that gives way to the reply field: less than this cannot be read
+// what the terminal drew over or between what the agent said; a recap only when both of its ends are there
+const clean = screen => screen.replace(/\n?[ \t]*※ recap:(?:(?!\n[ \t]*\n)[\s\S]){0,600}?\(disable recaps in \/config\)/g, "")
+  .replace(/[ \t]*Jump to bottom \([^()\n]*\) ↓[ \t]*/g, " ");
 const TRUST = "Claude asks once whether you trust this folder, before it does anything in it. Answer that in Herdr on your Mac: this page does not answer it for you.";
 const PLAIN_KEYS = [["1", "1"], ["2", "2"], ["3", "3"], ["Enter", "enter"], ["Esc", "esc"]];
 const safe = link => typeof link === "string" && link.startsWith("https://");
@@ -35,6 +40,40 @@ export function createReading(ctx, on) {
   // With a finger the buttons stick to the foot of the pane; the line that explains them stays in the text, after them.
   const touch = matchMedia("(pointer: coarse)").matches;
   const back = () => h("button", { type: "button", class: "back", onclick: on.back }, "‹ Inbox");
+  const narrow = matchMedia("(max-width: 820px)");
+  // to the reply field, for when it cannot be in sight together with its buttons
+  function reply(area) {
+    return h("button", { type: "button", class: "link reply", hidden: "", onclick: () => {
+      area.focus({ preventScroll: true });
+      area.closest("label").scrollIntoView({ block: "start" });
+    } }, "Reply");
+  }
+  /* With a finger or on a narrow screen: the screen text gives way until the reply field and the buttons show. Where
+     that is not enough, "Reply" stands at the top and nothing sticks over the field. */
+  function fit() {
+    const p = pane;
+    if (!p || !p.jump) return;
+    // while you type, the keyboard can take height away: then nothing moves
+    if (document.activeElement === p.area && p.width === el.clientWidth) return;
+    p.width = el.clientWidth;
+    const { jump, node, screen } = p;
+    jump.hidden = true; node.classList.remove("loose");
+    if (screen) { screen.style.maxHeight = ""; screen.classList.remove("cut"); p.more.hidden = p.short; }
+    if (!(touch || narrow.matches) || !p.area.offsetParent || !el.clientHeight) return;
+    node.classList.add("loose");                 // buttons that stick would be measured where they stick
+    const ends = [p.area, ...node.querySelector(".do").querySelectorAll("button")].filter(n => n.offsetParent).map(n => n.getBoundingClientRect().bottom);
+    let over = Math.max(...ends) + AIR - el.getBoundingClientRect().top + el.scrollTop - el.clientHeight;
+    const room = screen && !p.all ? screen.getBoundingClientRect().height - over : 0;
+    if (over > 0 && room >= LEAST) {
+      screen.style.maxHeight = room + "px"; screen.classList.add("cut"); p.more.hidden = false;
+      screen.scrollTop = screen.scrollHeight || 0;          // the end of it
+      over = 0;
+    }
+    if (over <= 0) return node.classList.remove("loose");
+    const place = narrow.matches ? p.top : p.titled;
+    if (jump.parentNode !== place) place.append(jump);
+    jump.hidden = false;
+  }
   const button = (label, cls, onclick) => h("button", { type: "button", class: "b" + (cls ? " " + cls : ""), onclick }, label);
   const NOT_COPIED = "Not copied. Select the text and copy it yourself.";
   // failed() shows that it did not work where it stays: the other tab may be in front by now
@@ -60,23 +99,25 @@ export function createReading(ctx, on) {
     area.oninput = () => { answers.set(id, area.value); errors.delete(row.key); set(err, ""); };
     area.onkeydown = e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.repeat) sendBtn.click(); };
     more.onclick = () => { if (!full.delete(id)) full.add(id); on.redraw(); };
-    const node = h("article", {}, back(), h("div", {}, meta, title, about), h("div", { class: "term" }, screen, more), note, pick, label,
+    const jump = reply(area), top = h("div", { class: "top" }, back()), titled = h("div", { class: "titled" }, title);
+    const node = h("article", {}, top, h("div", {}, meta, titled, about), h("div", { class: "term" }, screen, more), note, pick, label,
       h("div", { class: "do" }, sendBtn, focus, dismiss, mute, touch ? null : keeps, wait, err), touch ? keeps : null);
     let mark;                                  // of the prompt that the choices are for
-    return { node, update(row, d) {
+    return { node, area, jump, top, titled, screen, more, update(row, d) {
       const q = row.q, blocked = q.kind === "blocked", talk = (d.discussions || []).some(t => t.address === q.address);
       if (mark !== undefined && mark !== q.mark) on.changed(row.key);
       mark = q.mark;
       const ticket = (d.agents || []).flatMap(a => a.now).find(e => e.via === "terminal" && e.address === q.address && ![q.address, q.name, row.who].includes(e.ticket));
       set(meta, [[row.who, row.customerName].filter(Boolean).join(", "), [ticket && ticket.ticket, "terminal " + q.address].filter(Boolean).join(", "),
-                 `${q.ask ? "waiting" : "finished"} ${age(q.askedAt, d.now)}`].join(" · "));
+                 `${!q.ask ? "finished" : blocked ? "waiting" : "waits for your reply ·"} ${age(q.askedAt, d.now)}`].join(" · "));
       set(title, q.title);
       about.hidden = !row.about; set(link, row.about ? row.about.text : "");
       set(words, talk ? "Your reply" : "Your reply. It is typed into this terminal and sent with Enter.");
       // the answer in a discussion is what you came for, so all of it shows until you fold it
-      const lines = (q.screen || "").replace(/\s+$/, "").split("\n"), all = full.has(id) !== (talk && !blocked);
+      const lines = clean(q.screen || "").replace(/\s+$/, "").split("\n"), all = full.has(id) !== (talk && !blocked);
       set(screen, (all ? lines : lines.slice(-LINES)).join("\n") || "(screen is empty)");
-      more.hidden = lines.length <= LINES; set(more, all ? "Show less" : `Show all ${lines.length} lines`);
+      this.all = all; this.short = lines.length <= LINES && !full.has(id);
+      more.hidden = this.short; set(more, all ? "Show less" : `Show all ${lines.length} lines`);
       note.hidden = !q.viewOnly && !q.trust;
       set(note, q.trust ? TRUST : d.mode.herdr ? "Answer it in its own terminal: this session is not in a Herdr terminal on this computer."
         : "Answer it in its own terminal: without Herdr this page can show questions, not answer them.");
@@ -138,10 +179,11 @@ export function createReading(ctx, on) {
     done.onclick = () => on.act(pane.row, "done");
     not.onclick = () => on.act(pane.row, "not_mine");
     undo.onclick = () => on.act(pane.row, "reopen");
-    const node = h("article", {}, back(), h("div", {}, meta, title), status, said, label,
+    const jump = reply(area), top = h("div", { class: "top" }, back()), titled = h("div", { class: "titled" }, title);
+    const node = h("article", {}, top, h("div", {}, meta, titled), status, said, label,
       h("div", { class: "do" }, main, done, tomorrow, when, not, talk.button, undo, touch ? null : here, wait, err),     // a failure shows where the buttons are
       touch ? here : null, form, talk.box);
-    return { node, busy(flag) {
+    return { node, area, jump, top, titled, busy(flag) {
       talk.update(flag);
       if (pane.row.kind !== "item") talk.button.hidden = talk.box.hidden = true;
     }, update(row, d) {
@@ -152,6 +194,7 @@ export function createReading(ctx, on) {
       lists.messages(it).then(got => {
         once(said, [got, open], () => got.error ? [h("p", { class: "mid" }, "The messages could not be read: " + got.error)]
           : got.messages.map(m => h("p", {}, h("b", {}, `${m.mine ? "You" : m.author || source}, ${dayClock(m.at).replace(/^today /, "")}`), m.text)));
+        if (pane.node === node) fit();          // the messages push the draft down
       });
       const mine = changed(it), text = mine ?? it.draft;
       label.hidden = !it.draft && mine == null;
@@ -205,7 +248,9 @@ export function createReading(ctx, on) {
       pane.update(row, d);
       this.busy(on.pending(row.key));
       set(pane.node.querySelector(".err"), errors.get(row.key) || "");
+      fit();
     },
+    fit,
     gone(key) {
       if (pane && pane.key === key && pane.kind === "gone") return;
       const was = pane && pane.key === key ? pane : null;
