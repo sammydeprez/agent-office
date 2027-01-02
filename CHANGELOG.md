@@ -7,10 +7,12 @@
   cost of the counted tokens, agents, tickets and a CSV. The spend elsewhere on the page says "main sessions only" where
   it lacks the subagents. The record is kept in `~/.agent-office/hours/`, without any text, and outlives the logs.
 - Beside those hours, in an opened customer: your merge requests and the tickets they delivered (from the local git
-  history), the median hours and list price per ticket, an estimate of your own time, the share of reviewing, fix rounds
-  and how long agents waited for you. "Tickets as CSV" (`--tickets`) has a row per delivered ticket. The CSV of the hours
-  has six new columns behind the others. The first count after this update reads the logs once more; the hours that are
-  recorded do not change.
+  history), the median and average hours and list price per ticket with what is not in them, an estimate of your own time,
+  the share of reviewing, fix rounds and how long agents waited for you. "Delivered tickets (CSV)" (`--tickets`) has a row
+  per delivered ticket. The CSV of the hours has new columns behind the others.
+- Hours are tied to a ticket by the brief of an agent before the folder it stands in, and an agent with one ticket gives it
+  all its time at that customer. The first count after this update reads the logs once more for that; the totals per day
+  and customer do not change, and a day of which a log is gone keeps its figures.
 - Inbox: an agent that finished its turn shows the last thing it said, not only that it waits. Where that
   ends in code, a table or a bare "Done", it still says that it waits. Notifications are unchanged.
 - Inbox: To do names the source in place of your own name, every row shows its customer under All customers,

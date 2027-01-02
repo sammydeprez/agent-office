@@ -393,6 +393,60 @@ class PlaceTest(Case):
         self.assertEqual(tickets("acme"), [("(workspace)", "", 30)])
 
 
+    def test_the_one_brief_of_an_agent_goes_before_the_folder_it_stands_in(self):
+        for ticket in ("SHOP-7", "SHOP-8"):
+            (self.shop / ".agent-work" / "tickets" / ticket).mkdir()
+        brief = lambda *tickets: "Briefs: " + " ".join(f"{self.shop}/.agent-work/tickets/{t}/brief.md" for t in tickets)
+        there, portal = self.root / "worktrees" / "shop-SHOP-142", self.root / "C-Globex" / "worktrees" / "portal-PORT-1"
+        (self.portal / ".agent-work" / "tickets" / "PORT-1").mkdir(parents=True)
+        for name, text, folders, tickets in (
+                ("one", brief("SHOP-7"), (there,), {"SHOP-7": 30}),
+                ("two: the folder", brief("SHOP-7", "SHOP-8"), (there,), {"SHOP-142": 30}),
+                ("none: the folder", "no path", (there,), {"SHOP-142": 30}),
+                ("for another customer the folder", brief("SHOP-7"), (there, portal), {"SHOP-7": 30, "PORT-1": 30})):
+            with self.subTest(name):
+                shutil.rmtree(self.store, True)
+                log = Log(there, True).msg(0, text, who="coordinator")
+                for n, folder in enumerate(folders):
+                    log.cwd = str(folder)
+                    log.run(n * 30)
+                self.write("s/subagents/agent-1", log, {"agentType": "builder"})
+                self.count()
+                self.assertEqual({t["ticket"]: round(t["active"]) for c in hours.report(self.store, "2026-03")["customers"] for t in c["tickets"]}, tickets)
+
+    def test_an_agent_with_one_ticket_gives_it_all_its_time_at_that_customer(self):
+        (self.shop / ".agent-work" / "tickets" / "SHOP-7").mkdir()
+        one, two = self.root / "worktrees" / "shop-SHOP-142", self.root / "worktrees" / "shop-SHOP-7"
+        found = lambda: {t["ticket"]: round(t["active"]) for t in self.report()["tickets"]}
+        log = Log(self.shop, True).msg(0, "no path", who="coordinator").run(0)
+        path = self.write("s/subagents/agent-1", log, {"agentType": "builder"})
+        self.count()
+        self.assertEqual(found(), {"": 30})
+        total = [round(x, 6) for x in self.sums()]
+        for n, (folder, tickets) in enumerate(((one, {"SHOP-142": 60}), (self.shop, {"SHOP-142": 90}), (two, {"": 60, "SHOP-142": 30, "SHOP-7": 30}),
+                                               (self.portal, {"": 60, "SHOP-142": 30, "SHOP-7": 30})), 1):
+            log.cwd = str(folder)
+            path.write_text(log.run(n * 30).text())                    # the log grows, over several counts
+            self.count()
+            self.assertEqual(found(), tickets)
+        self.assertEqual([round(t["active"]) for t in self.report("globex")["tickets"]], [30])        # never another customer's
+        self.count()
+        self.assertEqual((found(), self.report()["agents"][0]["runs"]), (tickets, 1))
+        self.assertGreater(self.sums()[0], total[0])
+        # your own session works on many tickets: what it did outside them is not theirs
+        shutil.rmtree(self.store)
+        path.unlink()
+        log = Log(self.shop).msg(0).run(0)
+        log.cwd = str(one)
+        self.write("a", log.run(30))
+        self.count()
+        self.assertEqual(found(), {"": 30, "SHOP-142": 30})
+
+    def sums(self):
+        with contextlib.closing(sqlite3.connect(self.store / "hours.db")) as db:
+            return db.execute("select sum(active), sum(input), sum(output) from rows").fetchone()
+
+
 class TypedTest(Case):
     def test_only_what_he_typed_counts(self):
         log = Log(self.shop).msg(0).says(5).msg(20, "<hc from=\"bo\">done</hc>").says(25).msg(40, who="peer").says(45)
@@ -501,7 +555,7 @@ class KeptTest(Case):
             self.assertEqual(got["older"], {"days": 1, "definitions": [hours.DEFINITION - 1]})
             self.assertEqual({r["definition"] for r in csv.DictReader(io.StringIO(hours.csv_text(self.store, "2026-03")))},
                              {str(hours.DEFINITION - 1)})
-            self.assertIn("1 day is counted by an earlier rule (definition 2)", server.hours_text(got, {}))
+            self.assertIn(f"1 day is counted by an earlier rule (definition {hours.DEFINITION - 1})", server.hours_text(got, {}))
 
     def test_csv(self):
         self.write("a", Log(self.shop).msg(0).run(0))
@@ -521,7 +575,7 @@ class KeptTest(Case):
         self.assertEqual((priced["price_known"], priced["unpriced_tokens"]), ("yes", "0"))
         self.assertGreater(float(priced["cost_usd_list_price"]), 0)
         self.assertEqual((day["clock_seconds"], day["recorded_from"], day["recorded_to"], day["definition"]),
-                         ("30.0", "2026-03-10", "2026-03-11", "1"))
+                         ("30.0", "2026-03-10", "2026-03-11", str(hours.DEFINITION)))
         got = hours.report(self.store, "2026-03")
         self.assertEqual((got["recorded"], got["partial"]), (["2026-03-10", "2026-03-11"], True))
         self.assertEqual(hours.csv_text(self.store, "2026-03", "globex").splitlines()[1:], [])
@@ -594,6 +648,11 @@ class CostTest(Case):
                 self.assertRegex(err, r"The count of \d.* failed")
                 self.assertEqual(code, 1)
                 self.assertRegex(command()[0], r"The count of \d.* failed")
+            err, code = command("--csv")[1:]
+            self.assertRegex(err, r"^Merges can be missing\. Could not be read at the last count: [^\n]+\.\n$")
+            self.assertEqual(code, 1)                                  # the made-up repos are no repos for git
+            for repo in self.root.rglob(".git"):
+                subprocess.run(["git", "init", "-q", str(repo.parent)], check=True)
             self.assertEqual(command("--csv")[1:], ("", 0))
 
 
@@ -616,8 +675,9 @@ class StatsCase(Case):
                "GIT_COMMITTER_NAME": committer[0], "GIT_COMMITTER_EMAIL": committer[1], "GIT_COMMITTER_DATE": when}
         return subprocess.run(["git", "-C", str(repo), *args], env=env, check=True, capture_output=True, text=True, input="").stdout.strip()
 
-    def commit(self, repo, at, subject, body="", author=ME, committer=ME, side=(), branch="main"):
-        """One commit on a branch of origin. side: the authors of the commits of a side that it merges."""
+    def commit(self, repo, at, subject, body="", author=ME, committer=ME, side=(), branch="main", base=None):
+        """One commit on a branch of origin. side: the authors of the commits of a side that it merges, which was started
+        from the branch base."""
         if repo not in self.tips:
             self.git(repo, "init", "-q")
             self.git(repo, "config", "user.name", "Example, Ann")            # as a company writes it, and another address
@@ -626,7 +686,7 @@ class StatsCase(Case):
             self.tree = self.git(repo, "mktree")
             self.tips[repo] = {"main": self.git(repo, "commit-tree", self.tree, "-m", "first", at=-200 * 86400)}
         tips = self.tips[repo]
-        parents, tip = [tips.setdefault(branch, tips["main"])], tips[branch]
+        parents, tip = [tips.setdefault(branch, tips["main"])], tips[base or branch]
         for n, who in enumerate(side):
             tip = self.git(repo, "commit-tree", self.tree, "-p", tip, "-m", f"step {n}", at=at - 600 + n, author=who)
         parents += [tip] if side else []
@@ -654,14 +714,18 @@ class StatsCase(Case):
 
 
 class DeliveredTest(StatsCase):
+    def merges(self, what="number, ticket"):
+        return self.kept(f"select {what} from merges")
+
     def test_every_form_of_a_merge_once_and_only_his(self):
         self.write("a", Log(self.shop).msg(-5 * 86400).run(-5 * 86400))
-        for n, (at, subject, more) in enumerate((
+        for at, subject, more in (
                 (10, "Merge pull request #11 from acme/feat/a", dict(body="A title", side=[ME])),
                 (20, "Another title (#12)", dict(committer=GITHUB)),
                 (30, "Merge branch 'feat/c' into 'main'", dict(body="C\n\nSee merge request acme/shop!13", side=[ME, ME, OTHER], author=OTHER)),
                 (40, "Merge pull request 14 from feat/d into main", dict(side=[ME])),
                 (50, "Merged PR 15: a title", {}),
+                (55, "Merged PR 11: another number 11, from where the repo was before", {}),
                 # none of his, or no merge request
                 (60, "Merge pull request #21 from acme/feat/x", dict(side=[OTHER])),
                 (61, "Merge pull request #22 from acme/feat/y", dict(side=[ME, OTHER, OTHER])),       # he only helped
@@ -669,75 +733,154 @@ class DeliveredTest(StatsCase):
                 (63, "fix: about an issue (#24)", {}),
                 (64, "Merge pull request #25 from acme/develop", dict(side=[ME])),
                 (65, "Merge branch 'release/2.0' into 'main'", dict(body="See merge request acme/shop!26", side=[ME])),
-                (66, "Merge branch 'main' into feat/a", dict(side=[ME])))):
+                (66, "Merge branch 'main' into feat/a", dict(side=[ME]))):
             self.commit(self.shop, at, subject, **more)
         self.commit(self.shop, 2 * 86400, "Merge pull request #11 from acme/feat/a", body="A title", side=[ME], branch="production")
-        self.commit(self.shop, 70, "Merge pull request #27 from acme/feat/z", side=[ME], branch="feat/long")       # not delivered yet
+        # merged into a branch that is not long-lived: delivered by the merge of that one, when it comes
+        self.commit(self.shop, 70, "Merge pull request #27 from acme/feat/z", side=[ME], branch="feat/long")
+        self.commit(self.shop, 86400, "Merge pull request #28 from acme/feat/long", side=[ME], base="feat/long")
+        # main is far behind: what develop had already is not what this one brought
+        for n in range(3):
+            self.commit(self.shop, 80 + n, "step of another", author=OTHER, branch="develop")
+            self.commit(self.shop, 90 + n, "step of another", author=OTHER, branch="feat/cloud-dev")       # long-lived, by what it is called
+        self.commit(self.shop, 86400 + 9, "Merge pull request #29 from acme/feat/late", side=[ME], base="develop")
+        self.commit(self.shop, 86400 + 10, "Merge pull request #30 from acme/feat/later", side=[ME], base="feat/cloud-dev")
         self.count(DAY + 3 * 86400)
-        self.assertEqual(self.kept("select number, day from merges"), [(str(n), "2026-03-10") for n in range(11, 16)])
-        before = self.kept("select * from merges")
-        shutil.rmtree(self.shop / ".git")                              # a repo that is gone takes nothing with it
+        first = [("azure", "11", "2026-03-10"), ("azure", "14", "2026-03-10"), ("azure", "15", "2026-03-10"), ("github", "11", "2026-03-10"),
+                 ("github", "12", "2026-03-10"), ("github", "28", "2026-03-11"), ("github", "29", "2026-03-11"),
+                 ("github", "30", "2026-03-11"), ("gitlab", "13", "2026-03-10")]
+        self.assertEqual(self.merges("kind, number, day"), first)
+        # the folder gets another name, then the repo another address: the same merges, under the name of now
+        moved = self.shop.with_name("store")
+        self.shop.rename(moved)
         self.count(DAY + 3 * 86400)
-        self.assertEqual(self.kept("select * from merges"), before)
+        self.assertEqual((self.merges("kind, number, day"), self.kept("select distinct repo from merges")), (first, [("store",)]))
+        self.git(moved, "config", "remote.origin.url", "https://ann@git.example.org/new/shop.git")
+        self.count(DAY + 3 * 86400)
+        self.assertEqual(self.merges("kind, number, day"), first)
+        shutil.rmtree(moved / ".git")                                  # a repo that is gone takes nothing with it
+        self.count(DAY + 3 * 86400)
+        self.assertEqual(self.merges("kind, number, day"), first)
 
-    def test_a_ticket_only_when_it_is_certain(self):
-        ids = {"SHOP-1", "SHOP-12", "SHOP-12-followup", "41", "upload-limits", "review"}
-        for branch, title, body, ticket in (
+    def test_a_ticket_only_when_all_that_is_named_agrees(self):
+        ids = dict.fromkeys(("SHOP-1", "SHOP-12", "SHOP-12-followup", "41", "upload-limits", "review"), "")
+        for branch, title, body, tickets in (
                 ("feat/SHOP-12-cart", "x", "", "SHOP-12"), ("x", "shop-12: cart", "", "SHOP-12"),
-                ("x", "SHOP-12-followup", "", "SHOP-12-followup"), ("x", "SHOP-123 and XSHOP-12", "", ""),
-                ("feat/SHOP-1", "SHOP-12", "", ""), ("feat/41-cart", "x", "", "41"), ("x", "cart (#41)", "", "41"), ("x", "41 carts", "", ""),
-                ("x", "x", "Closes #41", "41"), ("x", "x", "as in #41", ""), ("x", "x", "For SHOP-12.", "SHOP-12"),
-                ("x", "x", "SHOP-1, SHOP-12", ""), ("fix/upload-limits", "x", "", "upload-limits"), ("fix/7-upload-limits", "x", "", "upload-limits"),
+                ("x", "SHOP-12-followup", "", "SHOP-12-followup"), ("x", "XSHOP-12", "", ""),
+                ("x", "SHOP-123", "", "SHOP-123"), ("feat/SHOP-12", "SHOP-99: cart", "", "SHOP-12 SHOP-99"),       # a key without a folder
+                ("feat/SHOP-1", "SHOP-12", "", "SHOP-1 SHOP-12"), ("feat/41-cart", "x", "", "41"), ("x", "cart (#41)", "", "41"),
+                ("x", "41 carts", "", ""), ("x", "x", "Closes #41", "41"), ("x", "x", "as in #41", ""), ("x", "x", "For SHOP-12.", "SHOP-12"),
+                ("x", "x", "SHOP-1, SHOP-12", "SHOP-1 SHOP-12"), ("x", "x", "Closes #41; work for SHOP-12", "41 SHOP-12"),
+                ("feat/SHOP-12", "x", "after SHOP-1", "SHOP-1 SHOP-12"), ("fix/upload-limits", "x", "", "upload-limits"),
+                ("fix/7-upload-limits", "x", "", "upload-limits"), ("fix/upload-limits", "SHOP-1", "", "SHOP-1 upload-limits"),
                 ("x", "the upload-limits", "", ""), ("feat/review", "x", "", "")):
             with self.subTest(branch=branch, title=title, body=body):
-                self.assertEqual(stats.by_name(branch, title, ids) or stats.by_body(body, ids), ticket)
+                self.assertEqual(stats.evidence(branch, title, body, ids), set(tickets.split()))
 
-    def test_a_ticket_by_the_link_in_an_agents_log_and_by_the_branch_in_its_report(self):
+    def test_every_copy_tells_the_ticket_and_a_later_count_corrects_it(self):
+        self.write("a", Log(self.shop).msg(-5 * 86400).run(-5 * 86400))
+        for ticket in ("SHOP-17", "SHOP-18", "SHOP-19"):
+            self.ticket(ticket)
+        for n, other in ((17, "SHOP-17"), (18, "SHOP-19")):
+            self.commit(self.shop, n, f"{'A title' if n == 17 else 'SHOP-18: title'} (#{n})", committer=GITHUB)
+            self.commit(self.shop, 86400 + n, f"Merge pull request #{n} from acme/feat/{other}", side=[ME], branch="production")
+        self.count(DAY + 3 * 86400)
+        self.assertEqual(self.merges("number, day, ticket"), [("17", "2026-03-10", "SHOP-17"), ("18", "2026-03-10", "")])       # 18: two tickets
+        self.commit(self.shop, 2 * 86400, "Merge pull request #17 from acme/feat/SHOP-19", side=[ME], branch="staging")
+        self.count(DAY + 3 * 86400)
+        self.assertEqual(self.merges()[0], ("17", ""))
+
+    def test_a_ticket_by_the_branch_in_its_report(self):
         self.ticket("SHOP-150", brief="Build it on branch `feat/blue`.")
         self.ticket("SHOP-151", brief="On branch feat/shared")
         self.ticket("SHOP-152", builder="On branch feat/shared")
-        link = dict(prNumber=31, prRepository="acme/shop", prUrl="https://git.example.com/acme/shop/31")
-        log = Log(self.shop).add(0, "agent-setting", agentSetting="builder").msg(0, f"Brief: {self.shop}/.agent-work/tickets/SHOP-142/brief.md", who="coordinator").run(0).add(50, "pr-link", **link)
-        del log.lines[-1]["cwd"]                                       # such a line has none
-        self.write("a", log)
-        self.write("b", Log(self.shop).msg(0).run(0).add(50, "pr-link", **{**link, "prNumber": 33}))      # a log without a ticket
-        for n, branch in ((31, "feat/red"), (32, "feat/blue"), (33, "feat/green"), (34, "feat/shared")):
+        self.write("a", Log(self.shop).msg(0).run(0).add(50, "pr-link", prNumber=33, prRepository="acme/shop"))       # a link tells nothing
+        for n, branch in ((32, "feat/blue"), (33, "feat/green"), (34, "feat/shared")):
             self.commit(self.shop, 100 + n, f"Merge pull request #{n} from acme/{branch}", side=[ME])
         self.count()
-        self.assertEqual(self.kept("select number, ticket from merges"), [("31", "SHOP-142"), ("32", "SHOP-150"), ("33", ""), ("34", "")])
+        tied = [("32", "SHOP-150"), ("33", ""), ("34", "")]
+        self.assertEqual(self.merges(), tied)
+        shutil.rmtree(self.shop / ".agent-work" / "tickets" / "SHOP-150")         # cleaned away: what it said is known
+        self.commit(self.shop, 200, "Merge pull request #35 from acme/feat/red", side=[ME])
+        self.count()
+        self.assertEqual(self.merges(), [*tied, ("35", "")])
         got = self.stats()
-        self.assertEqual((got["merges"], got["tied"], got["tickets"]), (4, 2, 2))
+        self.assertEqual((got["merges"], got["tied"], got["tickets"]), (4, 1, 1))
+
+    def work(self, ticket, at, seconds, role="builder", repo=None):
+        """An agent with this ticket's brief."""
+        repo = repo or self.shop
+        (repo / ".agent-work" / "tickets" / ticket).mkdir(parents=True, exist_ok=True)
+        self.write(f"{repo.name}-{ticket}-{role}-{at}", Log(repo).add(at, "agent-setting", agentSetting=role)
+                   .msg(at, f"Brief: {repo}/.agent-work/tickets/{ticket}/brief.md", who="coordinator").run(at, seconds=seconds - 10))
+
+    def test_one_name_in_two_workspaces_is_two_tickets_but_a_key_is_one(self):
+        hub = self.root / "C-Acme" / "hub"
+        for ticket, here, there in (("41", 600, 900), ("SHOP-9", 100, 200)):
+            self.work(ticket, 86400, here)
+            self.work(ticket, 86400 + 2000, there, repo=hub)
+        for n, name in ((1, "41"), (2, "SHOP-9")):
+            self.commit(self.shop, 2 * 86400 + n, f"Merge pull request #{n} from acme/feat/{name}", side=[ME])
+        self.write("first", Log(self.portal).msg(0).run(0))
+        self.count(DAY + 3 * 86400)
+        rows = {r["ticket"]: (r["workspace"], r["active_seconds"]) for r in csv.DictReader(io.StringIO(stats.tickets_csv(self.store, "2026-03", "acme")))}
+        self.assertEqual(rows, {"41": ("shop", "600.0"), "SHOP-9": ("", "300.0"), stats.REST: ("", "900.0")})
 
     def test_a_ticket_counts_whole_in_the_month_of_its_last_merge_or_is_left_out(self):
-        def work(ticket, day, seconds, role="builder"):
-            self.ticket(ticket)
-            self.write(f"{ticket}-{day}", Log(self.shop).add(day * 86400, "agent-setting", agentSetting=role).msg(day * 86400, f"Brief: {self.shop}/.agent-work/tickets/{ticket}/brief.md", who="coordinator")
-                       .run(day * 86400, seconds=seconds - 10))
         for ticket, days, merged in (("SHOP-200", (1, 2), (1, 3)), ("SHOP-201", (2,), (3,)), ("SHOP-202", (0,), (3,)), ("SHOP-203", (2, 25), (3,)),
                                      ("SHOP-204", (2,), (3, 25)), ("SHOP-205", (), (3,)), ("SHOP-206", (2,), (3,)), ("SHOP-207", (2,), (3,))):
             for day in days:
-                work(ticket, day, 60 if ticket == "SHOP-201" else 100, "reviewer" if ticket == "SHOP-207" else "builder")
+                self.work(ticket, day * 86400, 60 if ticket == "SHOP-201" else 100, "reviewer" if ticket == "SHOP-207" else "builder")
             self.ticket(ticket)
             for day in merged:
                 self.commit(self.shop, day * 86400 + int(ticket[-1]) * 1000, f"Merge pull request #{ticket[-3:]}{day} from acme/{ticket}", side=[ME])
         os.utime(self.ticket("SHOP-206", brief="x") / "brief.md", (DAY - 9 * 86400,) * 2)      # written before the record
+        # an agent on two tickets, and also without one: that can be of each
+        for n, name in ((8, "SHOP-208"), (9, "SHOP-209")):
+            self.work(name, 2 * 86400 + 5000, 100)
+            self.commit(self.shop, 3 * 86400 + n * 1000, f"Merge pull request #{n} from acme/{name}", side=[ME])
+        both = Log(self.root / "worktrees" / "shop-SHOP-208", True).msg(2 * 86400 + 9000, "no path", who="coordinator").run(2 * 86400 + 9000)
+        for n, cwd in enumerate((self.shop, self.root / "worktrees" / "shop-SHOP-209")):
+            both.cwd = str(cwd)
+            both.run(2 * 86400 + 9030 + n * 90, seconds=80 - 60 * n)
+        self.write("s/subagents/agent-1", both, {"agentType": "reviewer"})
         self.count(DAY + 30 * 86400)
         got = self.stats()
-        self.assertEqual((got["merges"], got["tickets"], got["whole"], got["lacks"]), (9, 7, 2, {"began before": 2, "goes on": 1, "no hours": 1, "not built": 1}))
-        self.assertEqual({k: round(v) for k, v in got["active"].items()}, {"median": 130, "least": 60, "most": 200})
+        self.assertEqual((got["merges"], got["tickets"], got["whole"], got["later"], got["lacks"]),
+                         (11, 9, 2, 1, {"began before": 2, "goes on": 1, "no hours": 1, "not built": 1, "unsure": 2}))
+        self.assertEqual({k: round(v) for k, v in got["active"].items()}, {"median": 130, "average": 130, "least": 60, "most": 200})
         self.assertIsNone(got["cost"])                                 # a model without a price: no price, not 0
         self.assertEqual(self.stats(month="2026-04")["tickets"], 1)
         rows = {r["ticket"]: r for r in csv.DictReader(io.StringIO(stats.tickets_csv(self.store, "2026-03")))}
         self.assertEqual([rows["SHOP-200"][k] for k in ("customer", "first_day", "last_day", "merged_day", "merge_requests", "active_seconds",
-                                                        "cost_usd_list_price", "fix_rounds", "complete")],
-                         ["acme", "2026-03-11", "2026-03-12", "2026-03-13", "2", "200.0", "", "", "yes"])
-        self.assertEqual((rows["SHOP-202"]["complete"], rows["SHOP-202"]["why_not_complete"]), ("no", "began before the record, or may have"))
-        self.assertEqual(rows["SHOP-207"]["why_not_complete"], "no building under it: that was not tied to a ticket")
+                                                        "cost_usd_list_price", "price_known", "fix_rounds", "in_median", "recorded_from")],
+                         ["acme", "2026-03-11", "2026-03-12", "2026-03-13", "2", "200.0", "", "no", "", "yes", "2026-03-10"])
+        self.assertEqual((rows["SHOP-202"]["in_median"], rows["SHOP-202"]["why_not_in_median"]), ("no", "may have begun before the record"))
+        self.assertEqual(rows["SHOP-207"]["why_not_in_median"], "no builder's hours found for it")
         self.assertNotIn("SHOP-204", rows)
+        # the columns of this month add up to the customer's month; those of all hours have another month's as well
+        month = {m: next(c for c in hours.report(self.store, m)["customers"] if c["customer"] == "acme")["active"] for m in ("2026-03", "2026-04")}
+        for m in month:
+            rows = list(csv.DictReader(io.StringIO(stats.tickets_csv(self.store, m, "acme"))))
+            self.assertAlmostEqual(sum(float(r["active_seconds_this_month"]) for r in rows), month[m], places=1)
+            self.assertEqual(rows[-1]["ticket"], stats.REST)
+        self.assertEqual(round(sum(float(r["active_seconds"]) for r in rows) - month["2026-04"]), 100)          # of SHOP-204, in March
 
-    def test_fix_rounds_stay_and_an_old_fetch_is_said(self):
+    def test_fix_rounds_as_reports_name_them(self):
+        status = "# Bo (builder) · T-1\nStatus: pass · abc\n"
+        for reports, files, rounds in (
+                (["# Bo\n## Round 1\n## Round 2\n## Round 3\ntext\n## Round 2\n"], (), 2), (["## Fix round 1\n## Fix round 2 (2026-03-01)"], (), 2),
+                (["## Round 2 (2026-03-01): fix round 1"], (), 1), (["## G1, round 2\n## G2, round 2\n## G1, round 1"], (), 2),
+                (["## Part A round 1"], (), 0), (["## Fix round 2.4.2-1 (2026-03-01)\n## Fix round 2.4.2-2"], (), 2),
+                (["# Bo (builder) · T-1, round 2\n", "# Bo (builder) · T-1, fix round 1\n"], (), 1), (["## Built"], ("fix-round-1", "fix-round-2", "brief"), 2),
+                (["## Round 2026-03-01d\n### Correction to round 2"], (), None), ([status], (), 0), ([status + "## Round 2"], ("fix-1",), 1),
+                (["## Built"], ("fix-pr-3",), None), ([], ("fix-round-1",), None)):
+            with self.subTest(reports=reports, files=files):
+                self.assertEqual(stats.rounds_of(reports, files), rounds)
+
+    def test_fix_rounds_stay_and_an_old_fetch_or_a_repo_that_fails_is_said(self):
         self.write("a", Log(self.shop).msg(0).run(0))
-        folder = self.ticket("SHOP-142", builder="# Bo\n## Round 1\n## Round 2\n## Round 3\ntext\n## Round 2\n")
+        folder = self.ticket("SHOP-142", builder="## Round 2\n## Round 3\n")
         self.ticket("SHOP-143", brief="no report")
         for n in (2, 3):
             self.commit(self.shop, 100 + n, f"Merge pull request #{n} from acme/SHOP-14{n}", side=[ME])
@@ -745,14 +888,24 @@ class DeliveredTest(StatsCase):
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text("")
             os.utime(file, (DAY + 200,) * 2)
+        shutil.rmtree(self.portal / ".git")
         self.count(DAY + 86400)
         self.assertEqual(self.stats()["behind"], [])
         shutil.rmtree(folder)
+        (self.portal / ".git").mkdir()                                 # git cannot read it, and nothing else is known of this customer
         self.count(DAY + 4 * 86400)
         got = self.stats()
         self.assertEqual((got["rounds"]["median"], got["roundsOf"]), (2, 1))           # of SHOP-143 none are known: not 0
-        self.assertEqual([b["repo"] for b in got["behind"]], ["shop"])
-        self.assertIn(("Merges can be missing", "shop: last fetched on 10 March."), stats.lines(got))
+        about = {label: (figures, more) for label, figures, more in stats.lines(got)}
+        self.assertEqual(about["Delivered, maybe more"], ("", "Merges after the last fetch are not counted. shop: fetched on 10 March."))
+        self.assertEqual(list(about)[:3], ["Delivered", "Delivered, maybe more", "Your own time (estimate)"])
+        self.assertEqual(stats.lines(self.stats("globex"))[0][2], "Merges after the last fetch are not counted. portal: could not be read.")
+        report = stats.report(self.store, "2026-03")["stats"]
+        self.assertIn({"customer": "globex", "repo": "portal"}, report["failed"])
+        self.assertEqual(stats.failed_text(report, "globex"), "Merges can be missing. Could not be read at the last count: portal.")
+        self.assertEqual(stats.failed_text(report, "acme"), "")
+        rows = [r for r in csv.DictReader(io.StringIO(stats.csv_text(self.store, "2026-03", "acme"))) if r["role"] == "all agents, whole day"]
+        self.assertEqual({r["merges_may_be_missing"] for r in rows}, {"shop: fetched on 10 March."})
 
 
 class YourTimeTest(StatsCase):
@@ -765,27 +918,30 @@ class YourTimeTest(StatsCase):
             self.assertEqual(stats.own_time(db, DAY - 86400, DAY + 86400), {("2026-03-10", "acme"): 819, ("2026-03-10", "globex"): 820})
             self.assertEqual(stats.own_time(db, DAY + 1, DAY + 400), {("2026-03-10", "acme"): 200, ("2026-03-10", "globex"): 100})
         self.assertEqual(self.stats()["ownMin"], hours.whole_minutes(819))
-        self.assertIn("an estimate", dict(stats.lines(self.stats()))["Your own time"])
+        self.assertEqual([stats.roughly(m) for m in (2, 14, 118, 128, 721)], ["Under 5 min", "15 min", "2 h", "2 h", "12 h"])
+        said = {label: figures for label, figures, _ in stats.lines(self.stats())}
+        self.assertEqual(said["Your own time (estimate)"], "About 15 min,")
 
     def test_answers_and_waits_from_the_logs_and_the_page(self):
         by_hand = dict(permissionDecision={"decision": "accept", "source": "user_temporary"})
         log = Log(self.shop).msg(0).run(0, "AskUserQuestion", 60, "", **by_hand).run(100, "Bash", 30, toolDenialKind="user-rejected")
-        log.run(1000, "Bash", 500, "make the shop", **by_hand)               # the office saw when he answered
+        log.run(1000, "Bash", 500, "make the shop", **by_hand)         # the office saw when he answered
         log.run(3000, "Bash", 500, "make that", **by_hand)             # nobody knows when
         log.run(4000, "AskUserQuestion", 9 * 3600, "", **by_hand).run(40000, "AskUserQuestion", 60, "").says(40100)               # the last: it went on by itself
         self.write("a", log)
-        q = dict(cwd=str(self.shop), address="s", viewOnly=False, screen="")
+        q = dict(cwd=str(self.shop), address="t", viewOnly=False, screen="")
         asked = lambda kind, status, a, b, **more: json.dumps({**q, "kind": kind, "status": status, "askedAt": DAY + a, "answeredAt": DAY + b, **more})
         self.questions.write_text("\n".join((
             asked("blocked", "answered", 1012, 1100, screen="make the shop"), asked("blocked", "answered", 50000, 50040),
+            asked("blocked", "answered", 30, 75, address="another", viewOnly=True),      # of another agent, while the first one waits as well
+            asked("blocked", "answered", 50010, 50030, address="third", viewOnly=True),
             asked("reply", "answered", 51000, 51500), asked("reply", "closed", 52000, 52100), asked("blocked", "closed", 53000, 53100),
             asked("blocked", "open", 54000, 54100), "{")))
         self.count()
-        self.assertEqual(self.kept("select round(a - ?, 1), round(b - a, 1), source from waits".replace("?", str(DAY))),
-                         [(10.0, 60.0, "log"), (110.0, 30.0, "log"), (1010.0, 90.0, "log"), (1012.0, 88.0, "page"), (4010.0, 32400.0, "log"),
-                          (50000.0, 40.0, "page")])
+        with contextlib.closing(sqlite3.connect(self.store / "hours.db")) as db:
+            self.assertEqual(sorted(round(s) for _, _, s in stats._waits(db, DAY, DAY + 86400)), [20, 30, 40, 45, 60, 90, 32400])
         got = self.stats()
-        self.assertEqual((got["waitsN"], got["nights"], got["waits"]["median"], got["waited"]), (4, 1, 50, 220))
+        self.assertEqual((got["waitsN"], got["nights"], got["waits"]["median"]), (6, 1, 42.5))
         self.assertEqual(self.kept("select count(*) from actions where kind = 'message'"), [(1,)])
         self.assertIn(51500, [round(at - DAY) for at, in self.kept("select at from actions")])
         self.assertNotIn(52100, [round(at - DAY) for at, in self.kept("select at from actions")])
@@ -793,39 +949,47 @@ class YourTimeTest(StatsCase):
 
 class BesideTest(StatsCase):
     """The record of the hours is the same with and without this, whatever happens to this."""
+    HOURS, BESIDE = ("rows", "spans", "typed", "gave"), ("actions", "waits", "merges", "tickets", "branches", "repos")
+
+    def all(self, tables):
+        return [self.kept("select * from " + t) for t in tables]
 
     def test_an_old_record_goes_over_and_a_crash_leaves_it(self):
         self.write("a", Log(self.shop).msg(0).run(0))
         self.write("b", Log(self.portal).msg(100).run(100))
+        self.git(self.portal, "init", "-q")
         self.commit(self.shop, 200, "Merge pull request #1 from acme/SHOP-142", side=[ME])
         self.count(then=None)
-        tables = ("rows", "spans", "typed", "gave")
-        old, seen = [self.kept("select * from " + t) for t in tables], hours.report(self.store, "2026-03")
+        old, seen = self.all(self.HOURS), hours.report(self.store, "2026-03")
         self.assertIsNone(stats.report(self.store, "2026-03")["stats"]["counted"])
         self.assertNotIn("stats", stats.report(self.store, "2026-03")["customers"][0])
-        for broken in ("read_claude", "_read_tickets", "_read_repo"):
-            with self.subTest(broken=broken), mock.patch.object(hours if broken == "read_claude" else stats, broken, side_effect=KeyboardInterrupt):
-                if broken == "read_claude":                            # the hours use it as well: only the second time breaks
-                    with mock.patch.object(hours, "_count", return_value={}), self.assertRaises(KeyboardInterrupt):
-                        self.count()
-                else:
-                    with self.assertRaises(KeyboardInterrupt):
-                        self.count()
-                self.assertEqual([self.kept("select * from " + t) for t in tables], old)
-                got = stats.report(self.store, "2026-03")
-                self.assertEqual([(c["customer"], c["active"], c["clock"]) for c in got["customers"]],
-                                 [(c["customer"], c["active"], c["clock"]) for c in seen["customers"]])
-                self.assertIsNone(got["problem"])
-                self.assertIn("could not be counted", stats.problem_text(got["stats"]))
+
+        def breaks_everywhere(now, says):
+            before = stats.report(self.store, "2026-03")
+            for broken in ("_from_the_page", "_read_tickets", "_read_repos", "_record_start"):
+                with self.subTest(broken=broken):
+                    with mock.patch.object(stats, broken, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                        self.count(now)
+                    got = stats.report(self.store, "2026-03")
+                    self.assertIsNone(got["problem"])
+                    self.assertIn(says, stats.problem_text(got["stats"]))
+                    self.assertEqual(([c.get("about") for c in got["customers"]], got["stats"]["counted"]),
+                                     ([c.get("about") for c in before["customers"]], before["stats"]["counted"]))
+        breaks_everywhere(DAY + 86400, "There are none yet.")
+        self.assertEqual((self.all(self.HOURS), [(c["customer"], c["active"]) for c in hours.report(self.store, "2026-03")["customers"]]),
+                         (old, [(c["customer"], c["active"]) for c in seen["customers"]]))
         self.count()
-        new = ("actions", "waits", "merges", "tickets", "links")
-        first = [self.kept("select * from " + t) for t in new]
+        first = self.all(self.BESIDE)
         self.assertEqual((self.stats()["merges"], stats.problem_text(stats.report(self.store, "2026-03")["stats"])), (1, ""))
         self.count(DAY + 90000)
-        self.assertEqual([self.kept("select * from " + t) for t in new], first)
-        self.assertEqual([self.kept("select * from " + t) for t in tables], old)
+        self.assertEqual((self.all(self.BESIDE), self.all(self.HOURS)), (first, old))
+        # something new, and a count that breaks off: the last whole one stays, with its own time
+        self.commit(self.shop, 300, "Merge pull request #2 from acme/SHOP-142", side=[ME])
+        breaks_everywhere(DAY + 95000, "were last counted at 11 Mar 11:00; the count of 11 Mar 12:23 failed")
+        self.count(DAY + 99000)
+        self.assertEqual(self.stats()["merges"], 2)
         kept = b"".join(f.read_bytes() for f in self.store.iterdir())
-        for never in (SECRET, str(self.tmp), ME[0], ME[1]):
+        for never in (SECRET, str(self.tmp), ME[0], ME[1], "git.example.com"):
             self.assertNotIn(never.encode(), kept)
 
     def test_what_is_said_and_the_csv(self):
@@ -835,17 +999,40 @@ class BesideTest(StatsCase):
         self.git(self.shop, "init", "-q")                              # a repo without an origin has nothing to read
         self.commit(self.portal, 200, "Merge pull request #1 from globex/x", side=[ME])
         self.count()
-        self.assertEqual(self.stats()["work"], [("building", 46), ("reviewing", 23), ("coordinating", 23), ("other", 8)])
-        self.assertEqual([x[0] for x in stats.lines(self.stats())], ["Your own time", "Agents' work"])        # nothing where there is nothing
-        self.assertEqual(stats.lines(self.stats("globex"))[0], ("Delivered", "1 merge request merged, 0 tickets. 1 merge request without a ticket: not certain which."))
+        self.assertEqual([x[:2] for x in stats.lines(self.stats())], [("Your own time (estimate)", "Under 5 min,"),          # nothing where there is nothing
+                         ("Agents' work", "Building 46% of active time, reviewing 23%, coordinating 23%, other 8%.")])
+        self.assertEqual(stats.lines(self.stats("globex"))[0], ("Delivered", "1 merge request merged, 0 tickets.",
+                                                                "1 merge request could not be tied to a ticket for certain."))
         old = list(csv.reader(io.StringIO(hours.csv_text(self.store, "2026-03"))))
         new = list(csv.reader(io.StringIO(stats.csv_text(self.store, "2026-03"))))
         self.assertEqual(new[0][len(old[0]):], ["work", *stats.COLUMNS])
         self.assertEqual([r[:len(old[0])] for r in new if r[1] != "globex"], old)
         by = list(csv.DictReader(io.StringIO(stats.csv_text(self.store, "2026-03"))))
         self.assertEqual({r["role"]: r["work"] for r in by if r["work"]}["gardener"], "other")
-        self.assertEqual([sum(float(r[k] or 0) for r in by) for k in ("own_time_estimate_seconds", "merge_requests")], [120, 1])
+        self.assertEqual([round(sum(float(r[k] or 0) for r in by), 3) for k in ("own_time_estimate_seconds", "own_time_estimate_hours", "merge_requests")],
+                         [120, 0.033, 1])
         self.assertEqual(stats.csv_text(self.store, "2026-03", "acme").count("globex"), 0)
+
+    def test_the_figures_per_ticket_say_what_is_not_in_them(self):
+        part = lambda active, cost, unpriced=(): {"active": active, "cost": cost, "unpriced": set(unpriced)}
+
+        def said(actives, outside=(7200, 3600), earlier=0, month=None, **more):
+            tickets = [{"ticket": str(n), "space": "", "lacks": "", "rounds": None, **part(a, a / 360), "month": part(a - earlier, a / 360), **more}
+                       for n, a in enumerate(actives)]
+            others = {"other": part(outside[0], outside[0] / 360), "loose": part(outside[1], outside[1] / 360)}
+            active = month or sum(a - earlier for a in actives) + sum(outside)
+            c = {"active": active, "cost": active / 360, "unpriced": [], "agents": [], "tickets": []}
+            return {label: " ".join((figures, text)) for label, figures, text in stats.lines(stats.summary(c, (), tickets, others, 0, (), ()))}
+        got = said([600, 1200, 1800, 3600, 10800])
+        self.assertEqual(got["Per ticket"], "Half took more than 30 min and $5.00 at list price (the median). Average 1 h and $10.00. "
+                                            "From 10 min to 3 h, and $1.67 to $30.00. Over 5 of 5 tickets.")
+        self.assertEqual(got["Not in those figures"], "3 h, 38% of this month's active time, and $30.00 at list price: 2 h on tickets without a merge this "
+                                                      "month, 1 h without a ticket. A price from the figures per ticket alone is too low.")
+        self.assertEqual(got["Whole month over the delivered tickets"], "$16.00 and 1 h 36 min a ticket. An upper limit: work that is not finished is in it.")
+        got = said([3600, 7200], earlier=1800)
+        self.assertEqual(got["Per ticket"], "2 tickets: average 1 h 30 min and $15.00 at list price. Too few for a usual price. With their hours of earlier months.")
+        self.assertIn("1 h on these tickets in earlier months is not", got["Whole month over the delivered tickets"])       # so it is no limit
+        self.assertNotIn("Not in those figures", said([3600], outside=(0, 0)))
 
 
 class ShownTest(Case):
@@ -893,14 +1080,16 @@ class ShownTest(Case):
         self.assertEqual(job.call_count, 2)
         self.assertEqual(job.call_args.args[0][2:], ["hours", "--count", "--root", str(self.root)])
         said = io.StringIO()
-        with mock.patch.object(server, "count_hours", return_value={}), mock.patch.object(server, "HOURS_DIR", self.store), \
+        # git cannot read the made-up repo: the figures are there, and the command fails with its name
+        with self.assertRaises(SystemExit) as failed, mock.patch.object(server, "count_hours", return_value={}), mock.patch.object(server, "HOURS_DIR", self.store), \
                 mock.patch.object(sys, "argv", ["server.py", "hours", "Acme", "--month", "2026-03"]), \
                 mock.patch.object(server, "load_config"), mock.patch.object(pm_config, "customers", return_value=self.configs), \
                 contextlib.redirect_stdout(said):
             server.main()
+        self.assertEqual(failed.exception.code, "Merges can be missing. Could not be read at the last count: shop.")
         self.assertRegex(said.getvalue(), r"Acme +1 min +no price for claude-x +1 min +1\n")
         self.assertIn("Only 10 to 11 March 2026 is recorded.", said.getvalue())
-        self.assertRegex(said.getvalue(), r"Your own time: +About 2 min, an estimate")
+        self.assertRegex(said.getvalue(), r"Your own time \(estimate\): Under 5 min, from when you typed")
         self.assertRegex(said.getvalue(), r"List price: .*list prices of \d{4}-\d\d-\d\d, not what the subscription costs")
         # the cost tracker of the hooks sums main sessions only; what the status line writes is all of a session
         tracker, line = self.tmp / "metrics" / "costs.jsonl", self.tmp / "agent-office-cost.jsonl"

@@ -738,7 +738,7 @@ def hours_text(report, names, wanted=None):
         if wanted is None:
             continue
         about = c.get("about") or []
-        out += [""] * bool(about) + [f"  {label + ':':24} {text}" for label, text in about]
+        out += [""] * bool(about) + [f"  {label}: {' '.join(filter(None, (figures, more)))}" for label, figures, more in about]
         out += ["", "  agents"] + [f"  {a['role'][:28]:28} {a['tool']:12} {hours.hm(a['min']):>11} {a['runs']:>5} run{'s' if a['runs'] != 1 else ''}, "
                                    f"{a['input'] + a['cacheRead'] + a['cacheWrite']:,} in and {a['output']:,} out tokens, {hours.money(a)}" for a in c["agents"]]
         out += ["", "  tickets"] + [f"  {(t['ticket'] or 'no ticket')[:28]:28} {t['repo'][:28]:28} {hours.hm(t['min']):>11}  {hours.money(t)}" for t in c["tickets"]]
@@ -3556,11 +3556,15 @@ def demo_hours(state, tmp):
     logs, now = tmp / "projects", time.time()
     stamp = lambda at: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
     n = 0
+    small = {2 + 3 * i: f"SHOP-{131 + i}" for i in range(7)}        # days back, and what was built on it
+    for ticket in small.values():
+        (state.root / "acme/webshop/.agent-work/archive" / ticket).mkdir(parents=True, exist_ok=True)
     for back in range(35, -1, -1):
         for repo, role, ticket, minutes in (("acme/webshop", "builder", "SHOP-142", 9), ("acme/webshop", "reviewer", "SHOP-139", 4),
                                             ("acme/api", "coordinator", "", 3), ("globex/portal", "builder", "PORT-12", 6),
-                                            ("tools/scripts", "researcher", "", 2)):
-            if (back + len(role)) % 3 == 0 and back:          # not every agent every day
+                                            ("tools/scripts", "researcher", "", 2),
+                                            *([("acme/webshop", "builder", small[back], 4 + back)] if back in small else [])):
+            if (back + len(role)) % 3 == 0 and back and ticket != small.get(back):          # not every agent every day
                 continue
             n += 1
             # close together, so that agents work side by side
@@ -3574,10 +3578,11 @@ def demo_hours(state, tmp):
                                   "content": [{"type": "tool_use", "id": f"{n}t{step}", "name": "Bash", "input": {"command": "make test"}}],
                                   "usage": {"input_tokens": 900, "output_tokens": 700, "cache_read_input_tokens": 40000}}))
                 lines.append(line(at + step * 300 + 280, "user", message={"content": [{"type": "tool_result", "tool_use_id": f"{n}t{step}"}]}))
-            if role == "builder" and back % 5 == 0:           # it asks you something halfway
-                lines.append(line(at + 290, "assistant", message={"id": f"{n}-ask", "model": "claude-sonnet-5-6", "stop_reason": "tool_use",
+            if role == "builder" and back % 5 == 0:           # it asks you something halfway, and once at the end of a day
+                asked, answered = (at + 290, at + 300 + back * 7) if ticket != "SHOP-132" else (at + 7200, at + 7200 + 9 * 3600)
+                lines.append(line(asked, "assistant", message={"id": f"{n}-ask", "model": "claude-sonnet-5-6", "stop_reason": "tool_use",
                                   "content": [{"type": "tool_use", "id": f"{n}ask", "name": "AskUserQuestion", "input": {}}]}))
-                lines.append(line(at + 300 + back * 7, "user", message={"content": [{"type": "tool_result", "tool_use_id": f"{n}ask"}]},
+                lines.append(line(answered, "user", message={"content": [{"type": "tool_result", "tool_use_id": f"{n}ask"}]},
                                   permissionDecision={"decision": "accept", "source": "user_temporary"}))
                 lines.sort(key=lambda x: x.get("timestamp", ""))
             log = logs / "demo" / f"session-{n}.jsonl"
@@ -3588,11 +3593,16 @@ def demo_hours(state, tmp):
     # the repos of the demo have no git of their own: a few merges as they would have been read
     with contextlib.closing(sqlite3.connect(state.hours_dir / "hours.db")) as db, db:
         db.execute("delete from repos")
-        db.executemany("insert or replace into merges values (?, ?, ?, ?, ?, null)", [
-            (customer, repo, str(number), time.strftime("%Y-%m-%d", time.localtime(now - back * 86400)), ticket)
+        db.executemany("insert or replace into merges values (?, 'github', ?, ?, ?, ?, ?, '', null, null)", [
+            (customer + repo, str(number), customer, repo, time.strftime("%Y-%m-%d", time.localtime(now - back * 86400)), ticket)
             for customer, repo, number, back, ticket in (("acme", "webshop", 88, 33, "SHOP-142"), ("acme", "webshop", 91, 0, "SHOP-142"),
                                                          ("acme", "webshop", 90, 0, "SHOP-139"), ("acme", "api", 17, 0, ""),
-                                                         ("globex", "portal", 23, 0, "PORT-12"))])
+                                                         ("globex", "portal", 23, 0, "PORT-12"),
+                                                         *(("acme", "webshop", 70 + back, 0, ticket) for back, ticket in small.items()))])
+        db.executemany("insert or replace into tickets values (?, ?, '', ?, ?)", [
+            (customer, ticket, now - back * 86400, rounds) for customer, ticket, back, rounds in (
+                ("acme", "SHOP-142", 34, 3), ("acme", "SHOP-139", 34, 1), ("globex", "PORT-12", 34, 2),
+                *(("acme", ticket, back + 1, back % 4) for back, ticket in small.items()))])
         db.execute("insert into repos values ('acme', 'webshop', ?, null, null)", (now - 4 * 86400,))
 
 
@@ -3751,13 +3761,15 @@ def hours_command(ap, args, store=None):
             ap.error("no such customer in that month: " + args.what[0])
     report = stats.report(store, month)
     if not args.csv and not args.tickets:
-        return print(hours_text(report, names, wanted))
+        print(hours_text(report, names, wanted))
+        unread = stats.failed_text(report["stats"], wanted)
+        return sys.exit(unread) if unread else None      # on stderr, and the command fails
     # the CSV holds no warnings: they go beside it, and the command says that it is behind
     if report["first"]:
         print("hours: no figures yet, the first count is not complete.", file=sys.stderr)
     else:
         print((stats.tickets_csv if args.tickets else stats.csv_text)(store, month, wanted), end="")
-    behind = list(filter(None, (hours.problem_text(report), stats.problem_text(report["stats"]))))
+    behind = list(filter(None, (hours.problem_text(report), stats.problem_text(report["stats"]), stats.failed_text(report["stats"], wanted))))
     for line in behind:
         print(line, file=sys.stderr)
     if failed or report["first"] or behind:

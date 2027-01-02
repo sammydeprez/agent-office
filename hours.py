@@ -22,7 +22,9 @@ import time
 from datetime import date, timedelta
 from pathlib import Path
 
-DEFINITION = 1          # of "active" and of the other figures; count again under a new number when a rule changes
+# of "active" and of the other figures; count again under a new number when a rule changes. 2: the one brief of an agent
+# goes before its folder, and one ticket gets all the time of an agent: only the split over tickets is another one
+DEFINITION = 2
 TOOL_CAP = 900          # a tool step longer than this counts for this long, and is flagged
 MODEL_LIMIT = 900       # a longer wait for the model is a session that broke off: left out, and counted as such
 
@@ -65,11 +67,18 @@ create table if not exists files (def, k blob, size integer, mtime real, pos int
 create table if not exists gave (def, day, k blob, primary key (def, day, k)) without rowid;
 create table if not exists held (def, w blob, k blob, step text, done integer not null default 0);
 create table if not exists meta (k primary key, v);
+create table if not exists spaces (def, customer, repo, ticket, space, primary key (def, customer, repo, ticket, space)) without rowid;
+create table if not exists ties (def, k blob, customer, ticket, space, primary key (def, k, customer, ticket, space)) without rowid;
+create table if not exists loose (k blob, {", ".join(KEY)}, space, {", ".join(n + " real not null default 0" for n in FIGURES)},
+    primary key (k, {", ".join(KEY)}, space));
 """
+# spaces: whose workspace a ticket of the rows is in. ties: the tickets that an agent's log has. loose: what such a log
+# gave without a ticket, and the ticket that it went to since
 
 QUESTIONS_TO_YOU = ("AskUserQuestion", "ExitPlanMode", "request_user_input", "request_user_input_async")
 WAITING_TOOLS = ("Agent", "Task", "TaskOutput", "sleep", "wait_agent")
 MANAGERS = ("main session", "coordinator")       # whose first message is yours, and who work on many tickets
+TRACKER = re.compile(r"[A-Z][A-Z0-9]*-\d+")      # the key of a tracker: one ticket, whatever workspace has it
 SETUP = ("session_context", "prompt_snapshot", "instructions")      # written when a request is set up
 
 # a command at the start of a line or after ; & | ( or, in what Codex runs, after `cmd:`, or given to another shell
@@ -207,8 +216,18 @@ def _fits(window, mark):
     return bool(session and name) and _squeeze(name) in screen
 
 
+def space_of(ticket, folder):
+    """Tells two tickets of one name apart: the name of the folder whose workspace has it. "" for a key of a tracker."""
+    return "" if TRACKER.fullmatch(ticket) else folder.name
+
+
+def _sent(st):
+    """Whether another agent sent this one: it works on what its first message says."""
+    return st["role"] not in MANAGERS or not st["main"]
+
+
 class Places:
-    """(customer, repo, ticket) of a folder. A worktree belongs to its repo, wherever it lies."""
+    """(customer, repo, ticket, space) of a folder. A worktree belongs to its repo, wherever it lies."""
 
     def __init__(self, root, configs, customer_of):
         self.root, self.configs, self.customer_of = Path(root), configs, customer_of
@@ -231,6 +250,15 @@ class Places:
                         found.update(e.name for e in os.scandir(folder / ".agent-work" / part) if e.is_dir())
             self.known[repo] = found
         return self.known[repo]
+
+    def space(self, folder, ticket):
+        """The space of a ticket for who stands in this folder: the nearest workspace that has it."""
+        for at in (folder, *folder.parents):
+            if any((at / ".agent-work" / part / ticket).is_dir() for part in ("tickets", "archive")):
+                return space_of(ticket, at)
+            if at == self.root:
+                break
+        return space_of(ticket, folder)
 
     def workspaces(self):
         """{ticket: the folders that have it in their own .agent-work}, of the root, the folders in it and the repos."""
@@ -283,24 +311,24 @@ class Places:
         return None, ""
 
     def __call__(self, cwd):
-        """(customer, repo, ticket) of a folder."""
+        """(customer, repo, ticket, space) of a folder."""
         if cwd not in self.memo:
             self.memo[cwd] = self._place(cwd)
         return self.memo[cwd]
 
     def said(self, text):
-        """[customer, ticket] of each ticket that a description names and that only one workspace of that customer has.
+        """[customer, ticket, space] of each ticket that a description names and that only one workspace of that customer has.
         A name of one plain word, such as "review", is a word that a description may use for itself."""
         found = []
         for ticket, folders in self.workspaces().items():
             if len(ticket) >= 4 and not ticket.isalpha() and re.search(rf"(?<![\w-]){re.escape(ticket)}(?![\w-])", text):
-                owners = [self(str(folder))[0] for folder in folders]
-                found += [[customer, ticket] for customer in set(owners) if owners.count(customer) == 1]
+                owners = [(self(str(folder))[0], space_of(ticket, folder)) for folder in folders]
+                found += [[customer, ticket, space] for customer, space in owners if [c for c, _ in owners].count(customer) == 1]
         return sorted(found)
 
     def _place(self, cwd):
         if not cwd:
-            return "", "", ""
+            return "", "", "", ""
         path = Path(cwd)
         repo, worktree = self._worktree(path)
         inside = self.root in path.parents
@@ -326,7 +354,7 @@ class Places:
             hits = [t for t in self.tickets(repo or path) if _slug(t) and (rest == _slug(t) or len(_slug(t)) >= 5 and f"-{_slug(t)}-" in f"-{rest}-")]
             longest = [t for t in hits if len(t) == max(map(len, hits))]
             ticket = longest[0] if len(longest) == 1 else ""
-        return customer, name, ticket
+        return customer, name, ticket, self.space(Path(cwd[:named.start()]) if named else repo or path, ticket) if ticket else ""
 
 
 class Counter:
@@ -340,6 +368,7 @@ class Counter:
 
     def clear(self):
         self.rows, self.spans, self.typed, self.holds = {}, {}, {}, []
+        self.spaces, self.ties, self.loose = set(), set(), {}
 
     # ----- what a step adds -----
 
@@ -347,23 +376,39 @@ class Counter:
         return self.db.execute("insert or ignore into seen values (?, ?)", (DEFINITION, _hash(*parts))).rowcount == 1
 
     def ticket(self, st, place):
-        """(customer, repo, ticket) of a step of this agent. The folder names the ticket, else the brief that the agent
-        got, else its description: each for the customer of that ticket's workspace only."""
-        customer, repo, ticket = place
+        """(customer, repo, ticket, space) of a step of this agent. Of an agent that another one sent its one brief names
+        the ticket, as it may stand in the folder of who sent it; else the folder does, else the brief or the description
+        when they name one of this customer. Each is for the customer of that ticket's workspace only."""
+        customer, repo, ticket, space = place
+        briefs = st.get("briefs") or []
+        if len(briefs) == 1 and briefs[0][0] == customer and _sent(st):
+            ticket, space = briefs[0][1:]
         if not ticket:
-            here = {t for c, t in st.get("briefs") or st.get("said") or [] if c == customer}
-            ticket = here.pop() if len(here) == 1 else ""
-        return customer, repo, ticket
+            here = self.named(st, customer)
+            ticket, space = here.pop() if len(here) == 1 else ("", "")
+        return customer, repo, ticket, space
+
+    def named(self, st, customer):
+        return {(t, s) for c, t, s in st.get("briefs") or st.get("said") or [] if c == customer}
 
     def add(self, st, at, place, model, **figures):
-        customer, repo, ticket = self.ticket(st, place)
+        customer, repo, ticket, space = self.ticket(st, place)
         key = (DEFINITION, _day(at), customer, repo, ticket, st["tool"], st["role"], model or "")
-        row = self.rows.setdefault(key, dict.fromkeys(FIGURES, 0))
-        for name, value in figures.items():
-            row[name] += value
+        if ticket:
+            self.spaces.add((customer, repo, ticket, space))
+        if _sent(st):
+            self.ties |= {(customer, *t) for t in {(ticket, space)} | self.named(st, customer) if t[0]}
+        self.put(st, key, figures)
         if self.new("run", st["agent"], customer):
-            row["runs"] += 1
+            self.put(st, key, {"runs": 1})
         return key
+
+    def put(self, st, key, figures):
+        """Adds to a row; what an agent does without a ticket also apart, as its log may still tell whose it is."""
+        for rows in (self.rows, self.loose) if not key[4] and _sent(st) else (self.rows,):
+            row = rows.setdefault(key, dict.fromkeys(FIGURES, 0))
+            for name, value in figures.items():
+                row[name] += value
 
     def work(self, st, a, b, place, model, kind, capped=False):
         """a to b was active: "model" or "tool" time."""
@@ -382,7 +427,7 @@ class Counter:
             else:
                 continue
             if any((folder / ".agent-work" / part / ticket).is_dir() for part in ("tickets", "archive")):
-                found.add((self.places(str(folder))[0], ticket))
+                found.add((self.places(str(folder))[0], ticket, space_of(ticket, folder)))
         st["briefs"] = sorted(map(list, found))
 
     def tool_step(self, st, a, b, place, model, waits, mark, cwd_key, by_hand=False):
@@ -397,7 +442,7 @@ class Counter:
         seen = [w for w in self.windows if _seen(w, st, cwd_key, a, b)]
         fit = next((w for w in seen if _fits(w, mark)), None)
         if fit:
-            step = [{k: st.get(k) for k in ("tool", "role", "agent", "briefs", "said")}, start, end, place, model, capped]
+            step = [{k: st.get(k) for k in ("tool", "role", "agent", "main", "briefs", "said")}, start, end, place, model, capped]
             self.holds.append((_hash(*fit), json.dumps(step) if counted else None))
         elif counted:
             if seen:
@@ -422,6 +467,35 @@ class Counter:
             self.db.execute("commit")
         except BaseException:
             self.db.execute("rollback")
+            raise
+
+    def settle(self):
+        """Gives what an agent did without a ticket to the one ticket that its log has at that customer. A log that grew
+        can have a second one: then it is not sure any more, and it goes back."""
+        db, moved = self.db, set()
+        where = " and ".join(n + " = ?" for n in KEY)
+        db.execute("begin immediate")
+        try:
+            for log, customer, ticket, space in db.execute("select distinct k, customer, ticket, space from loose where def = ?", (DEFINITION,)).fetchall():
+                ties = db.execute("select ticket, space from ties where def = ? and k = ? and customer = ?", (DEFINITION, log, customer)).fetchall()
+                to = ties[0] if len(ties) == 1 else ("", "")
+                if to == (ticket, space):
+                    continue
+                here = (DEFINITION, log, customer, ticket, space)
+                for row in db.execute(f"select {', '.join(KEY + FIGURES)} from loose where def = ? and k = ? and customer = ? and ticket = ? and space = ?", here).fetchall():
+                    key, figures = row[:len(KEY)], row[len(KEY):]
+                    other = (*key[:4], to[0], *key[5:])
+                    db.execute(f"update rows set {', '.join(f'{n} = {n} - ?' for n in FIGURES)} where {where}", figures + key)
+                    self._sum("rows", KEY, [other + figures])
+                    self._sum("loose", ("k", *KEY, "space"), [(log, *other, to[1], *figures)])
+                    if to[0]:
+                        db.execute("insert or ignore into spaces values (?, ?, ?, ?, ?)", (DEFINITION, customer, key[3], *to))
+                    moved.add(key)
+                db.execute("delete from loose where def = ? and k = ? and customer = ? and ticket = ? and space = ?", here)
+            db.executemany(f"delete from rows where {where} and {' + '.join(f'abs({n})' for n in FIGURES)} < 1e-6", sorted(moved))
+            db.execute("commit")
+        except BaseException:
+            db.execute("rollback")
             raise
 
     # ----- the logs -----
@@ -512,9 +586,7 @@ class Counter:
         if kind == "token_usage_record":
             # a rollout with these never uses token_count: what was taken from that goes out again
             for row, used in st.pop("counted", []):
-                figures = self.rows.setdefault(tuple(row), dict.fromkeys(FIGURES, 0))
-                for name, value in used.items():
-                    figures[name] -= value
+                self.put(st, tuple(row), {name: -value for name, value in used.items()})
             st["records"] = True
             if self.new("message", payload.get("response_id") or (st["agent"], d.get("timestamp"))):
                 self.codex_tokens(st, at, place, payload.get("model") or st["model"], payload.get("usage") or {})
@@ -585,13 +657,17 @@ class Counter:
 
     # ----- writing -----
 
+    def _sum(self, table, key, rows):
+        self.db.executemany(f"insert into {table} ({', '.join((*key, *FIGURES))}) values ({', '.join('?' * (len(key) + len(FIGURES)))}) "
+                            f"on conflict ({', '.join(key)}) do update set {', '.join(f'{n} = {n} + excluded.{n}' for n in FIGURES)}", rows)
+
     def write(self, key):
         """Puts what was counted from one log into the database."""
         db = self.db
-        columns = KEY + FIGURES
-        db.executemany(f"insert into rows ({', '.join(columns)}) values ({', '.join('?' * len(columns))}) on conflict ({', '.join(KEY)}) "
-                       f"do update set {', '.join(f'{n} = {n} + excluded.{n}' for n in FIGURES)}",
-                       [k + tuple(v[n] for n in FIGURES) for k, v in self.rows.items()])
+        self._sum("rows", KEY, [k + tuple(v[n] for n in FIGURES) for k, v in self.rows.items()])
+        self._sum("loose", ("k", *KEY, "space"), [(key, *k, "", *(v[n] for n in FIGURES)) for k, v in self.loose.items()])
+        db.executemany("insert or ignore into spaces values (?, ?, ?, ?, ?)", [(DEFINITION, *x) for x in self.spaces])
+        db.executemany("insert or ignore into ties values (?, ?, ?, ?, ?)", [(DEFINITION, key, *x) for x in self.ties])
         for (day, customer), found in self.spans.items():
             where = (DEFINITION, day, customer)
             found += db.execute("select a, b from spans where def = ? and day = ? and customer = ?", where).fetchall()
@@ -771,9 +847,10 @@ def _count(db, places, claude, codex, questions):
     files, total = read_claude(counter, claude)
     for path in sorted(codex.rglob("*.jsonl")):
         read = counter.take_in(path, lambda: _state(tool="Codex", role="codex", main=True, agent=path.stem, session=path.stem, model="",
-                                                    place=["", "", ""], cwd="", waiting=False), counter.codex)
+                                                    place=["", "", "", ""], cwd="", waiting=False), counter.codex)
         files, total = files + bool(read), total + read
     counter.release()
+    counter.settle()
     return {"files": files, "read": total}
 
 
@@ -826,13 +903,23 @@ def _standing(store, meta):
     return first, running, problem
 
 
-def _read(store, month):
+@contextlib.contextmanager
+def reading(store, db=None):
+    """The record as it is at one moment, while a count may be writing; db: one that is being read already."""
+    if db:
+        yield db
+        return
+    with contextlib.closing(_open(store)) as db:
+        db.execute("begin")
+        yield db
+
+
+def _read(store, month, db=None):
     """(rows as dicts, {(day, customer): [clock seconds, typed]}, {day: definition} of all days, what is kept under
     meta) of a month."""
     if not (Path(store) / "hours.db").is_file():
         return [], {}, {}, {}
-    with contextlib.closing(_open(store)) as db:
-        db.execute("begin")                  # one moment, while a count may be writing
+    with reading(store, db) as db:
         chosen = _chosen(db)
         mine = lambda d, day: day.startswith(month) and chosen.get(day) == d
         cursor = db.execute("select * from rows where day like ?", (month + "%",))
@@ -902,10 +989,10 @@ def money(found):
     return " + ".join(sums + ([f"no price for {', '.join(found['unpriced'])}"] if found["unpriced"] else []))
 
 
-def report(store, month, also=()):
+def report(store, month, also=(), db=None):
     """The month per customer, the most active first, with its agents and tickets. While no count is complete there are
     no figures: a part would look like the whole. also: customers to name without any hours."""
-    rows, days, all_days, meta = _read(store, month)
+    rows, days, all_days, meta = _read(store, month, db)
     old = [d for day, d in all_days.items() if day.startswith(month) and d != DEFINITION]
     first, running, problem = _standing(store, meta)
     counted = meta.get("counted")
@@ -987,11 +1074,11 @@ def safe(text):
     return "'" + text if re.match(r"[\s\x00-\x1f\x7f]*[=+\-@]", text) else text
 
 
-def csv_text(store, month, customer=None, more=((), {}), work_of=None):
+def csv_text(store, month, customer=None, more=((), (), None), work_of=None, db=None):
     """A row per day, customer, repo, ticket, tool, role and model; and a row per day and customer with what is only known
     for the whole day. The columns of the two do not overlap, so that every column can be added up. more: the names of
-    further columns of a whole day, and {(day, customer): their values}; work_of: the kind of work of a role."""
-    rows, days, all_days, meta = _read(store, month)
+    further columns of a whole day, the (day, customer) that have any, and what gives the values of one; work_of: the kind of work of a role."""
+    rows, days, all_days, meta = _read(store, month, db)
     recorded, _ = _recorded(month, all_days, meta.get("counted"))
     recorded = recorded or ["", ""]
     out = io.StringIO(newline="")
@@ -1018,5 +1105,5 @@ def csv_text(store, month, customer=None, more=((), {}), work_of=None):
             clock, typed = days.get((day, cid), (0, 0))
             writer.writerow((day, safe(cid or "no customer"), "", "", "", "all agents, whole day", "", *[""] * len(columns),
                              round(clock, 1), int(typed), "", "", "", *recorded, all_days.get(day, DEFINITION),
-                             *behind("", more[1].get((day, cid), [0] * len(more[0])))))
+                             *behind("", more[2](day, cid) if more[2] else ())))
     return out.getvalue()
