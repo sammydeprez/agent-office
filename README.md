@@ -232,15 +232,21 @@ only".
   a merge of which at least half of the commits are yours, whoever merged it: by `user.name` or `user.email` of that
   repo. Commits that another long-lived branch already had are not looked at, unless there are no others.
 - A merge request belongs to a **ticket** when its branch, title and text, in all its copies, name exactly one; else, when
-  they name none, the one whose `brief.md` or `builder.md` names its branch first. Two tickets named is no ticket. A later
-  count corrects it while git has the merge. A plain number or word is a ticket of its workspace, so that 41 in two
-  workspaces is two; a key such as `SHOP-142` is one everywhere at that customer.
-- **Per ticket** is the median, average and range of active hours and list price, over all repos; no median under 5
-  tickets. A ticket belongs to the month of its last merge, with all of its hours. Left out, with how many: tickets that
-  began before the record or may have, that went on in a later month, without recorded hours, without any hours of a
-  builder, or with an agent that also worked on another ticket and a minute or more on neither for certain.
-- **Not in those figures** is the rest of the month: tickets without a merge, work without a ticket, and tickets that were
-  left out. **Whole month over the delivered tickets** divides all of it by the delivered tickets.
+  they name none, the one whose `builder.md` names its branch first, also one a folder deeper, for a ticket in parts; else
+  the one whose `brief.md` does. Two tickets named is no ticket: `Closes #41 and #42` names two. A later count corrects it
+  while git has the merge. A plain number or word is a ticket of its workspace, so that 41 in two
+  workspaces is two; a key such as `SHOP-142` is one everywhere at that customer. Where the record cannot tell which of the
+  two 41s hours are of, they are of neither, and that is said. Of a checkout that got another folder name the merges stay
+  one, but the hours of before stay under the old name: a plain number or word is then not tied to them.
+- **Per ticket** is the median, average and range of active hours and list price, over all repos. A ticket belongs to the
+  month of its last merge, with all of its hours. Left out, with how many: tickets that began before the record or may
+  have, that went on in a later month, without recorded hours, or without any hours of a builder. A ticket stays in with
+  the hours that are certain when an agent also worked on another ticket and a minute or more on neither for certain; the
+  figures then say "at least". No median under 5 tickets, or when most of the delivered tickets with hours are left out.
+- **Not in those figures** is the rest of the month: tickets without a merge that is known to be theirs, work without a
+  ticket, and tickets that were left out. **All hours over the delivered tickets** divides the whole month, with the hours
+  of these tickets in other months, by the delivered tickets. It is not given when it would come out under the average, as
+  tickets without hours are in it. With less than half of the merge requests tied to a ticket there is no price per ticket.
 - **Your own time** is an estimate, from when you typed in Claude Code, answered a question or prompt there, or answered
   on the page. All customers are on one line in time: what lies between two of those counts for the later one when that is
   at most 10 minutes, else the later one counts for 2. It is without meetings, calls, mail and reading, and without what
@@ -251,12 +257,14 @@ only".
   or the files `fix-round-1.md` beside it, whichever is most. A report in another form says nothing, and is not a 0.
 - **Waited for you** is from a question or prompt that stopped an agent to your answer, where the log or the page tells
   when that was. Not in it: an agent that finished its turn, and prompts that closed without the office seeing an answer.
-  Two agents that wait at once are two waits. Waits over 8 hours are counted apart.
+  Two agents that wait at once are two waits; a terminal is told from another by its address, kept as a hash.
+  Waits over 8 hours are counted apart.
 
 The **ticket CSV** has a row per ticket delivered in the month, and for each customer a last row "(not on a delivered
 ticket)". The columns `..._this_month` add up to the customer's month. `active_seconds`, `active_hours` and
 `cost_usd_list_price` have all hours of a ticket: where it began in an earlier month they add up to more than this month.
-`in_median` is "no", with the reason, for what is left out of the median; `price_known` is "no" when a model of it has no
+`in_median` is "no", with the reason, for what is left out of the median; `hours_certain` is "no" when a ticket may have
+more hours than these; `price_known` is "no" when a model of it has no
 price, and its cost is then too low. `merges_may_be_missing` names the repos, in the CSV of the hours as well.
 
 Times, customers, repos, tickets and numbers are kept, no title, branch or text, in the same record. These figures are

@@ -93,6 +93,7 @@
 .history .hrs summary::before { transform: none; }
 .history .hrs[open] summary::before { transform: rotate(90deg); }
 .history .hrs .scroll { margin-bottom: 10px; }
+.history .hours .do button { padding-block: 6px; }
 .history .hrs .about { margin-bottom: 10px; }
 .history .hrs .about p { max-width: 70ch; overflow-wrap: anywhere; padding-block: 2px; }
 .history .hrs .about b { font-weight: 600; }
@@ -101,7 +102,7 @@
 }
 @container (max-width: 559.9px) {
   .history .hours .do select, .history .hours .do .mid { flex-basis: 100%; }
-  .history .hours .do button { flex: 1; }
+  .history .hours .do button { flex: 1; align-self: stretch; }
 }
 .history .hours th.num, .history .hours td.num { text-align: end; font-variant-numeric: tabular-nums; }
 .history .hours th:first-child, .history .hours td:first-child { white-space: normal; overflow-wrap: anywhere; min-width: 12ch; }

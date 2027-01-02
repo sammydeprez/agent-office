@@ -44,7 +44,7 @@ create table if not exists waits (a real, source, session blob, folder blob, cus
 create table if not exists merges (origin blob, kind, number, customer, repo, day, ticket not null default '', space not null default '', began real, c blob,
     primary key (origin, kind, number));
 create table if not exists tickets (customer, ticket, space, began real, rounds integer, primary key (customer, ticket, space));
-create table if not exists branches (customer, b blob, ticket, space, primary key (customer, b, ticket, space)) without rowid;
+create table if not exists branches (customer, b blob, ticket, space, source, primary key (customer, b, ticket, space, source)) without rowid;
 create table if not exists repos (customer, repo, fetched real, failed real, mark blob, primary key (customer, repo));
 """
 # space: whose workspace has the ticket, see hours.space_of. b, c, session, folder: hashes, only to know something again
@@ -52,6 +52,7 @@ create table if not exists repos (customer, repo, fetched real, failed real, mar
 # the branches that work is merged into, and that a release or a sync goes between
 LONG_LIVED = r"(?:main|master|trunk|dev|develop|development|staging|stage|uat|prod|production)"
 SYNC = re.compile(rf"(?:{LONG_LIVED}|releases?[/-].*|.*back-?merge.*)", re.I)
+CLOSES = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[: ]+(#\d+\b(?:(?:\s*(?:,|&|\band\b))+\s*#\d+\b)*)", re.I)
 BRANCH = re.compile(r"\bbranch(?:\*\*)?:?\s+(?:\*\*)?`?((?:[\w.-]+/)+[\w.-]*\w)", re.I)      # as a brief or report names it
 
 # how the report of a builder names its rounds: "## Round 2" is the first fix, "## Fix round 1" as well
@@ -142,9 +143,9 @@ def _from_the_page(db, places, questions):
             continue
         db.execute("insert or ignore into actions values (?, ?, ?)", (b, customer, "page"))
         if q["kind"] == "blocked":
-            # a terminal is known by its folder only
-            session = _session(q.get("address")) if q.get("viewOnly") else b""
-            db.execute("insert or ignore into waits values (?, 'page', ?, ?, ?, ?)", (a, session, hours._hash(q["cwd"]), customer, b))
+            # a terminal is known by its address, which a log does not have
+            source, who = ("page", _session(q.get("address"))) if q.get("viewOnly") else ("terminal", hours._hash("terminal", q.get("address")))
+            db.execute("insert or ignore into waits values (?, ?, ?, ?, ?, ?)", (a, source, who, hours._hash(q["cwd"]), customer, b))
 
 
 # ----- tickets, from their folders -----
@@ -167,8 +168,8 @@ def rounds_of(reports, files=()):
 
 
 def _read_tickets(db, places):
-    """Keeps of each ticket since when it is worked on, its fix rounds, and the first branch that its brief and its
-    builder's report name: the one that is built there."""
+    """Keeps of each ticket since when it is worked on, its fix rounds, and the first branch that its brief and each report
+    of its builder name: the one that is built there. A ticket in parts has a folder with a report for each."""
     for ticket, holders in places.workspaces().items():
         for holder in holders:
             customer, space = places(str(holder))[0], hours.space_of(ticket, holder)
@@ -183,14 +184,18 @@ def _read_tickets(db, places):
                     continue
                 reports += [text] if builder else []
                 found = BRANCH.search(text) if file.stem in ("brief", "builder") else None
-                named |= {found.group(1)} if found else set()
+                named |= {(found.group(1), file.stem)} if found else set()
+            for file in (f for part in ("tickets", "archive") for f in (holder / ".agent-work" / part / ticket).glob("*/builder.md")):
+                with contextlib.suppress(OSError):
+                    found = BRANCH.search(file.read_text(errors="replace"))
+                    named |= {(found.group(1), "builder")} if found else set()
             db.execute("insert into tickets values (?, ?, ?, ?, ?) on conflict (customer, ticket, space) do update set "
                        "began = min(coalesce(began, excluded.began), coalesce(excluded.began, began)), "
                        "rounds = max(coalesce(rounds, excluded.rounds), coalesce(excluded.rounds, rounds))",
                        (customer, ticket, space, began, rounds_of(reports, [f.stem for f in files])))
-            if files:
+            if files or named:
                 db.execute("delete from branches where customer = ? and ticket = ? and space = ?", (customer, ticket, space))
-            db.executemany("insert or ignore into branches values (?, ?, ?, ?)", [(customer, _branch(b), ticket, space) for b in named])
+            db.executemany("insert or ignore into branches values (?, ?, ?, ?, ?)", [(customer, _branch(b), ticket, space, source) for b, source in named])
 
 
 # ----- merge requests, from git -----
@@ -244,9 +249,11 @@ def evidence(branch, title, body, ids):
     texts, hits = [branch, title, body], set()
     words = lambda x: [rf"(?<![A-Za-z0-9]){x}(?![A-Za-z0-9])"] * 3
     numbered = [t for t in ids if any(c.isdigit() for c in t) and (len(t) > 3 or t.isdigit())]
-    look = [(t, [rf"(?<![\w!#])#{t}\b|(?:^|/){t}(?=-|$)", rf"(?<![\w!#])#{t}\b", rf"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[: ]+#{t}\b"]
+    look = [(t, [rf"(?<![\w!#])#{t}\b|(?:^|/){t}(?=-|$)", rf"(?<![\w!#])#{t}\b", r"(?!)"]
              if t.isdigit() else words(re.escape(t))) for t in sorted(numbered, key=lambda t: (-len(t), t))]
     look += [(None, words(prefix + r"-\d+")) for prefix in sorted({t.split("-")[0] for t in ids if hours.TRACKER.fullmatch(t)})]
+    closed = {n for clause in CLOSES.findall(body) for n in re.findall(r"\d+", clause)}
+    hits |= closed if closed & set(ids) else set()       # with a ticket in it, every number there is one that is named
     for ticket, patterns in look:
         for n, pattern in enumerate(patterns):
             found = re.findall(pattern, texts[n], re.I)
@@ -354,7 +361,7 @@ def _read_repo(db, repo, refs, root, start):
     """Keeps your merge requests of one repo that were merged since the record began. What git still has is worked out
     anew when something changed, so that a better answer replaces the one before."""
     ids, origin = _ids_for(db, repo, root), repo.origin()
-    branches = db.execute("select b, ticket, space from branches where customer = ? order by b, ticket, space", (repo.customer,)).fetchall()
+    branches = db.execute("select b, ticket, space, source from branches where customer = ? order by 1, 2, 3, 4", (repo.customer,)).fetchall()
     mark = hours._hash(READ_BY, json.dumps([sorted(x.items()) for x in (refs, repo.beside, ids)]), branches, start, origin)
     known = db.execute("select mark from repos where customer = ? and repo = ?", (repo.customer, repo.name)).fetchone()
     if known and known[0] == mark:
@@ -371,7 +378,8 @@ def _read_repo(db, repo, refs, root, start):
         hits = set().union(*(evidence(branch, title, commit[7], ids) for commit, branch, title in copies))
         if not hits:
             names = {_branch(branch) for _, branch, _ in copies if branch}
-            tied = {(ticket, space) for b, ticket, space in branches if b in names}
+            by = lambda source: {(ticket, space) for b, ticket, space, where in branches if b in names and where == source}
+            tied = by("builder") or by("brief")          # a brief also names the branches of others
         else:
             tied = {(ticket, ids.get(ticket)) for ticket in hits}
         ticket, space = tied.pop() if len(tied) == 1 else ("", "")
@@ -432,7 +440,6 @@ def count(db, places, claude, questions, now):
     """Takes in what is new, after the hours were. All of it is one transaction: until it is whole, and when it breaks
     off, what the last count found is what is shown. The hours stay as they are, and a failure is told."""
     db.executescript(SCHEMA)
-    hours._meta(db, "stats run", now)
     db.execute("begin immediate")
     try:
         inside = _Within(db)
@@ -480,29 +487,35 @@ def own_time(db, start, end):
 
 def _waits(db, start, end):
     """(day, customer, seconds) of each wait that began in this time. What the page recorded is the same wait as one in a
-    log, or as another one of the page, when they overlap and are of one session; of a terminal the page knows the folder
-    only. Two agents that wait at once are two."""
+    log, or as another one of the page, when they overlap and are of one session or one terminal. Of a terminal a log
+    knows the folder only: a wait there that lies within the one of the log is that one, for one terminal. Two agents
+    that wait at once are two."""
     found, kept = db.execute("select a, b, customer, source, session, folder from waits where a < ? and b >= ? order by source, a", (end, start)), []
-    for a, b, customer, source, session, folder in found.fetchall():
-        same = (lambda w: w[4] == session) if session else (lambda w: w[5] == folder)
-        if source == "log" or not any(a < w[1] and b > w[0] and same(w) for w in kept):
-            kept.append((a, b, customer, source, session, folder))
-    return [(hours._day(a), customer, b - a) for a, b, customer, *_ in kept if a >= start]
+    for a, b, customer, source, who, folder in found.fetchall():         # the log, the page, then the terminals
+        beside = [w for w in kept if a < w["b"] and b > w["a"]] if source != "log" else []
+        same = next((w for w in beside if who in (w["who"], w["terminal"])), None)
+        if not same and source == "terminal":
+            same = next((w for w in beside if w["folder"] == folder and w["terminal"] is None and a >= w["a"] - 5 and b <= w["b"] + 5), None)
+            if same:
+                same["terminal"] = who
+        if not same:
+            kept.append({"a": a, "b": b, "customer": customer, "who": who, "folder": folder, "terminal": who if source == "terminal" else None})
+    return [(hours._day(w["a"]), w["customer"], w["b"] - w["a"]) for w in kept if w["a"] >= start]
 
 
 LACKS = {"began before": "may have begun before the record", "goes on": "went on after the month", "no hours": "no recorded hours",
-         "not built": "no builder's hours found for it", "unsure": "an agent worked on it and on another ticket, not certain how long on each"}
+         "two of a name": "hours that can also be of another ticket with its name", "not built": "no builder's hours found for it"}
 
 
 def _unsure(db):
-    """{definition: the tickets (customer, ticket, space) of agents that worked on two or more, and also without a ticket
-    for a minute or longer: that time can be of each}."""
+    """{definition: {ticket (customer, ticket, space): the first day of it}} of agents that worked on two or more, and also
+    without a ticket for a minute or longer: that time can be of each."""
     found = {}
-    for d, customer, ticket, space in db.execute(
-            "select t.def, t.customer, t.ticket, t.space from ties t join (select def, k, customer from loose where ticket = '' "
+    for d, customer, ticket, space, day in db.execute(
+            "select t.def, t.customer, t.ticket, t.space, min(l.day) from ties t join (select def, k, customer, min(day) day from loose where ticket = '' "
             "group by def, k, customer having sum(active) >= 60) l on l.def = t.def and l.k = t.k and l.customer = t.customer "
-            "where (select count(*) from ties o where o.def = t.def and o.k = t.k and o.customer = t.customer) > 1"):
-        found.setdefault(d, set()).add((customer, ticket, space))
+            "where (select count(*) from ties o where o.def = t.def and o.k = t.k and o.customer = t.customer) > 1 group by 1, 2, 3, 4"):
+        found.setdefault(d, {})[customer, ticket, space] = day
     return found
 
 
@@ -512,8 +525,10 @@ def _part():
 
 def _tickets(db, month):
     """(the delivered tickets, {customer: what else its month has}). A ticket is delivered in the month of its last merge
-    and has all of its hours, "month" those of this month only; "lacks" says why they are not all there, or is "". What
-    else there is: "loose" without a ticket, "other" on a ticket without a merge in this month."""
+    and has all of its hours, "month" those of this month only; "lacks" says why it is not in the median, or is "";
+    "unsure" whether there are hours that are not certain: these are not in it, and the first of them was on the day
+    "doubt". What else there is: "loose" without a ticket, "double" on a name that two tickets have, "other" on a ticket
+    without a merge in this month."""
     found, others = {}, {}
     for customer, ticket, space, merges, merged, began in db.execute(
             "select customer, ticket, space, count(*), max(day), min(began) from merges where ticket != '' group by customer, ticket, space"):
@@ -529,7 +544,10 @@ def _tickets(db, month):
             found[customer, ticket, space].update(rounds=rounds)
             found[customer, ticket, space]["began"].append(began)
     chosen = hours._chosen(db)
-    doubt = set().union(*(unsure.get(d, ()) for d in set(chosen.values())))
+    doubt, double = {}, set()
+    for d in set(chosen.values()):
+        for key, day in unsure.get(d, {}).items():
+            doubt[key] = min(day, doubt.get(key, day))
     cursor = db.execute("select * from rows")
     columns = [c[0] for c in cursor.description]
     for row in (dict(zip(columns, values)) for values in cursor):
@@ -540,11 +558,14 @@ def _tickets(db, month):
         spaces = names.get((row["def"], customer, row["repo"], name)) or known.get((customer, name)) or {""}
         ticket = found.get((customer, name, next(iter(spaces)))) if name and len(spaces) == 1 else None
         if name and len(spaces) > 1:             # two tickets of one name: these hours can be of each
-            doubt |= {(customer, name, space) for space in spaces}
+            for key in ((customer, name, space) for space in spaces):
+                double.add(key)
+                doubt[key] = min(row["day"], doubt.get(key, row["day"]))
         here = row["day"].startswith(month)
         to = ([ticket, ticket["month"]] if here else [ticket]) if ticket else []
         if here and not ticket:
-            to.append(others.setdefault(customer, {"loose": _part(), "other": _part()})["other" if name else "loose"])
+            kind = "loose" if not name else "double" if len(spaces) > 1 else "other"
+            to.append(others.setdefault(customer, {"other": _part(), "double": _part(), "loose": _part()})[kind])
         for part in to:
             part["active"] += row["active"]
             hours._add_cost(part, row)
@@ -556,12 +577,14 @@ def _tickets(db, month):
         committed, *written = ticket.pop("began")
         # a commit can tell that it began before the record, not that it did not
         began = [x for x in (*written, committed if committed and committed < start else None) if x is not None]
-        ticket["lacks"] = ("no hours" if not ticket["active"]
-                           # nothing says since when it is worked on, and it was on the first day of the record
-                           else "began before" if min(began, default=0 if ticket["first"] == hours._day(start) else start) < start
+        ticket.update(unsure=key in doubt, doubt=doubt.get(key, ""))
+        # or nothing says since when it is worked on, and it was on the first day of the record
+        ticket["old"] = min(began, default=0 if ticket["first"] == hours._day(start) else start) < start
+        ticket["lacks"] = ("no hours" if not ticket["active"] and key not in double
+                           else "began before" if ticket["old"]
                            else "goes on" if ticket["last"][:7] > month
                            # something was merged, so it was built: in hours that could not be tied to it
-                           else "not built" if not ticket["built"] else "unsure" if key in doubt else "")
+                           else "" if ticket["built"] else "two of a name" if key in double else "not built")
     return sorted(found.values(), key=lambda t: (t["customer"], t["merged"], t["ticket"], t["space"])), others
 
 
@@ -595,13 +618,13 @@ def report(store, month):
             if found.keys() - {c["customer"] for c in got["customers"]}:       # without any hours, and yet something to say
                 got = hours.report(store, month, sorted(found), db)
             for c in got["customers"]:
-                c["stats"] = summary(c, **{**NOTHING, **found.get(c["customer"], {})})
+                c["stats"] = summary(c, **{**NOTHING, **found.get(c["customer"], {})}, start=_record_start(db))
                 c["about"] = lines(c["stats"])
             failed = [{"customer": cid, "repo": repo} for cid, repo in db.execute("select customer, repo from repos where failed is not null order by 1, 2")]
     return {**got, "stats": {"counted": counted, "problem": problem, "failed": failed}}
 
 
-NOTHING = {"merges": (), "tickets": (), "others": {"loose": _part(), "other": _part()}, "own": 0, "waits": (), "behind": ()}
+NOTHING = {"merges": (), "tickets": (), "others": {"other": _part(), "double": _part(), "loose": _part()}, "own": 0, "waits": (), "behind": ()}
 
 
 def _behind(db, month, counted):
@@ -639,12 +662,18 @@ def _add(parts):
     return {"active": sum(p["active"] for p in parts), "cost": sum(p["cost"] for p in parts), "unpriced": sorted(set().union(*(p["unpriced"] for p in parts)))}
 
 
-def summary(c, merges, tickets, others, own, waits, behind):
-    """The figures of one customer in a month. c: its report of the hours."""
+def _before(tickets, key):
+    """What these tickets have in other months than that of their merge."""
+    return sum(t[key] - t["month"][key] for t in tickets)
+
+
+def summary(c, merges, tickets, others, own, waits, behind, start=None):
+    """The figures of one customer in a month. c: its report of the hours; start: when the record began."""
     whole, left = [t for t in tickets if not t["lacks"]], [t for t in tickets if t["lacks"]]
     priced, rounds = [t["cost"] for t in whole if not t["unpriced"]], [t["rounds"] for t in tickets if t["rounds"] is not None]
     short, used = [s for s in waits if s <= LONG_WAIT], {repo for repo, _, _ in merges} | {t["repo"] for t in c["tickets"]}
-    kinds, outside = dict.fromkeys(KINDS, 0), {"other": others["other"], "loose": others["loose"], "left": _add([t["month"] for t in left])}
+    timed, month = [t for t in left if t["active"]], max((t["merged"][:7] for t in tickets), default="")
+    kinds, outside = dict.fromkeys(KINDS, 0), {**others, "left": _add([t["month"] for t in left])}
     for a in c["agents"]:
         kinds[work_of(a["role"])] += a["active"]
     percents = hours._minutes([6000 * s / c["active"] for s in kinds.values()], 100) if c["active"] else []
@@ -652,10 +681,20 @@ def summary(c, merges, tickets, others, own, waits, behind):
             "later": len({m[1:] for m in merges if m[1]} - {(t["ticket"], t["space"]) for t in tickets}),
             "lacks": {why: n for why in LACKS for n in [sum(t["lacks"] == why for t in tickets)] if n},
             "active": _spread([t["active"] for t in whole]), "cost": _spread(priced), "priced": len(priced),
-            # of the tickets, in the months before this one
-            "earlierWhole": sum(t["active"] - t["month"]["active"] for t in whole), "earlier": sum(t["active"] - t["month"]["active"] for t in tickets),
+            "unsure": sum(t["unsure"] for t in whole), "earlierWhole": _before(whole, "active"),
+            # the others with recorded hours, and how many tickets have any
+            "left": {"n": len(timed), "active": statistics.mean(t["active"] for t in timed), "cost": None if any(t["unpriced"] for t in timed)
+                     else statistics.mean(t["cost"] for t in timed)} if timed else None,
+            "recorded": len(whole) + sum(bool(t["active"]) or t["lacks"] == "two of a name" for t in left),
+            # all hours of this month and those of the delivered tickets in other months; and what can be missing in that
+            "every": {"active": c["active"] + _before(tickets, "active"), "cost": c["cost"] + _before(tickets, "cost"),
+                      "unpriced": sorted({*c["unpriced"], *_add(tickets)["unpriced"]})},
+            "lost": [f"hours from before {_day_name(start)}"] * bool(start and any(t["old"] for t in tickets))
+                    + ["earlier hours that are not certain"] * any(t["unsure"] and t["doubt"][:7] < month or start and hours._day(start)[:7] < month
+                                                                   and t["lacks"] in ("no hours", "not built") for t in tickets),
+            "others": _before(tickets, "active"), "after": any(t["last"][:7] > month for t in tickets),
             "outside": {**_add(outside.values()), "parts": {k: x["active"] for k, x in outside.items()}},
-            "all": {"active": c["active"], "cost": c["cost"], "unpriced": c["unpriced"]},
+            "all": c["active"],
             "ownMin": hours.whole_minutes(own), "work": [(kind, n) for kind, n in zip(KINDS, percents) if n],
             "codex": any(a["role"] == "codex" for a in c["agents"]),
             "rounds": _spread(rounds), "roundsOf": len(rounds), "waits": _spread(short), "waitsN": len(short),
@@ -699,7 +738,7 @@ def missing_text(behind, short=True):
 def lines(s):
     """What there is to say about one customer, as (label, figures, explanation): the same on the page and in the
     terminal."""
-    out = []
+    out, have = [], lambda n: "has" if n == 1 else "have"
 
     def both(key):                               # of the hours and the price, where there is one
         return long_time(s["active"][key]) + (f" and {hours.dollars(s['cost'][key])}" if s["cost"] else "")
@@ -707,39 +746,62 @@ def lines(s):
         left, later = s["merges"] - s["tied"], s["later"]
         text = f"{_count_of(s['merges'], 'merge request')} merged" + (f", {_count_of(s['tickets'], 'ticket')}." if s["tickets"] or not later else ".")
         more = [f"{'Its ticket counts' if s['merges'] == 1 else _count_of(later, 'ticket counts', 'tickets count')} in the month of {'its' if later == 1 else 'their'} last merge."] if later else []
-        more += [f"{_count_of(left, 'merge request')} could not be tied to a ticket for certain."] if left else []
+        if not s["tied"]:
+            text, more = f"{_count_of(left, 'merge request')} merged.", [f"{'It' if left == 1 else 'None'} could {'not ' * (left == 1)}be tied to a ticket for certain."]
+        elif left:
+            more.append(f"{_count_of(left, 'merge request')} could not be tied to a ticket for certain.")
         out.append(("Delivered", text, " ".join(more)))
     if s["behind"]:
         out.append(("Delivered, maybe more", "", "Merges after the last fetch are not counted. " + missing_text(s["behind"])))
     if s["ownMin"]:
         out.append(("Your own time (estimate)", ("About " if s["ownMin"] >= 5 else "") + roughly(s["ownMin"]) + ",",
                     "from when you typed in Claude Code and answered. Without meetings, calls, mail, reading and what you typed in Codex."))
-    if s["whole"]:
+    every, known = s["every"], 2 * s["tied"] >= s["merges"]      # with less than that, no price per ticket
+    if s["whole"] and known:
         before = f" With {'its' if s['whole'] == 1 else 'their'} hours of earlier months." if s["earlierWhole"] >= 60 else ""
         price = " at list price" if s["cost"] else ""
         some = f", the price over {s['priced']}: a model of the others has no price" if s["priced"] < s["whole"] and s["cost"] else ""
-        if s["whole"] >= FEW:
+        least = "at least " if s["unsure"] else ""
+        doubt = f" {s['unsure']} of {_count_of(s['whole'], 'ticket')} {have(s['unsure'])} hours that are not certain and not counted." if least else ""
+        average = f"{'average ' if s['whole'] > 1 else ''}{least}{both('average')}{price}{some}."
+        if 2 * s["whole"] < s["recorded"]:
+            o, a, c = s["left"], s["active"], s["cost"]
+            more = o and o["active"] > a["average"]           # those left out are the larger ones
+            out.append(("Per ticket", f"Known for only {s['whole']} of {_count_of(s['tickets'], 'ticket')}: {average}", "Not a usual price" + (
+                f": the {o['n']} left out took {long_time(o['active'])}" + (f" and {hours.dollars(o['cost'])}" if c and o["cost"] is not None else "")
+                + " on average." if more else ".") + doubt + before))
+        elif s["whole"] >= FEW:
             a, c = s["active"], s["cost"]
-            out.append(("Per ticket", f"Half took more than {both('median')}{price} (the median). Average {both('average')}.",
+            out.append(("Per ticket", f"Half took {least or 'more than '}{both('median')}{price} (the median). Average {least}{both('average')}.",
                         f"From {long_time(a['least'])} to {long_time(a['most'])}" + (f", and {hours.dollars(c['least'])} to {hours.dollars(c['most'])}" if c else "")
-                        + f". Over {s['whole']} of {_count_of(s['tickets'], 'ticket')}{some}.{before}"))
+                        + f". Over {s['whole']} of {_count_of(s['tickets'], 'ticket')}{some}.{doubt}{before}"))
         else:
-            out.append(("Per ticket", f"{_count_of(s['whole'], 'ticket')}: {'average ' if s['whole'] > 1 else ''}{both('average')}{price}{some}.",
-                        "Too few for a usual price." + before))
+            out.append(("Per ticket", f"{_count_of(s['whole'], 'ticket')}: {average}", "Too few for a usual price." + doubt + before))
         if s["outside"]["active"] >= 60:
             o = s["outside"]
-            say = {"other": "on tickets without a merge this month", "loose": "without a ticket", "left": "on tickets left out"}
-            out.append(("Not in those figures", f"{long_time(o['active'])}, {100 * o['active'] / s['all']['active']:.0f}% of this month's active time, and {hours.money(o)} at list price:",
+            say = {"other": "on tickets without a merge that is known to be theirs this month", "double": "on a name that two tickets have",
+                   "loose": "without a ticket", "left": "on tickets left out"}
+            out.append(("Not in those figures", f"{long_time(o['active'])}, {100 * o['active'] / s['all']:.0f}% of this month's active time, "
+                        f"and {hours.money(o)} at list price:",
                         ", ".join(f"{long_time(o['parts'][k])} {text}" for k, text in say.items() if o["parts"][k] >= 1)
                         + ". A price from the figures per ticket alone is too low."))
-    if s["tickets"] and s["all"]["active"]:
-        n, whole = s["tickets"], s["all"]
-        price = "" if whole["unpriced"] else f"{hours.dollars(whole['cost'] / n)} and "
-        out.append(("Whole month over the delivered tickets", f"{price}{long_time(whole['active'] / n)} a ticket.",
-                    # with hours of these tickets from before, it is no limit
-                    f"Work that is not finished is in it; {long_time(s['earlier'])} on these tickets in earlier months is not." if s["earlier"] >= 60
-                    else "An upper limit: work that is not finished is in it."))
-    if s["lacks"]:
+    if s["tickets"] and every["active"]:
+        n, left, few = s["tickets"], s["merges"] - s["tied"], s["tickets"] - s["whole"]
+        under = lambda key: every[key] / n < s[key]["average"] - 1e-6
+        figures, text = f"{'' if every['unpriced'] else hours.dollars(every['cost'] / n) + ' and '}{long_time(every['active'] / n)} a ticket.", ""
+        if not known:
+            figures = f"not given: only {s['tied']} of {_count_of(s['merges'], 'merge request')} could be tied to a ticket."
+        elif s["whole"] and (under("active") or s["cost"] and not every["unpriced"] and under("cost")):
+            figures = f"not given: it would come out under the average, as {few} of {_count_of(n, 'ticket')} {have(few)} no or few recorded hours."
+        else:
+            theirs = ", and the hours of these tickets in other months" if s["after"] else ", and the earlier hours of these tickets"
+            text = ("This" if s["lost"] else "An upper limit: this") + " month's work that is not finished is in it" + (theirs if s["others"] >= 60 else "")
+            text += f"; {' and '.join(s['lost'])} are not." if s["lost"] else "."
+            if left:
+                text += (f" {_count_of(left, 'merge request')} without a certain ticket {'is not counted as a ticket' if left == 1 else 'are not counted as tickets'}, "
+                         "so it can be lower.")
+        out.append(("All hours over the delivered tickets", figures, text))
+    if s["lacks"] and known:
         out.append(("Left out of the figures per ticket", "", ", ".join(f"{_count_of(n, 'ticket')} ({LACKS[why]})" for why, n in s["lacks"].items()) + "."))
     if s["work"]:
         said = {"building": " of active time", REVIEWING: " (with all of Codex)" if s["codex"] else ""}
@@ -810,7 +872,7 @@ def tickets_csv(store, month, customer=None):
     out = io.StringIO(newline="")
     writer = csv.writer(out, lineterminator="\r\n")
     writer.writerow(("customer", "ticket", "first_day", "last_day", "merged_day", "merge_requests", "active_seconds", "active_hours",
-                     "cost_usd_list_price", "price_known", "fix_rounds", "in_median", "why_not_in_median", "active_seconds_this_month",
+                     "cost_usd_list_price", "price_known", "fix_rounds", "in_median", "why_not_in_median", "hours_certain", "active_seconds_this_month",
                      "active_hours_this_month", "cost_usd_this_month", "workspace", "recorded_from", "recorded_to", "merges_may_be_missing"))
     if not (Path(store) / "hours.db").is_file():
         return out.getvalue()
@@ -825,14 +887,14 @@ def tickets_csv(store, month, customer=None):
             continue
         missing = hours.safe(missing_text(behind[cid], short=False)) if cid in behind else ""
 
-        def write(name, known, whole, here, rounds, why, space=""):
+        def write(name, known, whole, here, rounds, why, certain="", space=""):
             figures = lambda p: (round(p["active"], 1), round(p["active"] / 3600, 4), "" if p["unpriced"] and not p["cost"] else round(p["cost"], 6))
             writer.writerow((hours.safe(cid or "no customer"), hours.safe(name), *known, *figures(whole), "no" if whole["unpriced"] else "yes", rounds,
-                             "no" if why else "yes", why, *figures(here), hours.safe(space), *recorded, missing))
+                             "no" if why else "yes", why, certain, *figures(here), hours.safe(space), *recorded, missing))
         for t in tickets:
             if t["customer"] == cid:
                 write(t["ticket"], (t["first"], t["last"], t["merged"], t["merges"]), t, t["month"], "" if t["rounds"] is None else t["rounds"],
-                      LACKS.get(t["lacks"], ""), t["space"])
+                      LACKS.get(t["lacks"], ""), "no" if t["unsure"] else "yes", t["space"])
         rest = _add(others.get(cid, NOTHING["others"]).values())
         if rest["active"] or rest["cost"]:
             write(REST, ("", "", "", ""), rest, rest, "", "no delivered ticket")

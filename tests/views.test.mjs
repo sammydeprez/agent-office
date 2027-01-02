@@ -544,6 +544,9 @@ test("hours_that_are_not_there_yet_or_cannot_be_read_say_so_and_are_looked_for_a
   month.onchange(); await page.settle();
   assert.equal(page.buttons(section, "Delivered tickets (CSV)")[0].disabled, true);
   assert.match(section.textContent, /No delivered tickets in December 2025\./);
+  record = { ...record, customers: [{ ...idle, stats: { tickets: 0, merges: 21, tied: 0 } }] };
+  month.onchange(); await page.settle();
+  assert.match(section.textContent, /No merge request of December 2025 could be tied to a ticket\./);
   assert.match(section.textContent, /your own time and waits were last counted .* 09:30\. What is newer is missing\./, "over two hours old");
   const answers = globalThis.fetch;
   globalThis.fetch = url => (url.includes(".csv") ? Promise.resolve({ ok: false }) : answers(url));

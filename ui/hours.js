@@ -162,7 +162,9 @@ export function createHours(ctx) {
     save.disabled = !rows?.length || !mine;
     const delivered = rows?.some(c => c.stats?.tickets);
     byTicket.disabled = save.disabled || !delivered;
-    none.textContent = more?.counted && rows.length && !delivered ? `No delivered tickets in ${named(here.month)}.` : "";
+    const merged = rows?.some(c => c.stats?.merges), tied = rows?.some(c => c.stats?.tied);
+    none.textContent = !more?.counted || !rows.length || delivered ? "" : merged && !tied ? `No merge request of ${named(here.month)} could be tied to a ticket.`
+      : `No delivered tickets in ${named(here.month)}.`;
     none.hidden = !none.textContent;
     list.setAttribute("aria-busy", String(Boolean(pending && rows)));
     once(list, [rows, only, here?.month], () => {

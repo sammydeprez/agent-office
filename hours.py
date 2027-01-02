@@ -806,7 +806,7 @@ def count(store, root, configs, customer_of, claude, codex, questions=None, now=
                     _meta(db, "run", None)
                     raise
                 db.execute("begin immediate")        # a new definition is shown from here on, whole
-                for k, v in ((f"complete {DEFINITION}", now), ("counted", now), ("failed", None), ("run", None)):
+                for k, v in ((f"complete {DEFINITION}", now), ("counted", now), ("failed", None), ("run", None), *([("stats run", now)] if then else [])):
                     _meta(db, k, v)
                 db.execute("commit")
                 if then:

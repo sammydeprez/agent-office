@@ -3748,7 +3748,8 @@ def hours_command(ap, args, store=None):
     if args.count:
         if failed:
             sys.exit(1)
-        return
+        unread = stats.failed_text(stats.report(store, month)["stats"])
+        return unread and print(unread, file=sys.stderr)          # the hours are counted well: no failure
     if busy:
         print("Another count is running; this is what is recorded so far.", file=sys.stderr)
     names = {c["id"]: c["name"] for c in pm_config.customers()}

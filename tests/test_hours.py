@@ -651,6 +651,7 @@ class CostTest(Case):
             err, code = command("--csv")[1:]
             self.assertRegex(err, r"^Merges can be missing\. Could not be read at the last count: [^\n]+\.\n$")
             self.assertEqual(code, 1)                                  # the made-up repos are no repos for git
+            self.assertEqual(command("--count"), ("", err, 0))         # the hours are well: named, and not a failure
             for repo in self.root.rglob(".git"):
                 subprocess.run(["git", "init", "-q", str(repo.parent)], check=True)
             self.assertEqual(command("--csv")[1:], ("", 0))
@@ -763,7 +764,7 @@ class DeliveredTest(StatsCase):
         self.assertEqual(self.merges("kind, number, day"), first)
 
     def test_a_ticket_only_when_all_that_is_named_agrees(self):
-        ids = dict.fromkeys(("SHOP-1", "SHOP-12", "SHOP-12-followup", "41", "upload-limits", "review"), "")
+        ids = dict.fromkeys(("SHOP-1", "SHOP-12", "SHOP-12-followup", "41", "42", "upload-limits", "review"), "")
         for branch, title, body, tickets in (
                 ("feat/SHOP-12-cart", "x", "", "SHOP-12"), ("x", "shop-12: cart", "", "SHOP-12"),
                 ("x", "SHOP-12-followup", "", "SHOP-12-followup"), ("x", "XSHOP-12", "", ""),
@@ -771,6 +772,7 @@ class DeliveredTest(StatsCase):
                 ("feat/SHOP-1", "SHOP-12", "", "SHOP-1 SHOP-12"), ("feat/41-cart", "x", "", "41"), ("x", "cart (#41)", "", "41"),
                 ("x", "41 carts", "", ""), ("x", "x", "Closes #41", "41"), ("x", "x", "as in #41", ""), ("x", "x", "For SHOP-12.", "SHOP-12"),
                 ("x", "x", "SHOP-1, SHOP-12", "SHOP-1 SHOP-12"), ("x", "x", "Closes #41; work for SHOP-12", "41 SHOP-12"),
+                ("x", "x", "Closes #41 and #42.", "41 42"), ("x", "x", "Fixes: #41, #42 & #43", "41 42 43"), ("x", "x", "Closes #43, as in #41", ""),
                 ("feat/SHOP-12", "x", "after SHOP-1", "SHOP-1 SHOP-12"), ("fix/upload-limits", "x", "", "upload-limits"),
                 ("fix/7-upload-limits", "x", "", "upload-limits"), ("fix/upload-limits", "SHOP-1", "", "SHOP-1 upload-limits"),
                 ("x", "the upload-limits", "", ""), ("feat/review", "x", "", "")):
@@ -792,26 +794,31 @@ class DeliveredTest(StatsCase):
 
     def test_a_ticket_by_the_branch_in_its_report(self):
         self.ticket("SHOP-150", brief="Build it on branch `feat/blue`.")
-        self.ticket("SHOP-151", brief="On branch feat/shared")
-        self.ticket("SHOP-152", builder="On branch feat/shared")
+        self.ticket("SHOP-151", brief="On branch feat/shared, which SHOP-152 builds")
+        self.ticket("SHOP-152", builder="On branch feat/shared")       # a report goes before a brief
+        for ticket in ("SHOP-153", "SHOP-154"):
+            self.ticket(ticket, builder="On branch feat/both")
+        for part in ("a", "b"):
+            (self.ticket("SHOP-155") / part).mkdir()
+            (self.ticket("SHOP-155") / part / "builder.md").write_text(f"On branch feat/part-{part}")
         self.write("a", Log(self.shop).msg(0).run(0).add(50, "pr-link", prNumber=33, prRepository="acme/shop"))       # a link tells nothing
-        for n, branch in ((32, "feat/blue"), (33, "feat/green"), (34, "feat/shared")):
+        for n, branch in ((32, "feat/blue"), (33, "feat/green"), (34, "feat/shared"), (36, "feat/both"), (37, "feat/part-a"), (38, "feat/part-b")):
             self.commit(self.shop, 100 + n, f"Merge pull request #{n} from acme/{branch}", side=[ME])
         self.count()
-        tied = [("32", "SHOP-150"), ("33", ""), ("34", "")]
+        tied = [("32", "SHOP-150"), ("33", ""), ("34", "SHOP-152"), ("36", ""), ("37", "SHOP-155"), ("38", "SHOP-155")]
         self.assertEqual(self.merges(), tied)
         shutil.rmtree(self.shop / ".agent-work" / "tickets" / "SHOP-150")         # cleaned away: what it said is known
         self.commit(self.shop, 200, "Merge pull request #35 from acme/feat/red", side=[ME])
         self.count()
-        self.assertEqual(self.merges(), [*tied, ("35", "")])
+        self.assertEqual(self.merges(), sorted([*tied, ("35", "")]))
         got = self.stats()
-        self.assertEqual((got["merges"], got["tied"], got["tickets"]), (4, 1, 1))
+        self.assertEqual((got["merges"], got["tied"], got["tickets"]), (7, 4, 3))
 
-    def work(self, ticket, at, seconds, role="builder", repo=None):
-        """An agent with this ticket's brief."""
+    def work(self, ticket, at, seconds, role="builder", repo=None, cwd=None):
+        """An agent with this ticket's brief, which stands in cwd."""
         repo = repo or self.shop
         (repo / ".agent-work" / "tickets" / ticket).mkdir(parents=True, exist_ok=True)
-        self.write(f"{repo.name}-{ticket}-{role}-{at}", Log(repo).add(at, "agent-setting", agentSetting=role)
+        self.write(f"{repo.name}-{ticket}-{role}-{at}", Log(cwd or repo).add(at, "agent-setting", agentSetting=role)
                    .msg(at, f"Brief: {repo}/.agent-work/tickets/{ticket}/brief.md", who="coordinator").run(at, seconds=seconds - 10))
 
     def test_one_name_in_two_workspaces_is_two_tickets_but_a_key_is_one(self):
@@ -825,6 +832,18 @@ class DeliveredTest(StatsCase):
         self.count(DAY + 3 * 86400)
         rows = {r["ticket"]: (r["workspace"], r["active_seconds"]) for r in csv.DictReader(io.StringIO(stats.tickets_csv(self.store, "2026-03", "acme")))}
         self.assertEqual(rows, {"41": ("shop", "600.0"), "SHOP-9": ("", "300.0"), stats.REST: ("", "900.0")})
+        # two agents in one repo, each on another 41: whose these hours are, the record does not tell
+        self.work("41", 86400 + 4000, 3600, repo=hub, cwd=self.shop)
+        self.count(DAY + 3 * 86400)
+        row = lambda: {r["ticket"]: [r.get(k) for k in ("active_seconds", "in_median", "why_not_in_median", "hours_certain")]
+                       for r in csv.DictReader(io.StringIO(stats.tickets_csv(self.store, "2026-03", "acme")))}
+        self.assertEqual((row()["41"], row()[stats.REST][0]), (["0", "no", "hours that can also be of another ticket with its name", "no"], "2410.0"))
+        self.assertIn("25 min on a name that two tickets have", dict((x[0], x[2]) for x in stats.lines(self.stats()))["Not in those figures"])
+        self.work("41", 86400 + 9000, 500, cwd=hub)                    # and some that are its own for certain
+        self.write("hub-41-builder-88400", "")
+        shutil.rmtree(self.store)
+        self.count(DAY + 3 * 86400)
+        self.assertEqual(row()["41"], ["500.0", "yes", "", "no"])
 
     def test_a_ticket_counts_whole_in_the_month_of_its_last_merge_or_is_left_out(self):
         for ticket, days, merged in (("SHOP-200", (1, 2), (1, 3)), ("SHOP-201", (2,), (3,)), ("SHOP-202", (0,), (3,)), ("SHOP-203", (2, 25), (3,)),
@@ -847,14 +866,21 @@ class DeliveredTest(StatsCase):
         self.count(DAY + 30 * 86400)
         got = self.stats()
         self.assertEqual((got["merges"], got["tickets"], got["whole"], got["later"], got["lacks"]),
-                         (11, 9, 2, 1, {"began before": 2, "goes on": 1, "no hours": 1, "not built": 1, "unsure": 2}))
+                         (11, 9, 4, 1, {"began before": 2, "goes on": 1, "no hours": 1, "not built": 1}))
+        said = {label: " ".join((figures, text)) for label, figures, text in stats.lines(got)}
+        self.assertIn("1 ticket counts in the month of its last merge.", said["Delivered"])
+        self.assertIn("2 of 4 tickets have hours that are not certain and not counted.", said["Per ticket"])
+        # of all: 1,110 s in March and 100 s in April, of a ticket that went on
+        self.assertEqual(said["All hours over the delivered tickets"], "2 min 14 s a ticket. This month's work that is not finished is in it, and the hours of "
+                                                                      "these tickets in other months; hours from before 10 March are not.")
         self.assertEqual({k: round(v) for k, v in got["active"].items()}, {"median": 130, "average": 130, "least": 60, "most": 200})
         self.assertIsNone(got["cost"])                                 # a model without a price: no price, not 0
         self.assertEqual(self.stats(month="2026-04")["tickets"], 1)
         rows = {r["ticket"]: r for r in csv.DictReader(io.StringIO(stats.tickets_csv(self.store, "2026-03")))}
         self.assertEqual([rows["SHOP-200"][k] for k in ("customer", "first_day", "last_day", "merged_day", "merge_requests", "active_seconds",
-                                                        "cost_usd_list_price", "price_known", "fix_rounds", "in_median", "recorded_from")],
-                         ["acme", "2026-03-11", "2026-03-12", "2026-03-13", "2", "200.0", "", "no", "", "yes", "2026-03-10"])
+                                                        "cost_usd_list_price", "price_known", "fix_rounds", "in_median", "hours_certain", "recorded_from")],
+                         ["acme", "2026-03-11", "2026-03-12", "2026-03-13", "2", "200.0", "", "no", "", "yes", "yes", "2026-03-10"])
+        self.assertEqual([rows["SHOP-208"][k] for k in ("active_seconds", "in_median", "why_not_in_median", "hours_certain")], ["130.0", "yes", "", "no"])
         self.assertEqual((rows["SHOP-202"]["in_median"], rows["SHOP-202"]["why_not_in_median"]), ("no", "may have begun before the record"))
         self.assertEqual(rows["SHOP-207"]["why_not_in_median"], "no builder's hours found for it")
         self.assertNotIn("SHOP-204", rows)
@@ -935,13 +961,16 @@ class YourTimeTest(StatsCase):
             asked("blocked", "answered", 1012, 1100, screen="make the shop"), asked("blocked", "answered", 50000, 50040),
             asked("blocked", "answered", 30, 75, address="another", viewOnly=True),      # of another agent, while the first one waits as well
             asked("blocked", "answered", 50010, 50030, address="third", viewOnly=True),
+            asked("blocked", "answered", 12, 68),                     # the first question of the log, as the office saw it
+            asked("blocked", "answered", 60000, 60041), asked("blocked", "answered", 60020, 60063, address="t2"),        # two terminals in one folder
+            asked("blocked", "answered", 60001, 60040),               # and one of them twice
             asked("reply", "answered", 51000, 51500), asked("reply", "closed", 52000, 52100), asked("blocked", "closed", 53000, 53100),
             asked("blocked", "open", 54000, 54100), "{")))
         self.count()
         with contextlib.closing(sqlite3.connect(self.store / "hours.db")) as db:
-            self.assertEqual(sorted(round(s) for _, _, s in stats._waits(db, DAY, DAY + 86400)), [20, 30, 40, 45, 60, 90, 32400])
+            self.assertEqual(sorted(round(s) for _, _, s in stats._waits(db, DAY, DAY + 86400)), [20, 30, 40, 41, 43, 45, 60, 90, 32400])
         got = self.stats()
-        self.assertEqual((got["waitsN"], got["nights"], got["waits"]["median"]), (6, 1, 42.5))
+        self.assertEqual((got["waitsN"], got["nights"], got["waits"]["median"]), (8, 1, 42))
         self.assertEqual(self.kept("select count(*) from actions where kind = 'message'"), [(1,)])
         self.assertIn(51500, [round(at - DAY) for at, in self.kept("select at from actions")])
         self.assertNotIn(52100, [round(at - DAY) for at, in self.kept("select at from actions")])
@@ -983,6 +1012,10 @@ class BesideTest(StatsCase):
         self.assertEqual((self.stats()["merges"], stats.problem_text(stats.report(self.store, "2026-03")["stats"])), (1, ""))
         self.count(DAY + 90000)
         self.assertEqual((self.all(self.BESIDE), self.all(self.HOURS)), (first, old))
+        # killed between the hours and this: that is said
+        with self.assertRaises(KeyboardInterrupt):
+            self.count(DAY + 95000, then=mock.Mock(side_effect=KeyboardInterrupt))
+        self.assertIn("were last counted at 11 Mar 11:00; the count of 11 Mar 12:23 failed", stats.problem_text(stats.report(self.store, "2026-03")["stats"]))
         # something new, and a count that breaks off: the last whole one stays, with its own time
         self.commit(self.shop, 300, "Merge pull request #2 from acme/SHOP-142", side=[ME])
         breaks_everywhere(DAY + 95000, "were last counted at 11 Mar 11:00; the count of 11 Mar 12:23 failed")
@@ -1001,8 +1034,7 @@ class BesideTest(StatsCase):
         self.count()
         self.assertEqual([x[:2] for x in stats.lines(self.stats())], [("Your own time (estimate)", "Under 5 min,"),          # nothing where there is nothing
                          ("Agents' work", "Building 46% of active time, reviewing 23%, coordinating 23%, other 8%.")])
-        self.assertEqual(stats.lines(self.stats("globex"))[0], ("Delivered", "1 merge request merged, 0 tickets.",
-                                                                "1 merge request could not be tied to a ticket for certain."))
+        self.assertEqual(stats.lines(self.stats("globex"))[0], ("Delivered", "1 merge request merged.", "It could not be tied to a ticket for certain."))
         old = list(csv.reader(io.StringIO(hours.csv_text(self.store, "2026-03"))))
         new = list(csv.reader(io.StringIO(stats.csv_text(self.store, "2026-03"))))
         self.assertEqual(new[0][len(old[0]):], ["work", *stats.COLUMNS])
@@ -1014,25 +1046,51 @@ class BesideTest(StatsCase):
         self.assertEqual(stats.csv_text(self.store, "2026-03", "acme").count("globex"), 0)
 
     def test_the_figures_per_ticket_say_what_is_not_in_them(self):
-        part = lambda active, cost, unpriced=(): {"active": active, "cost": cost, "unpriced": set(unpriced)}
+        part = lambda active: {"active": active, "cost": active / 360, "unpriced": set()}
 
-        def said(actives, outside=(7200, 3600), earlier=0, month=None, **more):
-            tickets = [{"ticket": str(n), "space": "", "lacks": "", "rounds": None, **part(a, a / 360), "month": part(a - earlier, a / 360), **more}
-                       for n, a in enumerate(actives)]
-            others = {"other": part(outside[0], outside[0] / 360), "loose": part(outside[1], outside[1] / 360)}
-            active = month or sum(a - earlier for a in actives) + sum(outside)
+        def said(actives, outside=(7200, 3600), earlier=0, left=(), unsure=0, merges=(), **more):
+            """actives: of the tickets in the figures, of which so many are unsure; left: (active, why) of the others; merges: (all, tied)"""
+            tickets = [{"ticket": str(n), "space": "", "lacks": why, "rounds": None, "first": "2026-02-27" if earlier else "2026-03-02", "last": "2026-03-04", "merged": "2026-03-04", "old": False,
+                        "unsure": n < unsure, "doubt": "", **part(a), "month": part(a - earlier), **more}
+                       for n, (a, why) in enumerate([*((a, "") for a in actives), *left])]
+            others = {"other": part(outside[0]), "double": part(0), "loose": part(outside[1])}
+            active = sum(t["month"]["active"] for t in tickets) + sum(outside)
             c = {"active": active, "cost": active / 360, "unpriced": [], "agents": [], "tickets": []}
-            return {label: " ".join((figures, text)) for label, figures, text in stats.lines(stats.summary(c, (), tickets, others, 0, (), ()))}
+            merged = [("shop", str(n) if n < merges[1] else "", "") for n in range(merges[0])] if merges else ()
+            return {label: " ".join(filter(None, (figures, text))) for label, figures, text in stats.lines(stats.summary(c, merged, tickets, others, 0, (), ()))}
+        all_hours = "All hours over the delivered tickets"
         got = said([600, 1200, 1800, 3600, 10800])
         self.assertEqual(got["Per ticket"], "Half took more than 30 min and $5.00 at list price (the median). Average 1 h and $10.00. "
                                             "From 10 min to 3 h, and $1.67 to $30.00. Over 5 of 5 tickets.")
-        self.assertEqual(got["Not in those figures"], "3 h, 38% of this month's active time, and $30.00 at list price: 2 h on tickets without a merge this "
-                                                      "month, 1 h without a ticket. A price from the figures per ticket alone is too low.")
-        self.assertEqual(got["Whole month over the delivered tickets"], "$16.00 and 1 h 36 min a ticket. An upper limit: work that is not finished is in it.")
-        got = said([3600, 7200], earlier=1800)
+        self.assertEqual(got["Not in those figures"], "3 h, 38% of this month's active time, and $30.00 at list price: 2 h on tickets without a merge that is known "
+                                                      "to be theirs this month, 1 h without a ticket. A price from the figures per ticket alone is too low.")
+        self.assertEqual(got[all_hours], "$16.00 and 1 h 36 min a ticket. An upper limit: this month's work that is not finished is in it.")
+        # with hours that are not certain: at least
+        self.assertEqual(said([600, 1200, 1800, 3600, 10800], unsure=2)["Per ticket"],
+                         "Half took at least 30 min and $5.00 at list price (the median). Average at least 1 h and $10.00. From 10 min to 3 h, and "
+                         "$1.67 to $30.00. Over 5 of 5 tickets. 2 of 5 tickets have hours that are not certain and not counted.")
+        # the hours of earlier months are in all hours: never under the average
+        got = said([3600, 7200], outside=(0, 0), earlier=3000)
         self.assertEqual(got["Per ticket"], "2 tickets: average 1 h 30 min and $15.00 at list price. Too few for a usual price. With their hours of earlier months.")
-        self.assertIn("1 h on these tickets in earlier months is not", got["Whole month over the delivered tickets"])       # so it is no limit
+        self.assertEqual(got[all_hours], "$15.00 and 1 h 30 min a ticket. An upper limit: this month's work that is not finished is in it, and the earlier hours of these tickets.")
+        self.assertIn("; earlier hours that are not certain are not.", said([3600, 7200], earlier=3000, unsure=1, doubt="2026-02-27")[all_hours])
+        self.assertEqual(said([36000], outside=(0, 0), left=[(0, "no hours")])[all_hours],
+                         "not given: it would come out under the average, as 1 of 2 tickets has no or few recorded hours.")
         self.assertNotIn("Not in those figures", said([3600], outside=(0, 0)))
+        # most of the recorded tickets are not in it: no median; those without hours do not count for that
+        few = [(7200, "not built")] * 6
+        self.assertEqual(said([3600] * 5, left=few)["Per ticket"], "Known for only 5 of 11 tickets: average 1 h and $10.00 at list price. "
+                                                                   "Not a usual price: the 6 left out took 2 h and $20.00 on average.")
+        self.assertTrue(said([3600] * 5, left=[(60, "not built")] * 6)["Per ticket"].endswith("at list price. Not a usual price."))
+        self.assertIn("(the median)", said([3600] * 5, left=[*few[:5], (0, "no hours")])["Per ticket"])
+        # too few merges that are tied
+        got = said([3600] * 5, merges=(39, 5))
+        self.assertEqual(got[all_hours], "not given: only 5 of 39 merge requests could be tied to a ticket.")
+        self.assertFalse({"Per ticket", "Not in those figures", "Left out of the figures per ticket"} & got.keys())
+        self.assertTrue(said([3600] * 5, merges=(9, 5))[all_hours].endswith(
+            "is in it. 4 merge requests without a certain ticket are not counted as tickets, so it can be lower."))
+        self.assertEqual(said([3600] * 5, merges=(7, 7))["Delivered"], "7 merge requests merged, 5 tickets. 2 tickets count in the month of their last merge.")
+        self.assertEqual(said([], outside=(0, 0), merges=(21, 0)), {"Delivered": "21 merge requests merged. None could be tied to a ticket for certain."})
 
 
 class ShownTest(Case):
