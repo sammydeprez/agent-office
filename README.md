@@ -177,6 +177,7 @@ customer for its agents and tickets, and take the month along as CSV. Or in a te
 python3 server.py hours                       # this month, every customer
 python3 server.py hours acme --month 2027-01  # one customer, with its agents and tickets
 python3 server.py hours --month 2027-01 --csv > hours.csv
+python3 server.py hours --month 2027-01 --tickets > tickets.csv    # a row per delivered ticket
 ```
 
 Nothing is sent anywhere by itself.
@@ -220,6 +221,33 @@ sessions the sum was 3 to 5% under Claude Code's own total. The spend elsewhere 
 page is another figure; with the cost tracker of Claude Code's hooks it says "main sessions
 only".
 
+**Beside the hours**, in an opened customer, in the command for one customer, and in the CSV:
+
+- **Delivered**: your merge requests, from the local git history of the repos under the root. Nothing is fetched and no
+  server is asked; a repo that was last fetched over two days ago is named, as merges can be missing. Counted are merges
+  by GitHub, GitLab and Azure DevOps that reached a long-lived branch (`main`, `develop`, `production`, ...), each once, on the
+  day of its merge; not a release or sync between two of those. Yours is a squash that you wrote, or a merge of which at
+  least half of the commits are yours, whoever merged it: by `user.name` or `user.email` of that repo.
+- A merge request belongs to a **ticket** when its branch or title names exactly one that has a folder in a workspace of
+  that customer; else when the log of an agent on one ticket links to it; else when the `brief.md` or `builder.md` of one
+  ticket names its branch first; else when its text names one. The rest is "without a ticket".
+- **Per ticket** is the median and range of active hours and list price, over all repos. A ticket belongs to the month of
+  its last merge, with all of its hours. Left out, with how many: tickets that began before the record or may have, that
+  went on in a later month, without recorded hours, or without any hours of a builder: those were then worked on without
+  being tied to the ticket. Hours without a ticket are not in these figures; the line below says how many there are.
+- **Your own time** is an estimate, from when you typed in Claude Code, answered a question or prompt there, or answered
+  on the page. All customers are on one line in time: what lies between two of those counts for the later one when that is
+  at most 10 minutes, else the later one counts for 2. It is without meetings, calls, mail and reading, and without what
+  you typed in Codex, whose logs do not say who typed.
+- **Agents' work**: the share of active hours by role, see `WORK` in `stats.py`. Codex counts as reviewing. A role that is
+  not there is "other". **Fix rounds** are the headings `## Round 2` and up in the builder's report of a ticket.
+- **Waited for you** is from a question or prompt that stopped an agent to your answer, where the log or the page tells
+  when that was. Not in it: an agent that finished its turn, and prompts that closed without the office seeing an answer.
+  Waits over 8 hours are counted apart.
+
+The ticket CSV has `complete` "no", with the reason, for what is left out of the median. Times, customers and numbers are
+kept, no title, branch or text, in the same record; the hours themselves are not changed by any of it.
+
 If a `customer.json` cannot be read, nothing is counted, so that no time goes under another
 name. A count that stopped or failed is said with its time, on the page and by the command
 (with `--csv` on stderr, and the command then fails); the next count takes it all up. While
@@ -230,7 +258,7 @@ definition it was counted.
 
 The office counts at its start and then every hour, in a process of its own at low
 priority, and reads only what is new in `~/.claude/projects` and `~/.codex/sessions`. The
-first count takes in all that is there (about a minute for 6 GB). The record is in
+first count takes in all that is there (about two minutes for 6 GB, as it reads the logs twice). The record is in
 `~/.agent-office/hours/`, readable by you only: figures and the names of customers, repos,
 tickets, agents and models, never the text of a message or a command, and no path. It stays
 when Claude Code deletes a log after about 30 days, so the record reaches as far back as

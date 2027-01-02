@@ -52,10 +52,11 @@ function problem(data, now) {
 export function createHours(ctx) {
   const shown = new Set(), every = new Set();        // the customers you opened stay open, and with all their tickets
   const month = h("select", { "aria-label": "Month" }), save = h("button", { type: "button", class: "b" }, "Download CSV");
+  const byTicket = h("button", { type: "button", class: "b" }, "Tickets as CSV");
   const retry = h("button", { type: "button", class: "b" }, "Try again");
   const about = h("p", { class: "mid" }), status = h("p", { role: "status" }), when = h("p", { class: "mid" });
   const part = h("p", { class: "part" }), list = h("div", {});
-  const el = h("section", { class: "hours" }, h("h3", {}, "Hours per customer"), about, h("div", { class: "do" }, month, save, retry), status, when, part, list);
+  const el = h("section", { class: "hours" }, h("h3", {}, "Hours per customer"), about, h("div", { class: "do" }, month, save, byTicket, retry), status, when, part, list);
   let d = null, data = null, chosen = "", at = 0, asked = 0, failed = false, pending = false, unsaved = false, again = 0;
 
   const address = (path, more = "") => `${path}?month=${chosen || thisMonth(d.now)}${more}`;
@@ -99,6 +100,7 @@ export function createHours(ctx) {
     drawTickets();
     const box = h("details", { class: "hrs" }, h("summary", { class: "cols" }, h("b", {}, name), ...figures(c)),
       !c.customer && h("p", { class: "mid" }, "Work in folders that belong to no customer. Not in any customer's hours."),
+      c.about?.length > 0 && h("div", { class: "about" }, ...c.about.map(([what, text]) => h("p", {}, h("b", {}, what + ": "), text))),
       h("p", { class: "mid" }, notes.filter(Boolean).join(" ")),
       table(`Agents of ${name}`, ["Agent", "Active", "List price", "Runs", "Tokens in", "Tokens out", "App"], [1, 2, 3, 4, 5],
         c.agents.map(a => [a.role, hm(a.min), money(a), String(a.runs), many(a.input + a.cacheRead + a.cacheWrite), many(a.output), a.tool])),
@@ -134,7 +136,9 @@ export function createHours(ctx) {
     status.hidden = !status.textContent;
     retry.hidden = !failed;
     const old = here?.older;
-    when.textContent = !here || here.first ? "" : [here.counted ? `Last counted ${stamp(here.counted)}.` : "",
+    const more = here?.stats;
+    when.textContent = !here || here.first ? "" : [more?.problem ? `Delivered work, your own time and waits could not be counted at ${stamp(more.problem.at)}. The office tries again every hour.`
+      : more?.counted ? "" : "Delivered work, your own time and waits are not counted yet.", here.counted ? `Last counted ${stamp(here.counted)}.` : "",
       here.from ? `Record from ${dayName(here.from)}.` : "",
       old ? `${counted(old.days, "day is", "days are")} counted by an earlier rule (definition ${old.definitions.join(", ")}). A day keeps it while not every log of it was counted again.` : ""].filter(Boolean).join(" ");
     when.hidden = !when.textContent;
@@ -143,6 +147,7 @@ export function createHours(ctx) {
     const names = new Map((d.customers || []).map(x => [x.id, x.name])), only = d.only && d.only.id;
     const rows = here && !here.first ? here.customers.filter(c => !only || c.customer === only) : null;
     save.disabled = !rows?.length || !mine;
+    byTicket.disabled = save.disabled || !more?.counted;
     list.setAttribute("aria-busy", String(Boolean(pending && rows)));
     once(list, [rows, only, here?.month], () => {
       if (!rows) return [];
@@ -155,20 +160,22 @@ export function createHours(ctx) {
   const choose = () => { pending = true; failed = unsaved = false; read(); draw(); };
   month.onchange = () => { chosen = month.value; choose(); };
   retry.onclick = () => { month.focus(); choose(); };      // the button goes away
-  save.onclick = async () => {
+  const take = async (path, name) => {
     const only = d.only && d.only.id, [first, last] = data.partial && data.recorded ? data.recorded : [];
     const span = !first ? month.value : first === last ? first : `${first}-to-${last.slice(8)}`;
     unsaved = false;
     try {
-      const r = await ctx.get(address("/api/hours.csv", only ? "&customer=" + encodeURIComponent(only) : ""));
+      const r = await ctx.get(address(path, only ? "&customer=" + encodeURIComponent(only) : ""));
       if (!r.ok) throw new Error();
-      const link = h("a", { download: `hours-${span}${only ? "-" + only : ""}.csv` });
+      const link = h("a", { download: `${name}-${span}${only ? "-" + only : ""}.csv` });
       link.href = URL.createObjectURL(await r.blob());
       link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 60000);
     } catch (e) { unsaved = true; }
     draw();
   };
+  save.onclick = () => take("/api/hours.csv", "hours");
+  byTicket.onclick = () => take("/api/tickets.csv", "tickets");
 
   return {
     el,

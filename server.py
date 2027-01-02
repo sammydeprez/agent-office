@@ -45,6 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import hours
+import stats
 import push
 from pm import config as pm_config, rules as pm_rules, run as pm_run, signin as pm_signin
 from pm.http import SourceError
@@ -709,7 +710,7 @@ def count_hours(root, store=HOURS_DIR):
     except OSError:
         broken = ["(the customers folder)"]
     return hours.count(store, root, configs, customer_of, claude=CLAUDE_PROJECTS, codex=CODEX_SESSIONS,
-                       questions=QLOG, broken=broken)
+                       questions=QLOG, broken=broken, then=stats.count)
 
 
 def hours_text(report, names, wanted=None):
@@ -717,6 +718,7 @@ def hours_text(report, names, wanted=None):
     counted = time.strftime("%d %b %H:%M", time.localtime(report["counted"])) if report["counted"] else "never"
     out = [f"Hours per customer, {report['month']} (record from {report['from'] or '-'}, last counted {counted})"]
     out += [hours.problem_text(report)] if report["problem"] else []
+    out += [stats.problem_text(report["stats"])] if report.get("stats", {}).get("problem") else []
     out += [hours.older_text(report)] if report["older"] else []
     if report["first"]:
         return "\n".join(out + ["No figures yet: the first count is not complete."])
@@ -735,6 +737,8 @@ def hours_text(report, names, wanted=None):
                 out.append(f"  {what}: {n}")
         if wanted is None:
             continue
+        about = c.get("about") or []
+        out += [""] * bool(about) + [f"  {label + ':':24} {text}" for label, text in about]
         out += ["", "  agents"] + [f"  {a['role'][:28]:28} {a['tool']:12} {hours.hm(a['min']):>11} {a['runs']:>5} run{'s' if a['runs'] != 1 else ''}, "
                                    f"{a['input'] + a['cacheRead'] + a['cacheWrite']:,} in and {a['output']:,} out tokens, {hours.money(a)}" for a in c["agents"]]
         out += ["", "  tickets"] + [f"  {(t['ticket'] or 'no ticket')[:28]:28} {t['repo'][:28]:28} {hours.hm(t['min']):>11}  {hours.money(t)}" for t in c["tickets"]]
@@ -2148,8 +2152,8 @@ class State:
             return {c["id"]: c["name"] for c in self.pm_customers()[0]}
 
     def hours(self, month):
-        """The record of a month; it reads the record only, never a log."""
-        return hours.report(self.hours_dir, month)
+        """The record of a month; it reads the record only, never a log or a repo."""
+        return stats.report(self.hours_dir, month)
 
     def start(self, ws_path, task):
         """Starts a new agent session in a watched repo, in a Herdr terminal, with the task as
@@ -2962,7 +2966,7 @@ def page_files():
 def office_build():
     """Short name for this version of the office and its page. A page that was loaded from another one
     loads itself again."""
-    files = [HERE / name for name in ("server.py", "hours.py", "push.py", "index.html", "sw.js", "followups.js", "office3d.js")] + sorted((HERE / "ui").glob("*"))
+    files = [HERE / name for name in ("server.py", "hours.py", "stats.py", "push.py", "index.html", "sw.js", "followups.js", "office3d.js")] + sorted((HERE / "ui").glob("*"))
     return hashlib.sha256(b"\0".join(f.name.encode() + b"\0" + f.read_bytes() for f in files if f.is_file())).hexdigest()[:12]
 
 
@@ -3043,7 +3047,7 @@ def make_handler(state: State, tailnet: Tailnet):
                 q = urllib.parse.parse_qs(self.path.partition("?")[2])
                 found = state.ticket((q.get("ws") or [""])[0], (q.get("id") or [""])[0])
                 self._send(200 if found else 404, json.dumps(found or {"ok": False, "error": "No such ticket."}).encode(), "application/json")
-            elif path in ("/api/hours", "/api/hours.csv"):
+            elif path in ("/api/hours", "/api/hours.csv", "/api/tickets.csv"):
                 if not secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token):
                     return self._send(403, b'{"ok":false,"error":"forbidden"}', "application/json")
                 q = urllib.parse.parse_qs(self.path.partition("?")[2], keep_blank_values=True)      # "" is "no customer"
@@ -3054,7 +3058,8 @@ def make_handler(state: State, tailnet: Tailnet):
                     return self._send(200, json.dumps(state.hours(month)).encode(), "application/json")
                 if state.hours(month)["first"]:             # a part would look like the whole
                     return self._send(409, b'{"error": "The first count is not complete."}', "application/json")
-                text = hours.csv_text(state.hours_dir, month, q["customer"][0] if "customer" in q else None)
+                made = stats.tickets_csv if path == "/api/tickets.csv" else stats.csv_text
+                text = made(state.hours_dir, month, q["customer"][0] if "customer" in q else None)
                 self._send(200, text.encode(), "text/csv; charset=utf-8")
             elif path == "/api/followups":
                 if not secrets.compare_digest(self.headers.get("X-Office-Token", ""), state.token):
@@ -3569,10 +3574,26 @@ def demo_hours(state, tmp):
                                   "content": [{"type": "tool_use", "id": f"{n}t{step}", "name": "Bash", "input": {"command": "make test"}}],
                                   "usage": {"input_tokens": 900, "output_tokens": 700, "cache_read_input_tokens": 40000}}))
                 lines.append(line(at + step * 300 + 280, "user", message={"content": [{"type": "tool_result", "tool_use_id": f"{n}t{step}"}]}))
+            if role == "builder" and back % 5 == 0:           # it asks you something halfway
+                lines.append(line(at + 290, "assistant", message={"id": f"{n}-ask", "model": "claude-sonnet-5-6", "stop_reason": "tool_use",
+                                  "content": [{"type": "tool_use", "id": f"{n}ask", "name": "AskUserQuestion", "input": {}}]}))
+                lines.append(line(at + 300 + back * 7, "user", message={"content": [{"type": "tool_result", "tool_use_id": f"{n}ask"}]},
+                                  permissionDecision={"decision": "accept", "source": "user_temporary"}))
+                lines.sort(key=lambda x: x.get("timestamp", ""))
             log = logs / "demo" / f"session-{n}.jsonl"
             log.parent.mkdir(parents=True, exist_ok=True)
             log.write_text("".join(json.dumps(x) + "\n" for x in lines))
-    hours.count(state.hours_dir, state.root, pm_config.load_all(state.pm_base)[0], customer_of, claude=logs, codex=state.codex_dir)
+    hours.count(state.hours_dir, state.root, pm_config.load_all(state.pm_base)[0], customer_of, claude=logs, codex=state.codex_dir,
+                then=stats.count)
+    # the repos of the demo have no git of their own: a few merges as they would have been read
+    with contextlib.closing(sqlite3.connect(state.hours_dir / "hours.db")) as db, db:
+        db.execute("delete from repos")
+        db.executemany("insert or replace into merges values (?, ?, ?, ?, ?, null)", [
+            (customer, repo, str(number), time.strftime("%Y-%m-%d", time.localtime(now - back * 86400)), ticket)
+            for customer, repo, number, back, ticket in (("acme", "webshop", 88, 33, "SHOP-142"), ("acme", "webshop", 91, 0, "SHOP-142"),
+                                                         ("acme", "webshop", 90, 0, "SHOP-139"), ("acme", "api", 17, 0, ""),
+                                                         ("globex", "portal", 23, 0, "PORT-12"))])
+        db.execute("insert into repos values ('acme', 'webshop', ?, null, null)", (now - 4 * 86400,))
 
 
 def demo_sessions(state):
@@ -3724,21 +3745,22 @@ def hours_command(ap, args, store=None):
     wanted = None
     if args.what:
         said = args.what[0].lower()
-        known = {c["customer"] for c in hours.report(store, month)["customers"]} | set(names)
+        known = {c["customer"] for c in stats.report(store, month)["customers"]} | set(names)
         wanted = next((c for c in sorted(known) if said in (c.lower(), names.get(c, "").lower(), "" if c else "no customer")), None)
         if wanted is None:
             ap.error("no such customer in that month: " + args.what[0])
-    report = hours.report(store, month)
-    if not args.csv:
+    report = stats.report(store, month)
+    if not args.csv and not args.tickets:
         return print(hours_text(report, names, wanted))
     # the CSV holds no warnings: they go beside it, and the command says that it is behind
     if report["first"]:
         print("hours: no figures yet, the first count is not complete.", file=sys.stderr)
     else:
-        print(hours.csv_text(store, month, wanted), end="")
-    if report["problem"]:
-        print(hours.problem_text(report), file=sys.stderr)
-    if failed or report["first"] or report["problem"]:
+        print((stats.tickets_csv if args.tickets else stats.csv_text)(store, month, wanted), end="")
+    behind = list(filter(None, (hours.problem_text(report), stats.problem_text(report["stats"]))))
+    for line in behind:
+        print(line, file=sys.stderr)
+    if failed or report["first"] or behind:
         sys.exit(1)
 
 
@@ -3750,6 +3772,7 @@ def main():
     ap.add_argument("what", nargs="*", help="with sign-in: the id of the customer, and devcenter; with hours: a customer, for its agents and tickets")
     ap.add_argument("--month", help="with hours: YYYY-MM, default this month")
     ap.add_argument("--csv", action="store_true", help="with hours: every row of the month as CSV")
+    ap.add_argument("--tickets", action="store_true", help="with hours: a CSV with a row for each ticket whose last merge was in the month, with all of its hours")
     ap.add_argument("--count", action="store_true", help="with hours: only count what is new, as the office does every hour")
     ap.add_argument("--port", type=int, help="default 4477, or `port` in config.json")
     ap.add_argument("--root", help="folder to scan for .agent-work, default ~/Work or `root` in config.json")

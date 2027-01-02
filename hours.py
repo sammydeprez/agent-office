@@ -332,8 +332,9 @@ class Places:
 class Counter:
     """One count: what is new in the logs goes into the database, a file at a time."""
 
-    def __init__(self, db, places, windows):
+    def __init__(self, db, places, windows, read_by=None):
         self.db, self.places, self.windows = db, places, windows
+        self.read_by = DEFINITION if read_by is None else read_by        # what it remembers under, of how far each log was read
         self.folders = {}                 # per Codex session, the folder it is in; not kept
         self.clear()
 
@@ -611,14 +612,14 @@ class Counter:
     def save(self, key, size, mtime, pos, head, state, ino):
         self.write(key)
         self.db.execute("insert or replace into files values (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (DEFINITION, key, size, mtime, pos, head, json.dumps(state), ino))
+                        (self.read_by, key, size, mtime, pos, head, json.dumps(state), ino))
 
     def take_in(self, path, start, feed):
         """What is new in one log. start() gives the state of a log that was not read yet."""
         key = _hash("file", path)
         try:
             stat = path.stat()
-            known = self.db.execute("select size, mtime, pos, head, state, ino from files where def = ? and k = ?", (DEFINITION, key)).fetchone()
+            known = self.db.execute("select size, mtime, pos, head, state, ino from files where def = ? and k = ?", (self.read_by, key)).fetchone()
             # the same file, size and time: not opened. A rewrite in place that keeps the last line that was taken
             # goes unseen, also when it grew: these logs are only added to
             if known and (known[5], known[0], known[1]) == (stat.st_ino, stat.st_size, stat.st_mtime):
@@ -696,11 +697,11 @@ def _meta(db, k, v):
         db.execute("insert or replace into meta values (?, ?)", (k, v))
 
 
-def count(store, root, configs, customer_of, claude, codex, questions=None, now=None, broken=()):
+def count(store, root, configs, customer_of, claude, codex, questions=None, now=None, broken=(), then=None):
     """Takes in what is new. claude: the projects folder of Claude Code; codex: the sessions folder of Codex;
     questions: the office's questions.jsonl. broken: the customers whose settings cannot be read; with one of them,
-    nothing is counted, as their time would go under another name. Returns how much was read, or None while another
-    count is running."""
+    nothing is counted, as their time would go under another name. then: what is counted after the hours, see stats.count.
+    Returns how much was read, or None while another count is running."""
     now = time.time() if now is None else now
     store, claude = Path(store), Path(claude)
     old = os.umask(0o077)
@@ -721,8 +722,9 @@ def count(store, root, configs, customer_of, claude, codex, questions=None, now=
                 if broken:
                     return {"files": 0, "read": 0, "stopped": list(broken)}
                 _meta(db, "run", now)
+                places = Places(root, configs, customer_of)
                 try:
-                    done = _count(db, Places(root, configs, customer_of), claude, Path(codex), questions)
+                    done = _count(db, places, claude, Path(codex), questions)
                 except BaseException as e:
                     _meta(db, "failed", json.dumps({"at": now, "why": type(e).__name__}))
                     _meta(db, "run", None)
@@ -731,6 +733,8 @@ def count(store, root, configs, customer_of, claude, codex, questions=None, now=
                 for k, v in ((f"complete {DEFINITION}", now), ("counted", now), ("failed", None), ("run", None)):
                     _meta(db, k, v)
                 db.execute("commit")
+                if then:
+                    then(db, places, claude, questions, now)
                 return done
         finally:
             os.close(lock)
@@ -738,21 +742,17 @@ def count(store, root, configs, customer_of, claude, codex, questions=None, now=
         os.umask(old)
 
 
-def _count(db, places, claude, codex, questions):
-    counter = Counter(db, places, _windows(questions))
-    done = {"files": 0, "read": 0}
+def _state(**more):
+    return {"t": None, "mid": None, "end": False, "setup": None, "tools": {}, "heard": False, "briefs": [], "said": [], "tail": 0, **more}
 
-    def take(path, start, feed):
-        read = counter.take_in(path, start, feed)
-        done["files"] += bool(read)
-        done["read"] += read
 
-    def state(**more):
-        return {"t": None, "mid": None, "end": False, "setup": None, "tools": {}, "heard": False, "briefs": [], "said": [], "tail": 0,
-                **more}
+def read_claude(counter, claude):
+    """Takes in what is new in the logs of Claude Code: (logs with something new, bytes)."""
+    places, read = counter.places, []
     # the sessions first: a forked agent carries a copy of its session's lines, and they are the session's
     for path in sorted(claude.glob("*/*.jsonl")):
-        take(path, lambda: state(tool="Claude Code", role="main session", agent=path.stem, session=path.stem, main=True), counter.claude)
+        read.append(counter.take_in(path, lambda: _state(tool="Claude Code", role="main session", agent=path.stem, session=path.stem, main=True),
+                                    counter.claude))
     for path in sorted(claude.glob("*/*/subagents/**/*.jsonl")):
         def start():
             try:
@@ -760,14 +760,21 @@ def _count(db, places, claude, codex, questions):
             except (OSError, ValueError):
                 meta = {}
             # it belongs to the session whose folder it is in
-            return state(tool="Claude Code", role=str(meta.get("agentType") or "agent"), agent=path.stem, main=False,
-                         session=path.relative_to(claude).parts[1], said=places.said(str(meta.get("description") or "")))
-        take(path, start, counter.claude)
+            return _state(tool="Claude Code", role=str(meta.get("agentType") or "agent"), agent=path.stem, main=False,
+                          session=path.relative_to(claude).parts[1], said=places.said(str(meta.get("description") or "")))
+        read.append(counter.take_in(path, start, counter.claude))
+    return sum(map(bool, read)), sum(read)
+
+
+def _count(db, places, claude, codex, questions):
+    counter = Counter(db, places, _windows(questions))
+    files, total = read_claude(counter, claude)
     for path in sorted(codex.rglob("*.jsonl")):
-        take(path, lambda: state(tool="Codex", role="codex", main=True, agent=path.stem, session=path.stem, model="",
-                                 place=["", "", ""], cwd="", waiting=False), counter.codex)
+        read = counter.take_in(path, lambda: _state(tool="Codex", role="codex", main=True, agent=path.stem, session=path.stem, model="",
+                                                    place=["", "", ""], cwd="", waiting=False), counter.codex)
+        files, total = files + bool(read), total + read
     counter.release()
-    return done
+    return {"files": files, "read": total}
 
 
 # ----- what is shown -----
@@ -805,7 +812,7 @@ def _counting(store):
         os.close(lock)
 
 
-def _state(store, meta):
+def _standing(store, meta):
     """(no count is complete yet, one runs, what keeps the record from being counted)."""
     first = not any(str(k).startswith("complete ") for k in meta)
     running = "run" in meta and _counting(store)
@@ -895,12 +902,12 @@ def money(found):
     return " + ".join(sums + ([f"no price for {', '.join(found['unpriced'])}"] if found["unpriced"] else []))
 
 
-def report(store, month):
+def report(store, month, also=()):
     """The month per customer, the most active first, with its agents and tickets. While no count is complete there are
-    no figures: a part would look like the whole."""
+    no figures: a part would look like the whole. also: customers to name without any hours."""
     rows, days, all_days, meta = _read(store, month)
     old = [d for day, d in all_days.items() if day.startswith(month) and d != DEFINITION]
-    first, running, problem = _state(store, meta)
+    first, running, problem = _standing(store, meta)
     counted = meta.get("counted")
     recorded, partial = _recorded(month, all_days, counted)
     customers = {}
@@ -908,6 +915,8 @@ def report(store, month):
     def customer(cid):
         return customers.setdefault(cid, {"customer": cid, "active": 0, "model": 0, "tool": 0, "clock": 0, "typed": 0, "cost": 0,
                                           "unpriced": set(), "capped": 0, "leftOut": 0, "unsure": 0, "agents": {}, "tickets": {}})
+    for cid in also:
+        customer(cid)
     for r in rows:
         c = customer(r["customer"])
         c["active"] += r["active"]
@@ -973,9 +982,15 @@ def older_text(report):
             f"{', '.join(map(str, old['definitions']))}). A day keeps it while not every log of it was counted again.")
 
 
-def csv_text(store, month, customer=None):
+def safe(text):
+    """A name that a spreadsheet would run as a formula stays a name, also behind spaces and control characters."""
+    return "'" + text if re.match(r"[\s\x00-\x1f\x7f]*[=+\-@]", text) else text
+
+
+def csv_text(store, month, customer=None, more=((), {}), work_of=None):
     """A row per day, customer, repo, ticket, tool, role and model; and a row per day and customer with what is only known
-    for the whole day. The columns of the two do not overlap, so that every column can be added up."""
+    for the whole day. The columns of the two do not overlap, so that every column can be added up. more: the names of
+    further columns of a whole day, and {(day, customer): their values}; work_of: the kind of work of a role."""
     rows, days, all_days, meta = _read(store, month)
     recorded, _ = _recorded(month, all_days, meta.get("counted"))
     recorded = recorded or ["", ""]
@@ -984,9 +999,9 @@ def csv_text(store, month, customer=None):
     columns = ("active_seconds", "active_hours", "model_seconds", "tool_seconds", "runs", "input_tokens", "output_tokens",
                "cache_read_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens", "capped_steps", "left_out_steps", "unsure_steps")
     writer.writerow(("day", "customer", "repo", "ticket", "tool", "role", "model", *columns, "clock_seconds", "messages_typed",
-                     "cost_usd_list_price", "price_known", "unpriced_tokens", "recorded_from", "recorded_to", "definition"))
-    # a name that a spreadsheet would run as a formula stays a name, also behind spaces and control characters
-    safe = lambda text: "'" + text if re.match(r"[\s\x00-\x1f\x7f]*[=+\-@]", text) else text
+                     "cost_usd_list_price", "price_known", "unpriced_tokens", "recorded_from", "recorded_to", "definition",
+                     *(["work"] if work_of else []), *more[0]))
+    behind = lambda kind, values: [*([kind] if work_of else []), *values]
     wanted = lambda cid: customer is None or cid == customer
     for r in sorted(rows, key=lambda r: tuple(str(r[k]) for k in KEY[1:])):
         if not wanted(r["customer"]):
@@ -996,9 +1011,12 @@ def csv_text(store, month, customer=None):
                    *(int(r[n]) for n in FIGURES[3:])]
         writer.writerow((r["day"], safe(r["customer"] or "no customer"), safe(r["repo"]), safe(r["ticket"]), r["tool"], safe(r["role"]),
                          safe(r["model"]), *figures, "", "", "" if usd is None else round(usd, 6), "no" if usd is None else "yes",
-                         int(sum(r[n] for n in TOKENS)) if usd is None else 0, *recorded, r["def"]))
-    for (day, cid), (clock, typed) in sorted(days.items()):
+                         int(sum(r[n] for n in TOKENS)) if usd is None else 0, *recorded, r["def"],
+                         *behind(work_of(r["role"]) if work_of else "", [""] * len(more[0]))))
+    for day, cid in sorted({*days, *more[1]}):
         if wanted(cid):
+            clock, typed = days.get((day, cid), (0, 0))
             writer.writerow((day, safe(cid or "no customer"), "", "", "", "all agents, whole day", "", *[""] * len(columns),
-                             round(clock, 1), int(typed), "", "", "", *recorded, all_days[day]))
+                             round(clock, 1), int(typed), "", "", "", *recorded, all_days.get(day, DEFINITION),
+                             *behind("", more[1].get((day, cid), [0] * len(more[0])))))
     return out.getvalue()

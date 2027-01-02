@@ -93,6 +93,8 @@
 .history .hrs summary::before { transform: none; }
 .history .hrs[open] summary::before { transform: rotate(90deg); }
 .history .hrs .scroll { margin-bottom: 10px; }
+.history .hrs .about { max-width: 70ch; margin-bottom: 10px; }
+.history .hrs .about p { overflow-wrap: anywhere; padding-block: 2px; }
 .history .hours th.num, .history .hours td.num { text-align: end; font-variant-numeric: tabular-nums; }
 .history .hours th:first-child, .history .hours td:first-child { white-space: normal; overflow-wrap: anywhere; min-width: 12ch; }
 .history .hours td.price { white-space: normal; min-width: 9ch; }
